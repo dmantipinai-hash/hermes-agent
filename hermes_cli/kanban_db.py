@@ -1766,6 +1766,31 @@ CREATE INDEX IF NOT EXISTS idx_mailbox_attempts_lease
     ON task_mailbox_delivery_attempts(run_id, lease_expires, message_id);
 CREATE INDEX IF NOT EXISTS idx_attachments_task      ON task_attachments(task_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_notify_task           ON kanban_notify_subs(task_id);
+
+-- Digest buffer (10.10): wake-eligible, NON-urgent events buffered for
+-- delivery_mode='digest' subscriptions until the window closes, then ONE
+-- summary wake replaces N wakes. Persistent by design — a gateway restart
+-- mid-window must not lose buffered events. Rows carry the subscriber
+-- fields (incl. chat routing) so the flush pass needs no join back to the
+-- (per-task) subscription table.
+CREATE TABLE IF NOT EXISTS kanban_digest_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    board TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    event_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    title TEXT,
+    platform TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL DEFAULT '',
+    notifier_profile TEXT NOT NULL DEFAULT '',
+    chat_type TEXT,
+    user_id TEXT,
+    user_id_alt TEXT,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_digest_queue_sub
+    ON kanban_digest_queue(platform, chat_id, thread_id, notifier_profile, created_at);
 """
 
 
@@ -13350,7 +13375,33 @@ def task_age(task: Task) -> dict:
 #   "notify"       -> passive ``adapter.send`` only (default)
 #   "notify+wake"  -> passive send AND wake the destination gateway agent
 #   "wake"         -> wake the agent only; no passive message is sent
-_NOTIFY_DELIVERY_MODES = ("notify", "notify+wake", "wake")
+_NOTIFY_DELIVERY_MODES = ("notify", "notify+wake", "wake", "digest")
+
+
+def digest_window_seconds() -> int:
+    """Digest buffering window for ``delivery_mode='digest'`` subs (Ф, 10.10).
+
+    One value, around the clock (day/night schedules rejected by the owner).
+    0 disables buffering — digest subs degrade to immediate wakes (the
+    one-line rollback the assignment promised).
+    """
+    try:
+        from hermes_cli.config import load_config
+        raw = (load_config() or {}).get("kanban", {}).get("digest_window", 3600)
+        return max(0, int(raw))
+    except Exception:
+        return 3600
+
+
+def digest_default_enabled() -> bool:
+    """Whether new gateway auto-subscriptions request ``digest`` mode."""
+    try:
+        from hermes_cli.config import load_config
+        return bool(
+            (load_config() or {}).get("kanban", {}).get("digest_default", True)
+        )
+    except Exception:
+        return True
 
 
 def _encode_notify_delivery_metadata(
@@ -13386,6 +13437,112 @@ def _decode_notify_delivery_metadata(raw: Any) -> dict[str, Any]:
         for key, value in data.items()
         if isinstance(value, (str, int, float, bool))
     }
+
+
+def count_digest_queue(board: Optional[str] = None) -> int:
+    """Count buffered digest rows via a READ-ONLY connection (zero-cost probe).
+
+    Same contract as :func:`count_notify_subs`: never creates the DB, never
+    runs schema init, never opens writable — so the digest flush pass can
+    skip boards with nothing buffered without paying the writable-open cost
+    the zero-sub gate exists to avoid. Missing DB / legacy schema = 0.
+    """
+    path = kanban_db_path(board=board)
+    if not path.exists():
+        return 0
+    try:
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    except sqlite3.Error:
+        return 0
+    try:
+        row = conn.execute("SELECT COUNT(*) FROM kanban_digest_queue").fetchone()
+        return int(row[0]) if row else 0
+    except sqlite3.OperationalError:
+        return 0
+    finally:
+        conn.close()
+
+
+def digest_enqueue(
+    conn: sqlite3.Connection,
+    *,
+    board: Optional[str],
+    task_id: str,
+    event_id: int,
+    kind: str,
+    title: Optional[str],
+    platform: str,
+    chat_id: str,
+    thread_id: Optional[str],
+    notifier_profile: Optional[str],
+    chat_type: Optional[str],
+    user_id: Optional[str],
+    user_id_alt: Optional[str],
+) -> int:
+    """Buffer one non-urgent wake event for a digest subscription (10.10).
+
+    The caller advances the subscription cursor right after — the event is
+    consumed into this PERSISTENT buffer, so a gateway restart mid-window
+    keeps it; a failed digest flush retries from here without loss.
+    """
+    now = int(time.time())
+    cur = conn.execute(
+        "INSERT INTO kanban_digest_queue"
+        "(board, task_id, event_id, kind, title, platform, chat_id,"
+        " thread_id, notifier_profile, chat_type, user_id, user_id_alt,"
+        " created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            board or get_current_board(), task_id, int(event_id), kind,
+            (title or "")[:160], platform, chat_id, thread_id or "",
+            notifier_profile or "", chat_type, user_id, user_id_alt, now,
+        ),
+    )
+    return int(cur.lastrowid or 0)
+
+
+def digest_due_groups(
+    conn: sqlite3.Connection, *, window_seconds: int, now: Optional[int] = None,
+) -> list:
+    """Groups of buffered events whose OLDEST row is past the window.
+
+    Returns ``[{'key': (platform, chat_id, thread_id, notifier_profile),
+    'board': str, 'oldest_at': int, 'rows': [dict, ...]}, ...]`` — one entry
+    per subscriber+board with rows ordered oldest-first. Empty when nothing
+    is due (silence is the norm).
+    """
+    if window_seconds <= 0:
+        return []
+    now = int(now if now is not None else time.time())
+    rows = conn.execute(
+        "SELECT * FROM kanban_digest_queue"
+        " ORDER BY created_at ASC, id ASC"
+    ).fetchall()
+    groups: dict = {}
+    for r in rows:
+        key = (
+            r["platform"], r["chat_id"], r["thread_id"], r["notifier_profile"],
+        )
+        g = groups.setdefault(
+            key, {"key": key, "board": r["board"], "oldest_at": int(r["created_at"]), "rows": []},
+        )
+        g["rows"].append(dict(r))
+    due = []
+    for g in groups.values():
+        if now - g["oldest_at"] >= window_seconds:
+            due.append(g)
+    return due
+
+
+def digest_clear_ids(conn: sqlite3.Connection, ids: Iterable[int]) -> None:
+    """Remove successfully flushed buffer rows."""
+    id_list = [int(i) for i in ids if int(i) > 0]
+    if not id_list:
+        return
+    placeholders = ",".join("?" * len(id_list))
+    conn.execute(
+        f"DELETE FROM kanban_digest_queue WHERE id IN ({placeholders})",
+        tuple(id_list),
+    )
 
 
 def add_notify_sub(

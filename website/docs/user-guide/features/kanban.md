@@ -809,7 +809,7 @@ hermes kanban stats [--json]                           # per-status + per-assign
 hermes kanban log <id> [--tail BYTES]                  # worker log from ~/.hermes/kanban/logs/
 hermes kanban notify-subscribe <id>                    # gateway bridge hook (used by /kanban in the gateway)
         --platform <name> --chat-id <id> [--thread-id <id>] [--user-id <id>]
-        [--chat-type dm|group|channel|thread] [--delivery-mode notify|notify+wake|wake]
+        [--chat-type dm|group|channel|thread] [--delivery-mode notify|notify+wake|wake|digest]
 hermes kanban notify-list [<id>] [--json]
 hermes kanban notify-unsubscribe <id>
         --platform <name> --chat-id <id> [--thread-id <id>]
@@ -926,7 +926,7 @@ bot> ✓ t_9fc1a3 completed by transcriber
 
 Subscriptions survive a task reaching `done` — completion is reversible (a reviewer or controller can reopen a done task), so the origin session keeps getting notified through reopen cycles. They auto-remove on `archived` (the irreversible end state). On boards that never archive, a GC sweep purges subscriptions for tasks that have sat in `done` with no new activity for `kanban.done_sub_retention_days` days (default 30; set 0 to disable), so stale rows don't accumulate forever. If you script a create with `--json` (machine output) the auto-subscribe is skipped — the assumption is that scripted callers want to manage subscriptions explicitly via `/kanban notify-subscribe`.
 
-A chat-originated auto-subscribe is created in `notify+wake` mode: on a terminal event the destination agent both receives the passive message **and** takes a real turn, so it can read the board context and reply in its own voice. See [Delivery modes](#delivery-modes) below.
+A chat-originated auto-subscribe is created in `digest` mode (was `notify+wake` before digest shipped): informational wake events batch into one hourly summary wake, while urgent events (`blocked`, `gave_up`, `crashed`, triage) still take a real turn immediately, so the agent can read the board context and reply in its own voice. See [Delivery modes](#delivery-modes) below.
 
 ### Output truncation in messaging
 
@@ -1067,8 +1067,9 @@ A subscription removes itself automatically once the task reaches `done` or `arc
 | Mode | Passive message | Wakes the agent | Use it when |
 |------|-----------------|-----------------|-------------|
 | `notify` | yes | no | You just want a heads-up message in the chat (default). |
-| `notify+wake` | yes | yes | You also want the destination agent to take a real turn — read the board context and reply in its own voice. Chat-originated auto-subscribes use this. |
+| `notify+wake` | yes | yes | You also want the destination agent to take a real turn — read the board context and reply in its own voice. |
 | `wake` | no | yes | You only want the agent to act on the event, with no separate ping. |
+| `digest` | no | batched | Informational wake events (`completed`, `timed_out`) buffer for `kanban.digest_window` seconds (default 3600) and arrive as **one** summary wake — "t_123 done (Фаза 6), t_456 timed_out (…)" — instead of one full agent turn per event. Urgent events (`blocked`, `gave_up`, `crashed`, `block_loop_detected`, blocker triage) still wake **instantly**. Chat-originated auto-subscribes use this by default (`kanban.digest_default: true`). Set `kanban.digest_window: 0` to degrade digest back to instant wakes — the one-line rollback. |
 
 A "wake" forges a synthetic inbound message to the destination gateway agent so it takes a normal turn (reads the comment + result, reasons, replies) instead of getting a one-line passive notification. It only fires when the notifier runs inside a live gateway process; otherwise a `notify+wake` subscription still delivers its passive message, while a `wake`-only subscription does nothing in that process.
 

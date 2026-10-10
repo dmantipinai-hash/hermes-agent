@@ -222,6 +222,21 @@ class GatewayKanbanWatchersMixin:
         # this tuple notifies via text ping only (see the dedup block in the
         # notifier loop). Kept a tuple: membership tests only.
         _NOTIFIER_WAKE_KINDS = ("completed", "gave_up", "crashed", "timed_out", "blocked", "blocker_triage_done")
+        # Digest mode (10.10): kinds that NEVER buffer — they need the
+        # orchestrator's attention for the pipeline to continue. Everything
+        # wake-eligible that is NOT here is informational ("всё идёт по
+        # плану") and waits for the digest window. Card questions (typed
+        # kind=question comments) do not travel this notifier at all — they
+        # ride the mailbox circuit with their own immediate wake.
+        _DIGEST_URGENT_KINDS = (
+            "blocked", "gave_up", "crashed", "block_loop_detected",
+            "blocker_triage_done",
+        )
+        _digest_window = 0
+        try:
+            _digest_window = int(_kb.digest_window_seconds())
+        except Exception:
+            _digest_window = 3600
         # Subscriptions are removed only when the task reaches the irreversible
         # archived status. ``done`` is reversible in review/controller flows,
         # so removing its subscription would silence a later reopen. We used
@@ -521,13 +536,21 @@ class GatewayKanbanWatchersMixin:
                         sub["chat_id"], sub.get("thread_id") or "",
                     )
                     mode = sub.get("delivery_mode") or "notify"
-                    wake_agent = mode in ("notify+wake", "wake")
+                    # digest: urgent kinds behave exactly like notify+wake
+                    # (instant wake); informational wake events buffer until
+                    # the window closes. window<=0 degrades digest to
+                    # notify+wake — the one-line rollback.
+                    digest_mode = mode == "digest" and _digest_window > 0
+                    # digest always wakes; window<=0 only turns buffering OFF
+                    # (the one-line rollback degrades digest to notify+wake).
+                    wake_agent = mode in ("notify+wake", "wake", "digest")
                     send_passive = mode != "wake"
                     # Worker handoff carried into the synthetic wake turn below
                     # (#70752): without it the woken creator only sees
                     # "Task X completed" and re-decomposes work that already
                     # exists on the board.
                     wake_handoff = ""
+                    _digested: list = []
                     for ev in d["events"]:
                         kind = ev.kind
                         # Identity prefix: attribute terminal pings to the
@@ -649,6 +672,43 @@ class GatewayKanbanWatchersMixin:
                             # archive needs no user ping, and unblocked is an
                             # internal transition. They are also excluded from
                             # _WAKE_KINDS below, so they never wake the creator.
+                            continue
+                        if (
+                            digest_mode
+                            and kind in _NOTIFIER_WAKE_KINDS
+                            and kind not in _DIGEST_URGENT_KINDS
+                        ):
+                            # Digest buffering (10.10): the event is consumed
+                            # into the persistent queue; the cursor advance
+                            # below closes the claim. No ping (wake kinds
+                            # never ping on push adapters anyway), no wake —
+                            # the summary wake fires when the window closes.
+                            try:
+                                await asyncio.to_thread(
+                                    self._kanban_digest_enqueue,
+                                    board_slug, sub, ev, task,
+                                )
+                                _digested.append(ev)
+                                # The completed-branch above may have set a
+                                # handoff for THIS event — a buffered event
+                                # must not leak it into a later urgent wake.
+                                wake_handoff = ""
+                            except Exception as dig_exc:
+                                # A failed ENQUEUE must not lose the event:
+                                # rewind so the next tick retries it as an
+                                # ordinary wake instead of dropping it.
+                                logger.warning(
+                                    "kanban notifier: digest enqueue failed for %s: %s",
+                                    sub["task_id"], dig_exc,
+                                )
+                                await asyncio.to_thread(
+                                    self._kanban_rewind,
+                                    sub,
+                                    d["cursor"],
+                                    d.get("old_cursor", 0),
+                                    board_slug,
+                                )
+                                break
                             continue
                         delivery_metadata = sub.get("delivery_metadata")
                         metadata: dict[str, Any] = (
@@ -816,11 +876,28 @@ class GatewayKanbanWatchersMixin:
                         #   claim exactly like a failed send() above, so the
                         #   next tick retries.
                         task_terminal = task and task.status == "archived"
+                        _digested_set = set(map(id, _digested))
                         _wake_kinds = (
-                            {ev.kind for ev in d["events"] if ev.kind in _NOTIFIER_WAKE_KINDS}
+                            {
+                                ev.kind for ev in d["events"]
+                                if ev.kind in _NOTIFIER_WAKE_KINDS
+                                and id(ev) not in _digested_set
+                            }
                             if wake_agent
                             else set()
                         )
+                        if not _wake_kinds and _digested:
+                            # Everything this claim produced was buffered for
+                            # the digest: advance the cursor (the buffer row
+                            # IS the delivery) and move on — no wake this tick.
+                            await asyncio.to_thread(
+                                self._kanban_advance, sub, d["cursor"], board_slug,
+                            )
+                            if task_terminal:
+                                await asyncio.to_thread(
+                                    self._kanban_unsub, sub, board_slug,
+                                )
+                            continue
                         from gateway.wake import adapter_supports_push as _adapter_push_ok
 
                         _is_push_adapter = _adapter_push_ok(adapter)
@@ -1043,11 +1120,159 @@ class GatewayKanbanWatchersMixin:
                             )
             except Exception as exc:
                 logger.warning("kanban notifier tick failed: %s", exc)
+            # Digest flush (10.10): due groups -> ONE summary wake per
+            # subscriber+board. Failures leave the buffer intact — the next
+            # tick retries, events are never lost.
+            try:
+                if _digest_window > 0:
+                    await self._flush_digest_due(_digest_window)
+            except Exception as exc:
+                logger.warning("kanban notifier digest flush failed: %s", exc)
             # Sleep with cancellation checks.
             for _ in range(int(max(1, interval))):
                 if not self._running:
                     return
                 await asyncio.sleep(1)
+
+    def _kanban_digest_enqueue(
+        self, board_slug: Optional[str], sub: dict, ev, task,
+    ) -> None:
+        """Sync helper: buffer one digest event. Runs in to_thread."""
+        from hermes_cli import kanban_db as _kb
+
+        conn = _kb.connect(board=board_slug)
+        try:
+            _kb.digest_enqueue(
+                conn,
+                board=board_slug,
+                task_id=sub["task_id"],
+                event_id=int(getattr(ev, "id", 0) or 0),
+                kind=ev.kind,
+                title=(task.title if task is not None else None) or sub["task_id"],
+                platform=sub["platform"],
+                chat_id=sub["chat_id"],
+                thread_id=sub.get("thread_id") or "",
+                notifier_profile=sub.get("notifier_profile") or "",
+                chat_type=sub.get("chat_type"),
+                user_id=sub.get("user_id"),
+                user_id_alt=sub.get("user_id_alt"),
+            )
+        finally:
+            conn.close()
+
+    async def _flush_digest_due(self, window: int) -> None:
+        """Deliver due digest groups as ONE summary wake per subscriber.
+
+        Routing mirrors the event-loop wake path: push adapters get a
+        synthetic MessageEvent via ``deliver_wake(source=...)`` (the woken
+        agent's reply IS the user-facing notification — same decision as the
+        02.10 ping dedup), non-push adapters get the self-post keyed on the
+        stored chat_id. Buffer rows survive a failed delivery; success clears
+        them in the same board connection.
+        """
+        from gateway.config import Platform as _Platform
+        from gateway.session import SessionSource
+        from gateway.wake import deliver_wake
+        from hermes_cli import kanban_db as _kb
+
+        def _collect_due():
+            from hermes_cli import kanban_db as _kb
+
+            out = []
+            try:
+                boards = _kb.list_boards(include_archived=False)
+            except Exception:
+                boards = [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
+            for b in boards:
+                slug = b.get("slug") or _kb.DEFAULT_BOARD
+                # Zero-buffer gate (same rationale as the zero-sub gate):
+                # a board with nothing buffered is never opened writable —
+                # no schema init, no WAL traffic on idle boards.
+                try:
+                    if _kb.count_digest_queue(board=slug) <= 0:
+                        continue
+                except Exception:
+                    continue
+                conn = _kb.connect(board=slug)
+                try:
+                    for g in _kb.digest_due_groups(
+                        conn, window_seconds=window
+                    ):
+                        g["conn_board"] = slug
+                        out.append(g)
+                finally:
+                    conn.close()
+            return out
+
+        groups = await asyncio.to_thread(_collect_due)
+        for g in groups:
+            platform_str, chat_id, thread_id, profile = g["key"]
+            try:
+                plat = _Platform(platform_str)
+            except ValueError:
+                # Unknown platform in old buffer rows — drop them rather
+                # than retry forever.
+                conn = _kb.connect(board=g["conn_board"])
+                try:
+                    _kb.digest_clear_ids(conn, [r["id"] for r in g["rows"]])
+                finally:
+                    conn.close()
+                continue
+            adapter = self._authorization_adapter(plat, profile or None)
+            if adapter is None:
+                logger.debug(
+                    "kanban digest: adapter %s/%s unavailable; keeping %d buffered",
+                    platform_str, profile or "default", len(g["rows"]),
+                )
+                continue
+            lines = []
+            for r in g["rows"]:
+                label = {"completed": "done", "timed_out": "timed_out"}.get(
+                    r["kind"], r["kind"]
+                )
+                title = (r.get("title") or "")[:80]
+                lines.append(f"- {r['task_id']} {label}" + (f" ({title})" if title else ""))
+            text = (
+                f"📋 Канбан-дайджест за последний час ({len(g['rows'])} событий, доска {g['conn_board']}):\n"
+                + "\n".join(lines)
+                + "\n\nЭто сводка небыстрых событий. Открой карточки по id, если нужно действовать."
+            )
+            first = g["rows"][0]
+            chat_type = str(first.get("chat_type") or "").strip() or "group"
+            source = SessionSource(
+                platform=plat,
+                chat_id=chat_id,
+                chat_type=chat_type,
+                thread_id=thread_id or None,
+                user_id=first.get("user_id"),
+                user_id_alt=first.get("user_id_alt"),
+                profile=profile or None,
+                scope_id=_wake_scope_id(adapter, {
+                    "platform": platform_str,
+                    "chat_id": chat_id,
+                    "delivery_metadata": None,
+                }),
+            )
+            try:
+                await deliver_wake(
+                    adapter, text=text, session_id=chat_id, source=source,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "kanban digest: wake failed for %s/%s (%d events kept): %s",
+                    platform_str, chat_id, len(g["rows"]), exc,
+                )
+                continue
+            logger.info(
+                "kanban digest: delivered %d events to %s/%s profile=%s",
+                len(g["rows"]), platform_str, chat_id, profile or "default",
+            )
+            conn = _kb.connect(board=g["conn_board"])
+            try:
+                with _kb.write_txn(conn):
+                    _kb.digest_clear_ids(conn, [r["id"] for r in g["rows"]])
+            finally:
+                conn.close()
 
     def _kanban_advance(
         self, sub: dict, cursor: int, board: Optional[str] = None,

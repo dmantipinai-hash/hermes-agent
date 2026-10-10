@@ -1039,7 +1039,10 @@ def test_create_subscribes_gateway_session(monkeypatch, worker_env):
     assert s["user_id"] == "user-9"
     assert s["user_id_alt"] == "alt-user-9"
     assert s["chat_type"] == "forum"
-    assert s["delivery_mode"] == "notify+wake"
+    # Digest default (10.10): gateway auto-subscribes request the buffered
+    # digest wake (urgent kinds still wake instantly); kanban.digest_default
+    # =false brings back notify+wake.
+    assert s["delivery_mode"] == "digest"
 
 
 def test_create_subscribes_tui_session_via_session_key(monkeypatch, worker_env):

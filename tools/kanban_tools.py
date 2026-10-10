@@ -1895,7 +1895,20 @@ def _maybe_auto_subscribe(conn: Any, task_id: str) -> bool:
             chat_id = session_key
         is_gateway_session = platform != "tui"
         chat_type = get_session_env("HERMES_SESSION_CHAT_TYPE", "") or None
-        delivery_mode = "notify+wake" if is_gateway_session else None
+        # Digest default (10.10): new gateway auto-subscriptions request the
+        # buffered digest wake (N informational wakes/hour -> 1 summary);
+        # urgent kinds still wake instantly inside the notifier. Rolled back
+        # with kanban.digest_default=false in config.yaml.
+        if is_gateway_session:
+            try:
+                from hermes_cli.kanban_db import digest_default_enabled
+                delivery_mode = (
+                    "digest" if digest_default_enabled() else "notify+wake"
+                )
+            except Exception:
+                delivery_mode = "notify+wake"
+        else:
+            delivery_mode = None
         thread_id = get_session_env("HERMES_SESSION_THREAD_ID", "") or None
         user_id = get_session_env("HERMES_SESSION_USER_ID", "") or None
         user_id_alt = get_session_env("HERMES_SESSION_USER_ID_ALT", "") or None
