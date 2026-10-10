@@ -62,7 +62,18 @@ _VISIBLE_STATUSES = ("active", "pinned")
 # a ``[type]`` prefix in the snapshot so the model treats them as binding.
 _PREFIXED_TYPES = ("decision", "constraint")
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
+
+# Controlled vocabulary of memory_links.relation_type (v5). Validation lives
+# in code (link()/memory tool), NOT in a SQL CHECK — a future type must not
+# be blocked by an old wheel's schema. supersedes keeps its existing
+# auto-written semantics (supersede/deprecate); the other two are created
+# only by an explicit memory(action='link') call.
+LINK_RELATION_TYPES = {
+    "supersedes": "new entry replaces the old one (auto-written by supersede/deprecate)",
+    "rejected_in_favor_of": "rejected alternative -> winning decision (reason REQUIRED)",
+    "derived_from": "decision/fact derived from another entry",
+}
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS memories (
@@ -98,6 +109,7 @@ CREATE TABLE IF NOT EXISTS memory_links (
     target_id TEXT NOT NULL,
     relation_type TEXT NOT NULL,
     created_at TEXT NOT NULL,
+    reason TEXT,
     PRIMARY KEY (source_id, target_id, relation_type),
     FOREIGN KEY (source_id) REFERENCES memories(id) ON DELETE CASCADE,
     FOREIGN KEY (target_id) REFERENCES memories(id) ON DELETE CASCADE,
@@ -640,6 +652,12 @@ class MemoryStoreV2(MemoryStore):
             self._migrate_v2_to_v3(conn)
         if version < 4:
             self._migrate_v3_to_v4(conn)
+        if version < 5 and stored is not None:
+            # Живая база (не свежая): перед первым переходом на v5 — бэкап
+            # файла (паттерн .bak-gate1-*). Свежие базы миграцию не проходят.
+            self._backup_db_pre_migration(5)
+        if version < 5:
+            self._migrate_v4_to_v5(conn)
         # Monotonic schema marker (Gate 0.5 compatibility bridge): never
         # write our version over a HIGHER stored one. A future-schema DB
         # (say v5 from the Evidence Ledger) opened by this older wheel must
@@ -701,6 +719,46 @@ class MemoryStoreV2(MemoryStore):
         except sqlite3.OperationalError as exc:
             logger.debug("memory.db: folded FTS reindex skipped (%s)", exc)
         logger.info("memory.db: migrated schema v2 → v3 (е-folded FTS reindex)")
+
+    def _backup_db_pre_migration(self, target_version: int) -> None:
+        """One-file backup of a LIVE memory.db before its first v5 migration.
+
+        Written only when no same-version backup exists yet, so repeated
+        opens never pile up copies. Best-effort: a failed backup logs and
+        lets the migration proceed — the v5 change is additive (one nullable
+        column) and reversible by file restore.
+        """
+        import shutil as _shutil
+
+        marker = f".bak-links-v{target_version}"
+        try:
+            if not self._db_path.exists():
+                return
+            existing = self._db_path.parent.glob(self._db_path.name + marker + "*")
+            if any(existing):
+                return
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            backup = self._db_path.with_name(
+                self._db_path.name + marker + "-" + stamp
+            )
+            _shutil.copy2(self._db_path, backup)
+            logger.info("memory.db: pre-v%d backup written: %s", target_version, backup.name)
+        except OSError as exc:
+            logger.warning("memory.db: pre-v%d backup failed (%s)", target_version, exc)
+
+    @staticmethod
+    def _migrate_v4_to_v5(conn: sqlite3.Connection) -> None:
+        """v4 → v5: ``memory_links.reason`` (nullable) for typed edges.
+
+        Idempotent: guarded by PRAGMA table_info, so a second open (or a
+        partially migrated DB) adds nothing and loses nothing. Existing
+        rows keep reason=NULL — supersedes edges carry their explanation in
+        the deprecated entry's deprecate_reason. No data is rewritten.
+        """
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(memory_links)")}
+        if "reason" not in cols:
+            conn.execute("ALTER TABLE memory_links ADD COLUMN reason TEXT")
+            logger.info("memory.db: migrated schema v4 → v5 (memory_links.reason)")
 
     @staticmethod
     def _migrate_v3_to_v4(conn: sqlite3.Connection) -> None:
@@ -1876,6 +1934,132 @@ class MemoryStoreV2(MemoryStore):
             )
         return resp
 
+    def link(
+        self,
+        target: str,
+        old_id: Optional[str] = None,
+        old_text: Optional[str] = None,
+        new_id: Optional[str] = None,
+        relation_type: str = "derived_from",
+        reason: str = "",
+    ) -> Dict[str, Any]:
+        """Create an explicit typed edge between two entries (v5).
+
+        Semantics: ``old`` is the SOURCE (the rejected alternative / the
+        origin), ``new`` is the TARGET (the winner / the descendant). This
+        is the write path the causality assignment demanded — without it the
+        typed-edge vocabulary is dead weight ("a feature needs its consumer
+        outside its own package"). supersede/deprecate are untouched: they
+        keep auto-writing ``supersedes``.
+
+        Validation: both ids must exist (8+ char unambiguous prefixes are
+        accepted, cross-target corrected like every other mutation), must
+        differ, the type must be in LINK_RELATION_TYPES, and
+        ``rejected_in_favor_of`` requires a non-empty reason. A duplicate
+        (source, target, relation_type) PK updates reason/created_at in
+        place — an idempotent re-statement, not an error.
+        """
+        if target not in ("memory", "user"):
+            return {"success": False, "error": f"Unknown target '{target}'."}
+        relation_type = (relation_type or "").strip()
+        if relation_type not in LINK_RELATION_TYPES:
+            return {
+                "success": False,
+                "error": (
+                    f"Unknown relation_type '{relation_type}'. Use one of: "
+                    + ", ".join(sorted(LINK_RELATION_TYPES)) + "."
+                ),
+            }
+        reason = (reason or "").strip()
+        if relation_type == "rejected_in_favor_of" and not reason:
+            return {
+                "success": False,
+                "error": (
+                    "rejected_in_favor_of requires a non-empty reason "
+                    "(why the alternative was rejected)."
+                ),
+            }
+        if not (old_id or old_text):
+            return {"success": False, "error": "old_id or old_text is required."}
+        if not new_id:
+            return {"success": False, "error": "new_id is required."}
+
+        outcome: Dict[str, Any] = {}
+
+        def _lk(conn: sqlite3.Connection) -> None:
+            if old_id:
+                src_id, err = self._resolve_entry_id(conn, target, old_id, role="old_id")
+                if src_id is None:
+                    outcome.update({"success": False, "error": err, "no_match": True})
+                    return
+            else:
+                needle = (old_text or "").strip().lower()
+                hits = conn.execute(
+                    "SELECT id FROM memories WHERE target=? AND ulower(content) LIKE ?"
+                    " ORDER BY datetime(created_at) DESC LIMIT 2",
+                    (target, f"%{needle}%"),
+                ).fetchall()
+                if not hits:
+                    outcome.update({"success": False, "no_match": True})
+                    return
+                if len(hits) > 1:
+                    outcome.update({
+                        "success": False,
+                        "error": f"Multiple entries matched '{old_text}'. Be more specific or pass old_id.",
+                    })
+                    return
+                src_id = hits[0]["id"]
+            new_res, new_err = self._resolve_entry_id(conn, target, new_id, role="new_id")
+            if new_res is None:
+                outcome.update({"success": False, "error": new_err, "no_match": True})
+                return
+            if src_id == new_res:
+                outcome.update({
+                    "success": False,
+                    "error": "old and new resolve to the same entry (self-link).",
+                })
+                return
+            src_status = conn.execute(
+                "SELECT status FROM memories WHERE id=?", (src_id,)
+            ).fetchone()
+            new_row = conn.execute(
+                "SELECT status FROM memories WHERE id=?", (new_res,)
+            ).fetchone()
+            if relation_type == "rejected_in_favor_of" and new_row and new_row["status"] == "deprecated":
+                outcome.update({
+                    "success": False,
+                    "error": (
+                        "new_id entry is deprecated — a rejected alternative "
+                        "cannot lose to a dead decision. Old link unchanged."
+                    ),
+                })
+                return
+            existing = conn.execute(
+                "SELECT reason FROM memory_links"
+                " WHERE source_id=? AND target_id=? AND relation_type=?",
+                (src_id, new_res, relation_type),
+            ).fetchone()
+            conn.execute(
+                "INSERT OR REPLACE INTO memory_links"
+                "(source_id, target_id, relation_type, created_at, reason)"
+                " VALUES (?,?,?,?,?)",
+                (src_id, new_res, relation_type, _now(), reason or None),
+            )
+            outcome.update({
+                "success": True,
+                "source_id": src_id,
+                "target_id": new_res,
+                "relation_type": relation_type,
+                "reason": reason or None,
+                "updated_existing": existing is not None,
+                "source_status": src_status["status"] if src_status else None,
+            })
+
+        self._execute_write(_lk)
+        if outcome.get("no_match"):
+            return self._no_match_error("link", target, old_text or old_id)
+        return outcome
+
     def recall(
         self,
         query: str,
@@ -1896,9 +2080,11 @@ class MemoryStoreV2(MemoryStore):
 
         rows = self._search_rows(query, target, types, status, limit)
         neighbors: Dict[str, List[Dict[str, Any]]] = {}
+        links: Dict[str, List[Dict[str, Any]]] = {}
         if rows:
             self._bump_access([r["id"] for r in rows])
             neighbors = self.supersedes_neighbors([r["id"] for r in rows])
+            links = self.link_neighbors([r["id"] for r in rows])
         self.log_recall(
             "memory-read", None,
             _query_stems(query) + _query_exact_terms(query),
@@ -1919,6 +2105,21 @@ class MemoryStoreV2(MemoryStore):
             # produce byte-identical output to the pre-P1 surface.
             if neighbors.get(r["id"]):
                 item["supersedes"] = neighbors[r["id"]]
+            # v5 causality: non-supersedes 1-hop neighbors + the transitive
+            # «what was tried before» thread. Attached only when present —
+            # a link-free store renders exactly as before.
+            if links.get(r["id"]):
+                # supersedes уже показан однострочным полем выше — в links
+                # оставляем только остальные типы (экономность retrieved-блока).
+                item["links"] = [
+                    l for l in links[r["id"]] if l.get("relation") != "supersedes"
+                ]
+                if not item["links"]:
+                    del item["links"]
+            if r["type"] in ("decision", "constraint"):
+                thread = self.predecessor_thread(r["id"])
+                if thread:
+                    item["history"] = thread
             results.append(item)
 
         resp = {
@@ -2131,9 +2332,20 @@ class MemoryStoreV2(MemoryStore):
         # 1-hop supersedes provenance (P1): the recalled trajectory, not just
         # the final state — what each entry replaced, and when it was decided.
         neighbors = self.supersedes_neighbors([c["id"] for c in out])
+        links = self.link_neighbors([c["id"] for c in out])
         for cand in out:
             if neighbors.get(cand["id"]):
                 cand["supersedes"] = neighbors[cand["id"]]
+            if links.get(cand["id"]):
+                cand["links"] = [
+                    l for l in links[cand["id"]] if l.get("relation") != "supersedes"
+                ]
+                if not cand["links"]:
+                    del cand["links"]
+            if cand.get("type") in ("decision", "constraint"):
+                thread = self.predecessor_thread(cand["id"])
+                if thread:
+                    cand["history"] = thread
         return out
 
     def supersedes_neighbors(
@@ -2175,6 +2387,147 @@ class MemoryStoreV2(MemoryStore):
             if len(bucket) < 3:
                 bucket.append(entry)
         return out
+
+    def link_neighbors(self, row_ids: Sequence[str]) -> Dict[str, List[Dict[str, Any]]]:
+        """1-hop neighbors over EVERY relation type (v5), both directions.
+
+        supersedes_neighbors() stays as the supersedes-only back-compat view;
+        this is its generalization: an edge counts when the row is either
+        endpoint — supersedes edges point winner→loser while
+        rejected_in_favor_of edges point rejected→winner, so a one-sided
+        query would miss half the vocabulary. Capped at 3 neighbors per
+        (row, relation_type); reason rides along when present. Returns
+        ``{row_id: [neighbor, ...]}``; rows without neighbors are omitted.
+        """
+        ids = [rid for rid in (row_ids or []) if rid]
+        if not ids:
+            return {}
+        placeholders = ",".join("?" * len(ids))
+        # JOIN both endpoints of every edge that touches the queried rows:
+        # an edge between two queried rows must surface as a neighbor of
+        # each of them, and the neighbor's metadata (content/type/status)
+        # belongs to the OTHER side.
+        rows = self._query(
+            "SELECT l.source_id AS sid, l.target_id AS tid, l.relation_type AS rel,"
+            " l.reason AS reason,"
+            " sm.content AS scontent, sm.type AS stype, sm.status AS sstatus,"
+            " sm.created_at AS screated,"
+            " tm.content AS tcontent, tm.type AS ttype, tm.status AS tstatus,"
+            " tm.created_at AS tcreated"
+            " FROM memory_links l"
+            " JOIN memories sm ON sm.id = l.source_id"
+            " JOIN memories tm ON tm.id = l.target_id"
+            f" WHERE l.source_id IN ({placeholders}) OR l.target_id IN ({placeholders})",
+            tuple(ids) + tuple(ids),
+        )
+        out: Dict[str, List[Dict[str, Any]]] = {}
+        per_type: Dict[Tuple[str, str], int] = {}
+        ids_set = set(ids)
+        # Direction names per edge type, from the queried row's viewpoint:
+        # the neighbor either lost to / was replaced by this row, or the
+        # reverse. An edge between TWO queried rows attaches to both.
+        _DIRECTION = {
+            ("supersedes", "source"): "replaced",
+            ("supersedes", "target"): "superseded_by",
+            ("rejected_in_favor_of", "source"): "lost_to",
+            ("rejected_in_favor_of", "target"): "alternative",
+            ("derived_from", "source"): "origin",
+            ("derived_from", "target"): "derived",
+        }
+        for r in rows:
+            for mine, other, side in (
+                (r["sid"], r["tid"], "source"),
+                (r["tid"], r["sid"], "target"),
+            ):
+                if mine not in ids_set or other == mine:
+                    continue
+                key = (mine, r["rel"])
+                if per_type.get(key, 0) >= 3:
+                    continue
+                per_type[key] = per_type.get(key, 0) + 1
+                if side == "source":
+                    content, etype, status, created = (
+                        r["tcontent"], r["ttype"], r["tstatus"], r["tcreated"],
+                    )
+                else:
+                    content, etype, status, created = (
+                        r["scontent"], r["stype"], r["sstatus"], r["screated"],
+                    )
+                out.setdefault(mine, []).append({
+                    "id": other,
+                    "short_id": other[:8] if other else None,
+                    "relation": r["rel"],
+                    "direction": _DIRECTION.get((r["rel"], side), "related"),
+                    "content": (content or "")[:160],
+                    "type": etype,
+                    "status": status,
+                    "reason": r["reason"],
+                    "created_at": created,
+                })
+        return out
+
+    _THREAD_MAX_DEPTH = 10
+
+    def predecessor_thread(self, row_id: str) -> List[Dict[str, Any]]:
+        """Transitive «what was tried before this» thread for one entry (v5).
+
+        BFS over the losing/origin side of the graph, ≤``_THREAD_MAX_DEPTH``
+        hops: outgoing ``supersedes`` (what this entry replaced), incoming
+        ``rejected_in_favor_of`` (what lost to it), outgoing ``derived_from``
+        (what it grew out of). A pure chain A→X→Y→D read from D returns
+        [Y, X, A] — the guarantee the causality assignment asked for:
+        lifting the winner shows every rejected alternative with its
+        reason, so a dead branch cannot be re-proposed unnoticed. The
+        visited-set drops cycles; the depth cap bounds the walk.
+
+        Iterative BFS rather than one recursive CTE: the closure mixes two
+        edge directions (see link_neighbors) and the edge set is tiny —
+        a reversed-UNION CTE would buy nothing but complexity here.
+        """
+        row_id = (row_id or "").strip()
+        if not row_id:
+            return []
+        thread: List[Dict[str, Any]] = []
+        visited = {row_id}
+        frontier = [row_id]
+        for _depth in range(self._THREAD_MAX_DEPTH):
+            if not frontier:
+                break
+            placeholders = ",".join("?" * len(frontier))
+            rows = self._query(
+                "SELECT l.relation_type AS rel,"
+                " COALESCE(l.reason, m.deprecate_reason) AS reason,"
+                " m.id AS nid, m.content AS ncontent, m.status AS nstatus,"
+                " m.created_at AS ncreated"
+                " FROM memory_links l"
+                " JOIN memories m ON m.id = CASE"
+                "   WHEN l.relation_type IN ('supersedes','derived_from')"
+                "     THEN l.target_id ELSE l.source_id END"
+                f" WHERE (l.relation_type IN ('supersedes','derived_from')"
+                f"        AND l.source_id IN ({placeholders}))"
+                f"    OR (l.relation_type='rejected_in_favor_of'"
+                f"        AND l.target_id IN ({placeholders}))"
+                " ORDER BY datetime(m.created_at)",
+                tuple(frontier) * 2,
+            )
+            next_frontier: List[str] = []
+            for r in rows:
+                loser = r["nid"]
+                if loser in visited:
+                    continue
+                visited.add(loser)
+                next_frontier.append(loser)
+                thread.append({
+                    "id": loser,
+                    "short_id": loser[:8],
+                    "relation": r["rel"],
+                    "content": (r["ncontent"] or "")[:160],
+                    "status": r["nstatus"],
+                    "reason": r["reason"],
+                    "created_at": r["ncreated"],
+                })
+            frontier = next_frontier
+        return thread
 
     def choice_report(self, days: int = 7) -> Dict[str, Any]:
         """Choice-memory digest: recent decision changes + active tensions.

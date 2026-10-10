@@ -1067,6 +1067,8 @@ def memory_tool(
     written_by: str = None,
     old_id: str = None,
     superseded_by_id: str = None,
+    new_id: str = None,
+    relation_type: str = None,
     store: Optional[MemoryStore] = None,
 ) -> str:
     """
@@ -1224,6 +1226,32 @@ def memory_tool(
             old_id=old_id, superseded_by_id=superseded_by_id,
         )
 
+    elif action == "link":
+        if not _is_v2:
+            return tool_error(
+                "Link requires the v2 store (memory.store_v2: true in config).",
+                success=False,
+            )
+        if not old_id and not old_text:
+            return tool_error(
+                "old_id or old_text is required for 'link' (the rejected "
+                "alternative / origin).",
+                success=False,
+            )
+        if not new_id:
+            return tool_error(
+                "new_id is required for 'link' (the winning/derived entry).",
+                success=False,
+            )
+        result = store.link(
+            target,
+            old_id=old_id,
+            old_text=old_text,
+            new_id=new_id,
+            relation_type=relation_type or "derived_from",
+            reason=reason or "",
+        )
+
     elif action == "read":
         if not _is_v2:
             return tool_error(
@@ -1236,7 +1264,7 @@ def memory_tool(
         result = store.recall(search_query, target=target)
 
     else:
-        return tool_error(f"Unknown action '{action}'. Use: add, replace, remove, supersede, deprecate, read", success=False)
+        return tool_error(f"Unknown action '{action}'. Use: add, replace, remove, supersede, deprecate, link, read", success=False)
 
     return json.dumps(result, ensure_ascii=False)
 
@@ -1304,6 +1332,9 @@ MEMORY_SCHEMA = {
         "THE way to change a decision), "
         "deprecate (retire an entry -- old_id or old_text; optional superseded_by_id "
         "links an already-added successor by exact id), "
+        "link (create a typed causal edge between two existing entries -- "
+        "rejected_in_favor_of / derived_from; use right after fixing a decision "
+        "that had rejected alternatives, so they never get re-proposed), "
         "read (search memory by query before proposing ideas or making decisions).\n\n"
         "ARCHITECTURE (two tiers): the hot tier is a compact snapshot with a bounded "
         "char budget injected into the system prompt at session start; entries beyond "
@@ -1333,7 +1364,7 @@ MEMORY_SCHEMA = {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["add", "replace", "remove", "supersede", "deprecate", "read"],
+                "enum": ["add", "replace", "remove", "supersede", "deprecate", "link", "read"],
                 "description": "The action to perform."
             },
             "target": {
@@ -1357,6 +1388,15 @@ MEMORY_SCHEMA = {
                 "type": "string",
                 "description": "Id of the successor entry for 'deprecate' — links the pair when the new entry was already added separately. Full UUID or unambiguous 8+ char prefix. Invalid, ambiguous or deprecated successor ids fail the whole call without changing anything."
             },
+            "new_id": {
+                "type": "string",
+                "description": "For 'link': the winning/derived entry (edge TARGET). Full UUID or unambiguous 8+ char prefix."
+            },
+            "relation_type": {
+                "type": "string",
+                "enum": ["supersedes", "rejected_in_favor_of", "derived_from"],
+                "description": "For 'link'. rejected_in_favor_of: old_id is a rejected alternative, new_id won (reason REQUIRED — why it lost). derived_from: the decision grew out of old_id. supersedes is normally auto-written by supersede/deprecate — call link with it only to repair a missing edge."
+            },
             "type": {
                 "type": "string",
                 "enum": ["fact", "decision", "constraint", "pattern", "preference"],
@@ -1377,10 +1417,11 @@ MEMORY_SCHEMA = {
             "reason": {
                 "type": "string",
                 "description": (
-                    "Why the entry changed (for 'supersede' and 'deprecate') — "
-                    "human-readable, becomes the deprecate_reason in the audit trail. "
-                    "Linking is done by ids (supersede / superseded_by_id), not by "
-                    "reason text."
+                    "Why the entry changed (for 'supersede' and 'deprecate') or why "
+                    "the alternative lost (for 'link' with rejected_in_favor_of — "
+                    "required there) — human-readable, stored in the audit trail. "
+                    "Entry linking is done by ids (supersede / superseded_by_id / "
+                    "new_id), not by reason text."
                 ),
             },
         },
@@ -1405,6 +1446,10 @@ registry.register(
         importance=args.get("importance"),
         query=args.get("query"),
         reason=args.get("reason"),
+        old_id=args.get("old_id"),
+        new_id=args.get("new_id"),
+        relation_type=args.get("relation_type"),
+        superseded_by_id=args.get("superseded_by_id"),
         store=kw.get("store")),
     check_fn=check_memory_requirements,
     emoji="🧠",
