@@ -31,7 +31,7 @@ Everything lives in the same tables. When the snapshot budget overflows, the lea
 |-------|---------|
 | `memories` | Every entry: `type`, `importance`, `status` (`active`/`dormant`/`archived`/`deprecated`/`pinned`), provenance columns, `access_count` |
 | `memories_fts` | FTS5 full-text index over entry content |
-| `memory_links` | `supersedes` links between decisions (see [provenance](#decision-provenance-supersedes-links)) |
+| `memory_links` | typed causal edges between entries (`supersedes` auto-written by supersede/deprecate; `rejected_in_favor_of` / `derived_from` via `link`), each with an optional `reason` (schema v5; see [provenance](#decision-provenance-supersedes-links)) |
 | `memory_recall_log` | Recall audit log feeding `hermes memory report` |
 | `memory_aliases` | Cache of the synonym dictionary from `memory.aliases` in config.yaml |
 
@@ -66,6 +66,7 @@ memory(action="read", target="memory", query="vpn сервер")
 - **remove** — hard delete. For garbage only.
 - **supersede** — the atomic decision change: new entry active + old entry deprecated + `supersedes` link, in one transaction (see below). The preferred way to change any standing decision.
 - **deprecate** — retire an entry (`old_id` or `old_text`), or link an already-added successor via `superseded_by_id`. Hidden from retrieval and snapshot, kept for audit with the reason.
+- **link** — create a typed causal edge between two existing entries (`old_id`/`old_text` = the rejected alternative or origin, `new_id` = the winner or descendant). Types: `rejected_in_favor_of` (why the alternative lost — **required** reason), `derived_from` (the decision grew out of the other entry), `supersedes` (normally auto-written — use only to repair a missing edge). Call it right after fixing a decision that had rejected alternatives, so a dead branch can never be re-proposed unnoticed.
 - **read** — full-text search over the *entire* cold store, including entries not in your current prompt. This is the primary "what do I know about X" tool.
 
 Entry types: `fact` (default), `decision` (a choice made — include the reason), `constraint` (a rule to respect), `preference`, `pattern`. `decision` and `constraint` get a `[type]` prefix in the prompt snapshot so the model treats them as binding. `importance` (0..1, default 0.5) orders survival in the snapshot budget; `pinned` status beats importance.
@@ -80,7 +81,7 @@ Queries go through a recall-oriented funnel:
 
 Russian ё/е spelling divergence (`велотренажёр` vs `велотренажер`) is folded on **both** sides — the full-text index and every query path — so either spelling finds either. Stored entries keep their original spelling; the fold lives in the search layer only.
 
-Results carry `type`, `status`, `importance`, and — when the entry supersedes another — a `supersedes` block with the predecessor's id, date and content preview.
+Results carry `type`, `status`, `importance`, and — when the entry supersedes another — a `supersedes` block with the predecessor's id, date and content preview. Decision/constraint results may also carry a `links` block (1-hop neighbors of every relation type, with the relation, direction and reason) and a `history` block: the transitive «what was tried before this» thread (up to 10 hops back through superseded entries and rejected alternatives, one link per entry with date and reason). When a winner surfaces, everything that lost to it surfaces with it — reading the chosen channel also shows the rejected ones and why they lost.
 
 ### Decision provenance (`supersede` + `supersedes` links)
 
@@ -116,7 +117,7 @@ When several ACTIVE `decision`/`constraint` entries genuinely overlap, one of th
 - `hermes memory report` prints the full candidate count plus the top pairs (a display cap never masquerades as the total), next to the decisions-changed digest (`now:` / `was:` with dates and reasons).
 - The per-turn context pack deliberately does NOT inject tensions: the matcher is diagnostic until it proves precision on live data.
 
-### Graph integrity (schema v4)
+### Graph integrity (schema v5)
 
 Every `memory_links` edge references two existing entries by full UUID, enforced by foreign keys (`ON DELETE CASCADE`) plus a no-self-loop check — the pre-v4 database carried 14 manually backfilled edges with 8-char display ids that no JOIN could read. The v3→v4 migration resolves short ids to full UUIDs by unique prefix; anything unresolvable is recorded in `meta` (see `migration issues` in the report), never dropped silently. `hermes memory report` shows the graph summary: total/valid/orphan edges, `supersedes` vs structural counts, and foreign-key violations.
 
