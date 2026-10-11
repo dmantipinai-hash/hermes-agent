@@ -1,8 +1,13 @@
 ---
 name: memory-store-maintenance
 description: "Safe Hermes memory edits. Trigger: replace/supersede fail."
+version: 1.1.0
 author: Dmitry + Hermes Agent
 license: MIT
+platforms: [linux, macos, windows]
+metadata:
+  hermes:
+    tags: [Memory, Hermes, Maintenance, SQLite, Debugging, Supersede]
 ---
 
 # Memory Store Maintenance
