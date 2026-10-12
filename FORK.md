@@ -12,8 +12,19 @@ upstream release**.
 ## Version lineage — read this before touching versions
 
 - **The fork has its own release line: `v1.1` and onward** (GitHub Releases
-  of this repository). Current release: **`v1.12` (2026-10-05) — the
-  orchestration-autonomy release**: guidance comments auto-resolve
+  of this repository). Current release: **`v1.13` (2026-10-12) — the
+  memory-causality & calm-channel release**: typed causal links in memory
+  (schema v5 — rejected alternatives link to winning decisions with a
+  REQUIRED reason; `memory(action='link')`; reading a decision lifts its
+  full history thread), the kanban digest delivery mode (informational
+  wake events buffer into ONE hourly summary wake per window; blocked /
+  gave_up / crashed / triage still wake instantly; `kanban.digest_window`
+  + `digest_default` config, one-line rollback), and the cronjob profile
+  passthrough fix (the registry lambda silently dropped
+  `profile`/`attach_to_session`; full lambda-schema audit of the tool
+  registry found no other drops). Token-economy effect of the digest mode
+  to be confirmed on the next weekly metrics snapshot. `v1.12`
+  (2026-10-05) — the orchestration-autonomy release: guidance comments auto-resolve
   `needs_input` blocks (and route a reviewer's guidance back to the
   implementer), `needs_input` blockers get a structured triage digest
   posted to the card plus a short digest wake to subscribers, and workers
