@@ -94,6 +94,9 @@ describe('PreviewPane console state', () => {
     const webview = rendered.container.querySelector('webview')
 
     expect(webview).toBeInstanceOf(HTMLElement)
+    // Локи, раунд 11: без allowpopups Electron режет target=_blank на уровне
+    // тега — popup-хендлер BrowserHost не вызывается вовсе.
+    expect(webview?.getAttribute('allowpopups')).toBe('')
 
     act(() => {
       webview?.dispatchEvent(

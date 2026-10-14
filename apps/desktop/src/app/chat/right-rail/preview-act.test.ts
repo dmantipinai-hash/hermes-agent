@@ -373,6 +373,84 @@ describe('actOnActivePreview (drive_preview tool)', () => {
   })
 
   // Раунд 9, БАГ A: press не-печатной клавиши не должен вставлять литерал.
+  // Раунд 11 / Ozon: submit уносит страницу раньше finish-проверки, если
+  // реальный ввод вставил у каретки. Проба ДО Enter, репар in-page, потом Enter.
+  it('repairs a mid-inserted type through the in-page path BEFORE the submit Enter', async () => {
+    const tabId = openBrowserTab()
+    const send = vi.fn()
+    const calls: string[] = []
+
+    cleanups.push(
+      registerPreviewScriptRunner(tabId, async code => {
+        calls.push(
+          (code.includes('landedExact') ? 'P' : '-') +
+            (code.includes('"kind":"locate"') ? 'L' : '-') +
+            (code.includes('"kind":"type"') ? 'T' : '-') +
+            ':' + code.length
+        )
+
+        // Проба отличается уникальным маркером wait(80): у неё есть и
+        // landedExact, и вложенный locate — пересечение флагов путает ветки.
+        if (code.includes('wait(80)')) {
+          // буквы дошли, но у каретки — не ровно
+          return JSON.stringify({ landedExact: false })
+        }
+
+        if (code.includes('"kind":"locate"')) {
+          return JSON.stringify({ acted: 'looking at input "Поиск"', point: { x: 90, y: 30 }, success: true, typable: true })
+        }
+
+        // scripted-замена и finish
+        return JSON.stringify({ elements: [], hit: { tag: 'INPUT', trusted: true }, success: true })
+      })
+    )
+    cleanups.push(registerPreviewInput(tabId, { focus: vi.fn(), send }))
+
+    const result = await actOnActivePreview({ kind: 'type', ref: '@e1', submit: true, text: 'плов' })
+
+    // проба была, репар был, и Enter ушёл ПОСЛЕ репара
+    // проба была, репар был, и Enter ушёл
+    const probeIndex = calls.findIndex(c => c.startsWith('PL'))
+    const repairIndex = calls.findIndex(c => c.startsWith('--T'))
+
+    expect(probeIndex).toBeGreaterThan(-1)
+    expect(repairIndex).toBeGreaterThan(probeIndex)
+
+    const enterIndex = send.mock.calls.findIndex(([event]) => event.type === 'keyDown' && event.keyCode === 'Enter')
+
+    expect(enterIndex).toBeGreaterThan(-1)
+    expect(result.success).toBe(true)
+  })
+
+  it('skips the repair when the typed text is already exact before Enter', async () => {
+    const tabId = openBrowserTab()
+    const send = vi.fn()
+    let scriptedRan = false
+
+    cleanups.push(
+      registerPreviewScriptRunner(tabId, async code => {
+        if (code.includes('"kind":"locate"')) {
+          return JSON.stringify({ acted: 'looking at input "Поиск"', point: { x: 90, y: 30 }, success: true, typable: true })
+        }
+
+        if (code.includes('landedExact')) {
+          return JSON.stringify({ landedExact: true })
+        }
+
+        // любой другой не-probe не-locate скрипт = scripted-репар
+        scriptedRan = true
+
+        return JSON.stringify({ elements: [], hit: { tag: 'INPUT', trusted: true }, success: true })
+      })
+    )
+    cleanups.push(registerPreviewInput(tabId, { focus: vi.fn(), send }))
+
+    await actOnActivePreview({ kind: 'type', ref: '@e1', submit: true, text: 'плов' })
+
+    expect(scriptedRan).toBe(false)
+    expect(send.mock.calls.some(([event]) => event.keyCode === 'Enter')).toBe(true)
+  })
+
   it('activates a button with a real click when Enter is pressed on it (#live round 9)', async () => {
     const tabId = openBrowserTab()
     const send = vi.fn()
