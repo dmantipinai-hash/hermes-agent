@@ -63,7 +63,9 @@ def test_scroll_needs_no_target_and_validates_its_destination():
         return json.dumps({"success": True})
 
     ap.drive_preview_tool(action="scroll", callback=cb)
-    assert seen == {"action": "scroll"}
+    # v2 (BrowserHost): каждое действие несёт идемпотентный actionId
+    assert seen["action"] == "scroll"
+    assert seen["actionId"].startswith("drive_")
 
     result = json.loads(ap.drive_preview_tool(action="scroll", to="sideways", callback=cb))
     assert "to must be one of" in result["error"]
@@ -79,7 +81,12 @@ def test_payload_forwards_only_what_was_given():
         callback=lambda p: seen.update(p) or json.dumps({"success": True}),
     )
 
-    assert seen == {"action": "type", "ref": "@e5", "text": "hunter2", "submit": True}
+    assert seen["action"] == "type"
+    assert seen["ref"] == "@e5"
+    assert seen["text"] == "hunter2"
+    assert seen["submit"] is True
+    assert seen["actionId"].startswith("drive_")
+    assert set(seen) == {"action", "actionId", "ref", "submit", "text"}
 
 
 def test_numeric_arguments_are_validated():

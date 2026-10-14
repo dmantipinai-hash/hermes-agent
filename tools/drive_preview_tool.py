@@ -21,6 +21,7 @@ desktop-sourced sessions.
 """
 
 import json
+import uuid
 from typing import Callable, Optional
 
 from tools.registry import registry, tool_error
@@ -82,6 +83,7 @@ def drive_preview_tool(
         payload = {
             name: val
             for name, val in (
+                ("actionId", f"drive_{uuid.uuid4().hex[:12]}"),
                 ("action", verb),
                 ("ref", ref),
                 ("selector", selector),
@@ -109,8 +111,15 @@ def drive_preview_tool(
         )
 
     # The renderer answers with a JSON object; pass it through, else wrap it.
+    # v2 (BrowserHost, фаза 1b): main добавляет verdict/path/events_since_last
+    # и пересчитывает success (uncertain — НЕ успех; модели стоит сделать
+    # elements и убедиться). actionId сохраняется для идемпотентности ретрая.
     try:
-        return json.dumps(json.loads(raw), ensure_ascii=False)
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict) and parsed.get("v") == 2:
+            if "actionId" not in parsed and payload.get("actionId"):
+                parsed["actionId"] = payload["actionId"]
+        return json.dumps(parsed, ensure_ascii=False)
     except (TypeError, ValueError):
         return json.dumps({"text": str(raw)}, ensure_ascii=False)
 

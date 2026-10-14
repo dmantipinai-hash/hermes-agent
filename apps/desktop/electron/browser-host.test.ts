@@ -1,0 +1,261 @@
+/**
+ * Unit tests for the BrowserHost core on fakes (план §2.1): registry policy,
+ * queue serialization, actionId idempotency, the 20 s budget, owner gating,
+ * and the nav event ring. No Electron — everything the core needs is injected.
+ */
+
+import { test } from 'vitest'
+
+import { guestRegistrationError } from './browser-host-policy'
+import { BrowserHostCore, type BrowserHostDebugger, type BrowserHostDeps, type BrowserHostGuestWebContents } from './browser-host'
+
+const PARTITION = { partition: true }
+
+interface FakeGuest extends BrowserHostGuestWebContents {
+  __fire(event: string, ...args: unknown[]): void
+}
+
+function fakeDebugger(): BrowserHostDebugger {
+  return {
+    attach() {},
+    detach() {},
+    on() {},
+    sendCommand: () => Promise.resolve({})
+  }
+}
+
+function fakeGuest(id: number, hostId: number): FakeGuest {
+  const listeners = new Map<string, Array<(...args: unknown[]) => void>>()
+
+  return {
+    id,
+    getType: () => 'webview',
+    isDestroyed: () => false,
+    session: PARTITION,
+    hostWebContents: { id: hostId },
+    on(event, listener) {
+      const list = listeners.get(event) ?? []
+      list.push(listener)
+      listeners.set(event, list)
+    },
+    send() {},
+    debugger: fakeDebugger(),
+    __fire(event, ...args) {
+      for (const fn of listeners.get(event) ?? []) {
+        fn({}, ...args)
+      }
+    }
+  }
+}
+
+function makeDeps(overrides: Partial<BrowserHostDeps> = {}): BrowserHostDeps {
+  let seq = 0
+
+  return {
+    webContentsFromId: () => undefined,
+    partitionSession: () => PARTITION,
+    deliverExecute: () => {},
+    newActionId: () => `a_${++seq}`,
+    now: () => Date.now(),
+    setTimeout: (fn, ms) => setTimeout(fn, ms),
+    clearTimeout: handle => clearTimeout(handle as Parameters<typeof clearTimeout>[0]),
+    ...overrides
+  }
+}
+
+/** Стенд с одним зарегистрированным браузером: гость 11 в окне 7. */
+function harness(overrides: Partial<BrowserHostDeps> = {}): {
+  core: BrowserHostCore
+  executed: Array<{ actionId: string; payload: Record<string, unknown> }>
+  guest: FakeGuest
+} {
+  const guest = fakeGuest(11, 7)
+  const executed: { actionId: string; payload: Record<string, unknown> }[] = []
+  const core = new BrowserHostCore(
+    makeDeps({
+      webContentsFromId: id => (id === 11 ? guest : undefined),
+      deliverExecute: (_hostId, request) => {
+        executed.push(request)
+      },
+      ...overrides
+    })
+  )
+
+  const registered = core.register({ tabId: 'url:browser', webContentsId: 11 }, 7)
+
+  if (!registered.ok) {
+    throw new Error('harness guest failed to register: ' + registered.error)
+  }
+
+  return { core, executed, guest }
+}
+
+const tick = () => new Promise<void>(resolve => setTimeout(resolve, 5))
+
+test('guestRegistrationError: только webview-гость нашего окна проходит', () => {
+  const ok = { type: 'webview', destroyed: false, session: PARTITION, hostWebContentsId: 7 }
+
+  assertEq(guestRegistrationError(ok, 7), null)
+  assertEq(guestRegistrationError({ ...ok, type: 'browser' }, 7), 'not a webview guest')
+  assertEq(guestRegistrationError({ ...ok, hostWebContentsId: 99 }, 7), 'guest is embedded in another window')
+  assertEq(guestRegistrationError({ ...ok, destroyed: true }, 7), 'webContents is destroyed')
+})
+
+test('register: чужая партиция и несуществующий webContents отказаны', () => {
+  const guest = fakeGuest(11, 7)
+  const core = new BrowserHostCore(makeDeps({ webContentsFromId: id => (id === 11 ? guest : undefined) }))
+
+  assertEq(core.register({ tabId: 'url:browser', webContentsId: 42 }, 7).error, 'webContents not found')
+
+  const foreign = fakeGuest(12, 7)
+  foreign.session = { other: true }
+  const withForeign = new BrowserHostCore(makeDeps({ webContentsFromId: id => (id === 12 ? foreign : undefined) }))
+
+  assertEq(
+    withForeign.register({ tabId: 'url:browser', webContentsId: 12 }, 7).error,
+    'guest partition is not persist:hermes-preview'
+  )
+})
+
+test('act: очередь сериализует — второе действие ждёт первого', async () => {
+  const { core, executed } = harness()
+
+  const first = core.act({ actionId: 'a1', payload: { kind: 'click' } })
+  const second = core.act({ actionId: 'a2', payload: { kind: 'type' } })
+
+  await tick()
+  assertEq(executed.length, 1, 'первое доставлено, второе ждёт')
+
+  core.actResult('a1', { success: true, acted: 'clicked' })
+  assertEq((await first).verdict, 'done')
+
+  await tick()
+  assertEq(executed.length, 2)
+
+  core.actResult('a2', { success: false, error: 'nope' })
+  const r2 = await second
+
+  assertEq(r2.verdict, 'failed')
+  assertEq(r2.success, false)
+})
+
+test('act: повтор того же actionId возвращает кэш и НЕ исполняет дважды', async () => {
+  const { core, executed } = harness()
+
+  const first = core.act({ actionId: 'same', payload: { kind: 'click' } })
+  await tick()
+  core.actResult('same', { success: true, acted: 'clicked' })
+  await first
+
+  const retried = await core.act({ actionId: 'same', payload: { kind: 'click' } })
+
+  assertEq(retried.verdict, 'done')
+  assertEq(executed.length, 1, 'исполнение одно')
+})
+
+test('act: бюджет даёт uncertain, поздний результат обновляет кэш', async () => {
+  let budgetFn: (() => void) | null = null
+  const guest = fakeGuest(11, 7)
+  const core = new BrowserHostCore(
+    makeDeps({
+      webContentsFromId: id => (id === 11 ? guest : undefined),
+      deliverExecute: () => {},
+      setTimeout: fn => {
+        budgetFn = fn
+
+        return 1
+      },
+      clearTimeout: () => {}
+    })
+  )
+  core.register({ tabId: 'url:browser', webContentsId: 11 }, 7)
+
+  const promise = core.act({ actionId: 'slow', payload: { kind: 'type' } })
+  await tick()
+
+  if (!budgetFn) {
+    throw new Error('бюджет не заведён')
+  }
+  budgetFn()
+
+  const timed = await promise
+  assertEq(timed.verdict, 'uncertain')
+  assertEq(timed.success, false)
+
+  // движок ответил позже истины — повтор выучит её из кэша
+  core.actResult('slow', { success: true, acted: 'typed' })
+  const retry = await core.act({ actionId: 'slow', payload: { kind: 'type' } })
+  assertEq(retry.verdict, 'done')
+})
+
+test('act: paused by user — действия не встают в очередь', async () => {
+  const { core, executed } = harness()
+
+  core.setOwner('url:browser', 'paused')
+
+  const out = await core.act({ payload: { kind: 'click' }, actionId: 'p1' })
+
+  assertEq(out.verdict, 'failed')
+  assertOk(String(out.error).includes('paused by user'))
+  assertEq(executed.length, 0)
+})
+
+test('unregister: очередь гасится с failed', async () => {
+  const { core } = harness()
+
+  const first = core.act({ actionId: 'd1', payload: { kind: 'click' } })
+  const queued = core.act({ actionId: 'd2', payload: { kind: 'click' } })
+  await tick()
+
+  core.unregister('url:browser')
+
+  assertEq((await first).verdict, 'failed')
+  assertEq((await queued).verdict, 'failed')
+})
+
+test('events: did-navigate пишет nav-события, ответ несёт events_since_last', async () => {
+  const { core, guest } = harness()
+
+  guest.__fire('did-navigate', 'http://a.test/1')
+  guest.__fire('did-navigate', 'http://a.test/2')
+
+  const promise = core.act({ actionId: 'e1', payload: { kind: 'elements' } })
+  await tick()
+  core.actResult('e1', { success: true })
+  const out = await promise
+
+  assertEq(out.events_since_last.length, 2)
+  assertEq(out.events_since_last[0].kind, 'nav')
+  assertEq(out.events_since_last[0].url, 'http://a.test/1')
+
+  // второй ответ — без уже доставленных
+  const next = core.act({ actionId: 'e2', payload: { kind: 'elements' } })
+  await tick()
+  core.actResult('e2', { success: true })
+
+  assertEq((await next).events_since_last.length, 0)
+})
+
+test('act: без зарегистрированных вкладок — внятный отказ', async () => {
+  const core = new BrowserHostCore(makeDeps())
+
+  const out = await core.act({ payload: { kind: 'click' }, actionId: 'x1' })
+
+  assertEq(out.verdict, 'failed')
+  assertOk(String(out.error).includes('no preview tab'))
+})
+
+function assertEq(actual: unknown, expected: unknown, message = ''): void {
+  const a = JSON.stringify(actual)
+  const b = JSON.stringify(expected)
+
+  if (a !== b) {
+    throw new Error(`${message || 'assertEq'}: ${a} !== ${b}`)
+  }
+}
+
+function assertOk(value: unknown, message = ''): void {
+  if (!value) {
+    throw new Error(`assertOk failed: ${message}`)
+  }
+}

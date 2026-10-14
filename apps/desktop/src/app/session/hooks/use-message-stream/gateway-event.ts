@@ -1473,23 +1473,37 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
             })
 
           if (isActiveEvent) {
-            void loadPreviewEngine()
-              .then(run =>
-                run({
-                  amount: payload?.amount,
-                  key: payload?.key,
-                  kind: payload?.action ?? '',
-                  max: payload?.max,
-                  ref: payload?.ref,
-                  selector: payload?.selector,
-                  submit: payload?.submit,
-                  text: payload?.text,
-                  to: payload?.to as PreviewActAction['to']
-                })
-              )
-              .then(answer, error =>
-                answer({ error: error instanceof Error ? error.message : String(error), success: false })
-              )
+            // Фаза 1b: действие уходит в BrowserHost в main (реестр + очередь
+            // + вердикт v2), main делегирует исполнение обратно сюда же —
+            // исполнителем служит тот же legacy-движок (browser-host-executor).
+            // Без моста (старый preload / юнит-тесты) — прежний прямой вызов.
+            const action = {
+              amount: payload?.amount,
+              key: payload?.key,
+              kind: payload?.action ?? '',
+              max: payload?.max,
+              ref: payload?.ref,
+              selector: payload?.selector,
+              submit: payload?.submit,
+              text: payload?.text,
+              to: payload?.to as PreviewActAction['to']
+            }
+            const relay = window.hermesDesktop?.browserHost?.act
+
+            void (relay
+              ? relay({
+                  actionId: typeof payload?.actionId === 'string' ? payload.actionId : undefined,
+                  tabId: typeof payload?.tabId === 'string' ? payload.tabId : undefined,
+                  payload: action as unknown as Record<string, unknown>
+                }).then(answer, error =>
+                  answer({ error: error instanceof Error ? error.message : String(error), success: false })
+                )
+              : loadPreviewEngine()
+                  .then(run => run(action))
+                  .then(answer, error =>
+                    answer({ error: error instanceof Error ? error.message : String(error), success: false })
+                  )
+            )
           } else {
             void answer({
               error: 'The in-app browser only takes actions in the session the user is looking at.',

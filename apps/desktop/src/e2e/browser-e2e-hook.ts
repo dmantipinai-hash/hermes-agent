@@ -72,10 +72,15 @@ export function installBrowserE2EHook(target: Window = window): void {
     },
 
     async browserAct(action) {
-      // Dynamic for the same reason the gateway bridge loads it on demand:
-      // the engine module is heavy (it stringifies the in-page sources) and
-      // has no business loading in a non-E2E run — the hook itself is the
-      // only importer here, and only when installed.
+      // Фаза 1b: действие идёт через BrowserHost в main — тот же путь, что и
+      // у шлюза (реестр + очередь + вердикт v2). Без моста (юнит-тесты) —
+      // прямой вызов движка, чтобы хук остался работоспособным в jsdom.
+      const relay = target.hermesDesktop?.browserHost?.act
+
+      if (relay) {
+        return (await relay({ payload: action as Record<string, unknown> })) as Record<string, unknown>
+      }
+
       const mod = await import('@/app/chat/right-rail/preview-act')
       const verdict: unknown = await mod.actOnActivePreview(
         action as Parameters<typeof mod.actOnActivePreview>[0]

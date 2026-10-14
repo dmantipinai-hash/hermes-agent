@@ -487,6 +487,37 @@ describe('actOnActivePreview (drive_preview tool)', () => {
     expect(result).toMatchObject({ note: expect.stringContaining('navigating'), success: true })
   })
 
+  it('counts a mid-action rejection as navigation when the page cannot even ping — transport timing exposed this', async () => {
+    // The document died WHILE the settle script was in flight: instead of a
+    // silent timeout the runner REJECTS, and every later trip rejects too.
+    // That is "the page navigated", not "the page refused" — the false
+    // negative the BrowserHost transport's few-millisecond shift uncovered.
+    const tabId = openBrowserTab()
+    let calls = 0
+
+    cleanups.push(
+      registerPreviewScriptRunner(tabId, async code => {
+        calls++
+
+        if (calls === 1) {
+          return JSON.stringify({
+            acted: 'looking at textbox "Search"',
+            point: { x: 40, y: 20 },
+            success: true,
+            url: 'https://www.google.com/'
+          })
+        }
+
+        throw new Error('An object could not be cloned.')
+      })
+    )
+    cleanups.push(registerPreviewInput(tabId, { focus: vi.fn(), send: vi.fn() }))
+
+    const result = await actOnActivePreview({ kind: 'type', ref: '@e1', submit: true, text: 'hermes' })
+
+    expect(result).toMatchObject({ note: expect.stringContaining('navigating'), success: true })
+  })
+
   it('still reports a lost witness on an unmoved page — that input really never landed', async () => {
     withWitnessPane({
       finish: 'https://www.google.com/',
