@@ -31,6 +31,10 @@ export interface PreviewInputHandle {
   /** Give the guest keyboard focus, so key events reach its active element. */
   focus: () => void
   send: (event: PreviewInputEvent) => void
+  /** The webview ELEMENT's own box (the coordinate system sendInputEvent aims
+   *  in), for the per-action calibration that maps page css pixels onto it.
+   *  Optional: panes without it skip calibration and aim unscaled. */
+  viewSize?: () => { height: number; width: number }
 }
 
 const handles = new Map<string, PreviewInputHandle>()

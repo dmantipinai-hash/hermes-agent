@@ -154,13 +154,28 @@ ${preamble()}
   var found = act(locate);
   if (!found.success) { return Promise.resolve(JSON.stringify(found)); }
   watch('aim');
-  // Arm a witness for the real input that is about to arrive. Without it a
-  // click that never reached the page is indistinguishable from one the page
-  // ignored, and the agent would report success either way.
+  // Arm the witnesses for the real input that is about to arrive. Without the
+  // pointerdown one, a click that never reached the page is indistinguishable
+  // from one the page ignored, and the agent would report success either way.
+  // The pointermove one records where calibration moves LAND in the page's own
+  // css pixels — the only honest mapping between the two coordinate systems
+  // (see calibrate()).
   w.__hermesHit = null;
+  w.__hermesCalib = [];
   document.addEventListener('pointerdown', function (e) {
-    w.__hermesHit = { tag: e.target ? e.target.tagName : '?', trusted: e.isTrusted === true };
+    var t = e.target;
+    w.__hermesHit = {
+      tag: t ? t.tagName : '?',
+      text: t && t.textContent ? String(t.textContent).trim().slice(0, 40) : '',
+      trusted: e.isTrusted === true
+    };
   }, { capture: true, once: true });
+  document.addEventListener('pointermove', function (e) {
+    if (w.__hermesCalib) {
+      w.__hermesCalib.push({ x: e.clientX, y: e.clientY });
+      if (w.__hermesCalib.length > 4) { w.__hermesCalib.shift() }
+    }
+  }, { capture: true });
   // Measure again once the scroll has stopped: real input is aimed at a fixed
   // viewport coordinate, so it has to be where the target ENDS UP.
   return restAfterScroll().then(function () {
@@ -177,6 +192,7 @@ ${preamble()}
         success: false
       });
     }
+    best.vw = window.innerWidth;
     return JSON.stringify(best);
   });
 })()`
@@ -363,25 +379,85 @@ function describeDone(action: PreviewActAction, target: string): string {
   return 'clicked ' + target
 }
 
-/** Script-side select-all on whatever holds focus: input/textarea via
- *  setSelectionRange across the whole value, contenteditable via a Range over
- *  the element. A Ctrl/Cmd+A chord is real input a page may swallow and then
- *  restore its own caret (the selectAll this replaces); this one cannot be
- *  vetoed, and the typing that follows is still real keystrokes. */
-async function selectAllInPage(run: PreviewScriptRunner): Promise<void> {
-  await runJson(run, `(function () {
-  var el = document.activeElement;
-  if (el && typeof el.setSelectionRange === 'function' && typeof el.value === 'string') {
-    try { el.setSelectionRange(0, el.value.length) } catch (e) { /* detached or readonly */ }
-  } else if (el && el.isContentEditable) {
-    var range = document.createRange();
-    range.selectNodeContents(el);
-    var selection = window.getSelection();
-    selection.removeAllRanges();
-    selection.addRange(range);
+/** The affine mapping from page css pixels to the input channel's coordinates,
+ *  solved from two probe moves. Null = no calibration available, aim as-is. */
+interface Calibration {
+  ox: number
+  oy: number
+  sx: number
+  sy: number
+}
+
+/** Apply the solved mapping to a page-space point. */
+function toInput(point: { x: number; y: number }, calib: Calibration | null): { x: number; y: number } {
+  if (!calib) {
+    return point
   }
-  return JSON.stringify({ selected: true });
-})()`)
+
+  return { x: Math.round((point.x - calib.ox) / calib.sx), y: Math.round((point.y - calib.oy) / calib.sy) }
+}
+
+/** Solve the css→input mapping empirically, per action (#live round 4).
+ *
+ * The page measures targets in ITS css pixels; sendInputEvent aims in the
+ * webview element's own space; and the two agree only while every zoom along
+ * the chain is exactly 1. A saved window zoom (⌘-/⌘+, zoom-state), a desktop
+ * layout squeezed into a narrow pane, a Retina DPR — any of them shifts the
+ * mapping, and clicks start landing up- or down-left of their targets while
+ * every scripted read-back keeps saying the element is visible and fine.
+ * Guessing a formula (guest innerWidth vs element width, a zoom factor) fixes
+ * one machine and breaks the next; instead the PAGE reports where two probe
+ * moves actually landed (the pointermove witness the locate trip arms), and
+ * the two (input → css) samples solve scale and offset for whatever the
+ * current resize/zoom/navigation happens to be. Recomputed every action, so
+ * nothing can go stale.
+ *
+ * The probes run BEFORE the target glide, so the no-script-between-click-and-
+ * keystrokes invariant of round 3 holds: script (locate) → probes + read →
+ * input. Mouse moves survive a preceding script round-trip — focus is a
+ * keyboard concern. */
+async function calibrate(run: PreviewScriptRunner, input: PreviewInputHandle): Promise<Calibration | null> {
+  const size = input.viewSize?.()
+
+  if (!size || size.width < 40 || size.height < 40) {
+    return null
+  }
+
+  const a = { x: Math.round(size.width * 0.3), y: Math.round(size.height * 0.3) }
+  const b = { x: Math.round(size.width * 0.7), y: Math.round(size.height * 0.7) }
+
+  input.send({ type: 'mouseMove', x: a.x, y: a.y })
+  input.send({ type: 'mouseMove', x: b.x, y: b.y })
+
+  const trip = await runJson(
+    run,
+    `(function () {
+${preamble()}
+  var moves = (w.__hermesCalib || []).slice(-2);
+  return JSON.stringify({ moves: moves });
+})()`
+  )
+
+  if (trip.kind !== 'answered') {
+    return null
+  }
+
+  const [one, two] = (trip.result as { moves?: Array<{ x: number; y: number }> }).moves ?? []
+
+  if (!one || !two) {
+    return null
+  }
+
+  const sx = (two.x - one.x) / (b.x - a.x)
+  const sy = (two.y - one.y) / (b.y - a.y)
+
+  // A degenerate solve (listener never fired, moves coalesced into one spot)
+  // must not become a divide-by-almost-zero aiming the pointer off-screen.
+  if (!Number.isFinite(sx) || !Number.isFinite(sy) || Math.abs(sx) < 0.05 || Math.abs(sy) < 0.05) {
+    return null
+  }
+
+  return { ox: one.x - a.x * sx, oy: one.y - a.y * sy, sx, sy }
 }
 
 /** Look at the target, walk the pointer over, and act on it for real. */
@@ -415,7 +491,11 @@ async function driveAction(
     return { error: 'Could not work out where that element is on screen.', success: false }
   }
 
-  await glideTo(input, found.point)
+  // Solve css→input for THIS action, then aim in the input's own coordinates
+  // (#live round 4: unscaled aiming hit the element above the target).
+  const calib = await calibrate(run, input)
+
+  await glideTo(input, toInput(found.point, calib))
 
   if (action.kind === 'click') {
     await clickAt(input)
@@ -466,7 +546,7 @@ async function driveAction(
   }
 
   const { hit, landed, ...result } = after.result as PreviewActResult & {
-    hit?: { tag: string; trusted: boolean } | null
+    hit?: { tag: string; text?: string; trusted: boolean } | null
     landed?: boolean
   }
 
@@ -516,11 +596,22 @@ async function driveAction(
 }
 
 /** Flag a click the overlay intercepted, which would otherwise look like a page
- *  that simply ignored it. */
-function hitNote(hit?: { tag: string; trusted: boolean } | null): string | undefined {
-  return hit && hit.tag === 'HERMES-WATCH'
-    ? 'The action overlay intercepted the click instead of the page.'
-    : undefined
+ *  that simply ignored it — and, for any other receiver, say WHICH element the
+ *  pointerdown actually landed on (#live round 4's evidence channel: the
+ *  tester clicked «Поиск» and the header's «Внешний вид» opened; this note is
+ *  how the next round sees that from the transcript alone). */
+function hitNote(hit?: { tag: string; text?: string; trusted: boolean } | null): string | undefined {
+  if (!hit) {
+    return undefined
+  }
+
+  if (hit.tag === 'HERMES-WATCH') {
+    return 'The action overlay intercepted the click instead of the page.'
+  }
+
+  const what = hit.text ? `${hit.tag} “${hit.text}”` : hit.tag
+
+  return `The pointerdown landed on ${what}.`
 }
 
 /** How far a screenful is, whether there is anywhere to go, and a spot to wheel
@@ -570,9 +661,12 @@ async function driveScroll(
   }
 
   // A person does not move the mouse to scroll; the wheel turns wherever their
-  // hand already is. Only send it somewhere if it has never been anywhere.
+  // hand already is. Only send it somewhere if it has never been anywhere —
+  // and the wheel, too, aims in the input's own coordinates (#live round 4).
   if (!pointerPlaced() && anchor.point) {
-    await glideTo(input, anchor.point)
+    const calib = await calibrate(run, input)
+
+    await glideTo(input, toInput(anchor.point, calib))
   }
 
   await wheelBy(input, action.amount ?? anchor.page ?? 600)

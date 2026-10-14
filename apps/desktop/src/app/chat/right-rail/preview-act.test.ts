@@ -132,6 +132,81 @@ describe('actOnActivePreview (drive_preview tool)', () => {
 
   const sentTypes = (send: ReturnType<typeof vi.fn>) => send.mock.calls.map(([event]) => event.type)
 
+  // Round 4's root cause, as a unit contract: the pane's css pixels and the
+  // input channel's pixels are different systems whenever any zoom along the
+  // chain isn't 1, and the aim must be solved from where probe moves LAND —
+  // never from an assumed factor. The mock pane reports a 0.9×/offset mapping;
+  // the click must be sent through it, not around it.
+  it('aims through the solved css→input calibration, not the raw page point', async () => {
+    const tabId = openBrowserTab()
+    const send = vi.fn()
+
+    cleanups.push(
+      registerPreviewScriptRunner(tabId, async code => {
+        if (code.includes('"kind":"locate"')) {
+          return JSON.stringify({ acted: 'looking at button "Save"', point: { x: 300, y: 100 }, success: true })
+        }
+
+        if (code.includes('__hermesCalib')) {
+          // Probes sent to input (150,120) and (350,280) report landing at
+          // css (135,120) and (315,248): x scaled 0.9, y scaled 0.8 with a
+          // +24 offset. Solving this by hand: a target at css (300,100) must
+          // be aimed at input (333, 95).
+          return JSON.stringify({ moves: [{ x: 135, y: 120 }, { x: 315, y: 248 }] })
+        }
+
+        return JSON.stringify({ elements: [], hit: { tag: 'BUTTON', trusted: true }, success: true })
+      })
+    )
+    cleanups.push(
+      registerPreviewInput(tabId, {
+        focus: vi.fn(),
+        send,
+        viewSize: () => ({ height: 400, width: 500 })
+      })
+    )
+
+    await actOnActivePreview({ kind: 'click', ref: '@e1' })
+
+    const events = send.mock.calls.map(([event]) => event)
+
+    // The two probe moves went out at the element's 30%/70% interior points.
+    expect(events.filter(event => event.type === 'mouseMove').slice(0, 2)).toEqual([
+      { type: 'mouseMove', x: 150, y: 120 },
+      { type: 'mouseMove', x: 350, y: 280 }
+    ])
+    // And the click landed at the SOLVED point, not the raw css point.
+    expect(events.find(event => event.type === 'mouseDown')).toMatchObject({ x: 333, y: 95 })
+  })
+
+  it('falls back to the raw point when the calibration witness stays silent', async () => {
+    const tabId = openBrowserTab()
+    const send = vi.fn()
+
+    cleanups.push(
+      registerPreviewScriptRunner(tabId, async code =>
+        code.includes('"kind":"locate"')
+          ? JSON.stringify({ acted: 'looking at button "Save"', point: { x: 120, y: 80 }, success: true })
+          : JSON.stringify({ moves: [] })
+      )
+    )
+    cleanups.push(
+      registerPreviewInput(tabId, {
+        focus: vi.fn(),
+        send,
+        viewSize: () => ({ height: 400, width: 500 })
+      })
+    )
+
+    await actOnActivePreview({ kind: 'click', ref: '@e1' })
+
+    // Degenerate solve → identity aim; never a divide-by-nothing jump.
+    expect(send.mock.calls.map(([event]) => event).find(event => event.type === 'mouseDown')).toMatchObject({
+      x: 120,
+      y: 80
+    })
+  })
+
   it('clicks with real input, walking the pointer to where the page said', async () => {
     const { send } = withDrivenPane()
 
