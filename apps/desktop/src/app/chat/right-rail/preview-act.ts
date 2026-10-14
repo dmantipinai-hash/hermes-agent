@@ -416,6 +416,14 @@ function toInput(point: { x: number; y: number }, calib: Calibration | null): { 
  * keystrokes invariant of round 3 holds: script (locate) → probes + read →
  * input. Mouse moves survive a preceding script round-trip — focus is a
  * keyboard concern. */
+/** Gap between probe moves (#live round 5): two mouseMoves sent back-to-back
+ *  coalesce into a single pointermove in Chromium's input pipeline, the witness
+ *  records one sample, the solve degenerates and silently falls back to
+ *  unscaled aiming — which is exactly what round 5 observed. A frame's gap
+ *  keeps them distinct; the warm-up first move also gives the guest a pointer
+ *  "entry" so the very first move is not swallowed. */
+const PROBE_GAP_MS = 24
+
 async function calibrate(run: PreviewScriptRunner, input: PreviewInputHandle): Promise<Calibration | null> {
   const size = input.viewSize?.()
 
@@ -425,9 +433,16 @@ async function calibrate(run: PreviewScriptRunner, input: PreviewInputHandle): P
 
   const a = { x: Math.round(size.width * 0.3), y: Math.round(size.height * 0.3) }
   const b = { x: Math.round(size.width * 0.7), y: Math.round(size.height * 0.7) }
+  const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
 
+  // Warm-up (enter the viewport somewhere harmless), then the two probes,
+  // each separated by a gap so the pipeline does not coalesce them.
+  input.send({ type: 'mouseMove', x: 2, y: 2 })
+  await sleep(PROBE_GAP_MS)
   input.send({ type: 'mouseMove', x: a.x, y: a.y })
+  await sleep(PROBE_GAP_MS)
   input.send({ type: 'mouseMove', x: b.x, y: b.y })
+  await sleep(PROBE_GAP_MS)
 
   const trip = await runJson(
     run,
@@ -582,6 +597,24 @@ async function driveAction(
   // `undefined` (rescan threw, or an older pane without the check) keeps the
   // historical answer rather than inventing a failure.
   if (action.kind === 'type' && landed === false) {
+    // Last resort (#live round 5): real keystrokes need the field FOCUSED,
+    // which needs the aim — and on pages where the aim still misses, the
+    // engine's in-page typing (prototype value setter + proper input events,
+    // the #98048 upgrades) does not care about coordinates at all. Try it
+    // once, and say plainly which path did the typing.
+    const retry = await runJson(run, buildScriptedScript({ ...action, kind: 'type' }, SETTLE_MS))
+
+    if (retry.kind === 'answered' && retry.result && retry.result.success) {
+      return {
+        ...retry.result,
+        acted,
+        note:
+          'Typed through the in-page fallback: the pointer could not focus the field (the aim is off on ' +
+          'this page), so the text was set by script events instead of keystrokes.',
+        success: true
+      }
+    }
+
     return {
       ...result,
       acted,
@@ -592,7 +625,16 @@ async function driveAction(
     }
   }
 
-  return { ...result, acted, note: hitNote(hit), success: true }
+  return { ...result, acted, note: [hitNote(hit), aimNote(calib)].filter(Boolean).join(' '), success: true }
+}
+
+/** The solved aim as one terse telemetry line (#live round 5 asked for it):
+ *  seeing sx/sy/ox/oy in the transcript tells the next round whether the
+ *  calibration solved anything at all and whether the numbers are sane. */
+function aimNote(calib: Calibration | null): string | undefined {
+  return calib
+    ? `aim ${calib.sx.toFixed(2)}x/${calib.sy.toFixed(2)}y +${Math.round(calib.ox)}/+${Math.round(calib.oy)}`
+    : undefined
 }
 
 /** Flag a click the overlay intercepted, which would otherwise look like a page
