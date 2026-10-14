@@ -1,0 +1,51 @@
+<!doctype html>
+<!-- Фикстура контролируемого поля: эмуляция ловушки React-трекера значений.
+     На ЭКЗЕМПЛЯРЕ поля висит свой value-сеттер, обновляющий трекер — прямая
+     запись el.value = x помечается как «сам писал», и следующее input-событие
+     игнорируется контроллером (значение откатывается на «рендере»). Путь
+     сквозь прототипный сеттер (как act-in-page.ts) обходит трекер.
+     Настоящего React UMD в node_modules нет (React 19 его не поставляет),
+     поэтому класс ловушки воспроизведён минимально. -->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { font: 14px monospace; padding: 24px; }
+  input { font: 18px monospace; display: block; margin: 14px 0; width: 60%; }
+</style>
+</head>
+<body>
+<h3>controlled fixture</h3>
+<input id="ctl" value="начальное">
+<script>
+  window.__e2e = { values: {}, accepted: 0, ignored: 0 };
+  const el = document.getElementById('ctl');
+  // «React»: трекер помнит значение, которое контроллер сам записал в поле.
+  // Геттер читает настоящее внутреннее значение (реальный ввод его меняет
+  // напрямую, минуя JS-сеттер), а ЭКЗЕМПЛЯРНЫЙ сеттер обновляет трекер —
+  // как хук React на дескрипторе value. Сквозной прототипный сеттер
+  // (приём act-in-page) обходит трекер; прямая запись el.value = x — нет.
+  const proto = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+  let state = 'начальное';
+  let tracker = state;
+  Object.defineProperty(el, 'value', {
+    get() { return proto.get.call(el); },
+    set(v) { proto.set.call(el, v); tracker = v; }
+  });
+  function render() {
+    if (el.value !== state) {
+      el.value = state; // контроллер пишет сам — трекер legitimately обновляется
+    }
+  }
+  el.addEventListener('input', () => {
+    // Дедупликация React: событие, чьё value совпадает с трекером, считается
+    // эхом собственного рендера и onChange не вызывается.
+    if (el.value === tracker) { window.__e2e.ignored++; return; }
+    state = el.value;
+    window.__e2e.accepted++;
+    window.__e2e.values.ctl = state;
+    render();
+  });
+</script>
+</body>
+</html>

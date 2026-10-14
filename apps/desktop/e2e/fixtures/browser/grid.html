@@ -1,0 +1,46 @@
+<!doctype html>
+<!-- Фикстура прицела e2e-гейта браузера (план BrowserHost §6.2). Сетка 10×10
+     на весь гость; каждый pointerdown пишет свидетеля {n, x, y, trusted}.
+     Тест кликает клетки по селектору и сверяет: клик №N сработал в №N,
+     события настоящие (isTrusted). -->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; height: 100%; }
+  #grid {
+    display: grid;
+    grid-template-columns: repeat(10, 1fr);
+    grid-template-rows: repeat(10, 1fr);
+    height: 100vh; width: 100vw;
+  }
+  button { border: 1px solid #bbb; font: 12px monospace; background: #f6f6f6; }
+  button:hover { background: #ffeaa7; }
+</style>
+</head>
+<body>
+<div id="grid"></div>
+<script>
+  window.__e2e = { hits: [], clicks: [] };
+  const grid = document.getElementById('grid');
+  for (let n = 0; n < 100; n++) {
+    const b = document.createElement('button');
+    b.dataset.n = n;
+    b.textContent = n;
+    grid.appendChild(b);
+  }
+  grid.addEventListener('pointerdown', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    window.__e2e.hits.push({
+      n: Number(b.dataset.n), x: e.clientX, y: e.clientY,
+      trusted: e.isTrusted, t: performance.now()
+    });
+  });
+  grid.addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (b) window.__e2e.clicks.push(Number(b.dataset.n));
+  });
+</script>
+</body>
+</html>

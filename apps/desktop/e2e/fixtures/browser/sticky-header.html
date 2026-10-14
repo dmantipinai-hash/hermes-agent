@@ -1,0 +1,33 @@
+<!doctype html>
+<!-- Фикстура перекрытия: цель под sticky-шапкой после скролла. Клик должен
+     попасть в цель, а не в шапку (или дать честный промах). -->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { font: 14px monospace; margin: 0; }
+  #head {
+    position: sticky; top: 0; height: 80px; background: #223; color: #fff;
+    display: flex; align-items: center; padding: 0 24px; z-index: 5;
+  }
+  .filler { height: 2200px; padding: 24px; }
+  #target-wrap { padding: 24px; }
+  #target { font: 16px monospace; padding: 10px 18px; }
+</style>
+</head>
+<body>
+<div id="head">sticky header</div>
+<div class="filler">прокрутите вниз…</div>
+<div id="target-wrap"><button id="target">Цель под шапкой</button></div>
+<div class="filler">хвост страницы</div>
+<script>
+  window.__e2e = { hits: [], headerHits: [] };
+  document.getElementById('target').addEventListener('pointerdown', (e) => {
+    window.__e2e.hits.push({ x: e.clientX, y: e.clientY, trusted: e.isTrusted, scrollY: window.scrollY });
+  });
+  document.getElementById('head').addEventListener('pointerdown', (e) => {
+    window.__e2e.headerHits.push({ x: e.clientX, y: e.clientY });
+  });
+</script>
+</body>
+</html>

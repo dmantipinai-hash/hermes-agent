@@ -40,6 +40,14 @@ if (import.meta.env.MODE !== 'production' || import.meta.env.VITE_PERF_PROBE ===
 
 const winParam = new URLSearchParams(window.location.search).get('win')
 
+// E2E browser-act hook: installed only when the harness env gate is open
+// (HERMES_DESKTOP_E2E=1, resolved in preload). Zero cost in every other
+// launch — the module (and the preview-act engine it can pull in) never
+// loads. The main window only: auxiliary windows have no preview rail.
+if (!winParam && window.hermesDesktop?.e2e?.enabled) {
+  void import('./e2e/browser-e2e-hook')
+}
+
 if (winParam === 'hud') {
   document.title = 'Hermes HUD'
 }

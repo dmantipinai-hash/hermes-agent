@@ -1,0 +1,135 @@
+/**
+ * E2E browser-act hook — the fast (no-LLM) level of the browser e2e gate.
+ *
+ * Installed ONLY when the app is launched with HERMES_DESKTOP_E2E=1 (the gate
+ * lives in electron/preload.ts; see the plan «BrowserHost на CDP, фазы 1–2»
+ * §6.1). Playwright drives the REAL preview-act engine through
+ * `window.__hermesE2E.browserAct()` — the same code path the agent's
+ * drive_preview tool reaches, minus the gateway round-trip, which the mock-LLM
+ * full-chain specs cover separately.
+ *
+ * The hook is deliberately thin: every verb forwards to the production module
+ * it exercises. The ONE thing that must not share the engine's code path is
+ * witness reads — `guestEval` calls the webview element's executeJavaScript
+ * directly, independent of preview-act's runner registry, so a bug in the
+ * engine cannot fabricate its own evidence.
+ */
+
+import { setPaneWidthOverride } from '@/store/panes'
+import { openPreview } from '@/store/preview'
+
+/** The browser preview tile's pane id in the layout tree: preview tiles are
+ *  mirrored panes (`preview-tile:<tabId>`) and the browser tab is a singleton
+ *  (`url:browser`, see store/preview.ts). */
+const BROWSER_PANE_ID = 'preview-tile:url:browser'
+
+/** Minimal shape of the <webview> element this hook touches. */
+interface WebviewLike extends HTMLElement {
+  executeJavaScript(code: string): Promise<unknown>
+}
+
+/** The payload shape preview-act accepts (verb + target + modifiers). */
+export type BrowserActPayload = Record<string, unknown> & { kind?: string }
+
+export interface HermesE2EHook {
+  /** Open (or re-front) the Browser preview tab at `url` — same store path a
+   *  tool-driven preview open takes. */
+  openUrl(url: string): void
+  /** Run one preview-act verb against the active preview, exactly as the
+   *  gateway event handler would. Resolves with the engine's verdict. */
+  browserAct(action: BrowserActPayload): Promise<Record<string, unknown>>
+  /** Evaluate JS in the ACTIVE guest page — the witness channel. Independent
+   *  of preview-act by construction. Rejects when no live webview exists. */
+  guestEval<T = unknown>(expr: string): Promise<T>
+  /** Wait until a guest page is live and reports its witness object. */
+  guestReady(timeoutMs?: number): Promise<boolean>
+  /** Resize the browser pane (the matrix's width axis). */
+  setRailWidth(px: null | number): void
+  /** The webview element's current rendered width, in host CSS px. */
+  railWidth(): number
+}
+
+declare global {
+  interface Window {
+    __hermesE2E?: HermesE2EHook
+  }
+}
+
+function activeWebview(): WebviewLike | null {
+  return document.querySelector<WebviewLike>('webview')
+}
+
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+
+export function installBrowserE2EHook(target: Window = window): void {
+  if (target.__hermesE2E) {
+    return
+  }
+
+  target.__hermesE2E = {
+    openUrl(url) {
+      openPreview({ kind: 'url', label: 'E2E', source: url, url })
+    },
+
+    async browserAct(action) {
+      // Dynamic for the same reason the gateway bridge loads it on demand:
+      // the engine module is heavy (it stringifies the in-page sources) and
+      // has no business loading in a non-E2E run — the hook itself is the
+      // only importer here, and only when installed.
+      const mod = await import('@/app/chat/right-rail/preview-act')
+      const verdict: unknown = await mod.actOnActivePreview(
+        action as Parameters<typeof mod.actOnActivePreview>[0]
+      )
+
+      return verdict as Record<string, unknown>
+    },
+
+    async guestEval<T>(expr: string) {
+      const wv = activeWebview()
+
+      if (!wv) {
+        throw new Error('no live webview')
+      }
+
+      return (await wv.executeJavaScript(expr)) as T
+    },
+
+    async guestReady(timeoutMs = 15000) {
+      const deadline = Date.now() + timeoutMs
+
+      while (Date.now() < deadline) {
+        const wv = activeWebview()
+
+        if (wv) {
+          try {
+            const ready = await wv.executeJavaScript(
+              'document.readyState === "complete" && typeof window.__e2e !== "undefined"'
+            )
+
+            if (ready === true) {
+              return true
+            }
+          } catch {
+            // The guest is mid-navigation; keep polling until it settles.
+          }
+        }
+
+        await sleep(120)
+      }
+
+      return false
+    },
+
+    setRailWidth(px) {
+      setPaneWidthOverride(BROWSER_PANE_ID, px ?? undefined)
+    },
+
+    railWidth() {
+      return activeWebview()?.getBoundingClientRect().width ?? 0
+    }
+  }
+}
+
+// Self-install: the only production import site (src/main.tsx) already gates
+// on HERMES_DESKTOP_E2E=1, so reaching this line means the gate was open.
+installBrowserE2EHook()
