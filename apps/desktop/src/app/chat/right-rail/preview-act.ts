@@ -29,7 +29,15 @@
 import { actInPage, type PreviewActAction, type PreviewActResult } from '@/lib/preview-act/act-in-page'
 import { watchInPage } from '@/lib/preview-act/watch-in-page'
 
-import { clickAt, glideTo, pointerPlaced, pressKey, typeText, wheelBy } from './preview-drive'
+import {
+  clickAt,
+  glideTo,
+  pointerPlaced,
+  pressKey,
+  selectAll,
+  typeText,
+  wheelBy
+} from './preview-drive'
 import { activePreviewInput, type PreviewInputHandle } from './preview-input'
 import { activePreviewNav, type PreviewNavHandle } from './preview-nav'
 import { activePreviewScriptRunner, type PreviewScriptRunner } from './preview-script-runner'
@@ -234,7 +242,30 @@ ${
 }
 
 /** Mark the hit, let the page react, and hand back a fresh inventory. */
-function buildFinishScript(settleMs: number): string {
+function buildFinishScript(settleMs: number, typed?: string): string {
+  // The type postcondition: after the settle, does SOME field on the page
+  // actually hold the text we claim to have typed? Any field, not just the
+  // active one — SPAs move focus around while suggestions load, and the
+  // question is whether the keystrokes landed anywhere, not where. Absent
+  // from every non-type verb, and undefined (skipped) when the rescan itself
+  // threw, so the check never invents a failure the page cannot vouch for.
+  const landedCheck =
+    typed === undefined
+      ? ''
+      : `
+    try {
+      var want = ${JSON.stringify(typed)};
+      out.landed = want === '';
+      if (!out.landed) {
+        var fields = document.querySelectorAll('input, textarea, [contenteditable="true"]');
+        for (var i = 0; i < fields.length && i < 50; i++) {
+          var f = fields[i];
+          var v = typeof f.value === 'string' ? f.value : String(f.textContent || '');
+          if (v.indexOf(want) !== -1) { out.landed = true; break }
+        }
+      }
+    } catch (err) { out.landed = undefined; }`
+
   return `(function () {
 ${preamble()}
   watch('strike');
@@ -244,7 +275,7 @@ ${preamble()}
     try {
       var out = act({ kind: 'elements' });
       watch('sweep');
-      out.hit = w.__hermesHit || null;
+      out.hit = w.__hermesHit || null;${landedCheck}
       return JSON.stringify(out);
     } catch (err) {
       return JSON.stringify({ note: 'The page changed before it could be re-read: ' + err, success: true });
@@ -398,13 +429,15 @@ async function driveAction(
 
     input.focus()
     await clickAt(input)
-    // Select the field's text through the script channel, not a Ctrl/Cmd+A
-    // chord: the chord is real input a savvy field can swallow asynchronously
-    // and then restore its own caret — real keystrokes after that land
-    // mid-value (#live 14.10: a Google query became "electronnous"). A
-    // setSelectionRange the page cannot veto, and the typing that follows is
-    // still real.
-    await selectAllInPage(run)
+    // Select-all inside the now-focused field, so typing replaces what is
+    // there the way it would for a person — through the platform's real
+    // select-all chord. NOT a triple-click (a pointer gesture grabs the
+    // paragraph under the cursor) and NOT a script-side selection: the
+    // executeJavaScript round-trip between the click and the keystrokes broke
+    // char delivery entirely (#live round 3). The honest answer about whether
+    // the text landed comes from the finish script's `landed` check, which
+    // runs after every input is already out.
+    await selectAll(input)
     await typeText(input, action.text ?? '')
 
     if (action.submit) {
@@ -418,7 +451,12 @@ async function driveAction(
   // target, which is the whole request.
 
   const target = String(found.acted || '').replace(/^looking at /, '')
-  const after = await runJson(run, buildFinishScript(SETTLE_MS))
+
+  const after = await runJson(
+    run,
+    buildFinishScript(SETTLE_MS, action.kind === 'type' ? action.text ?? '' : undefined)
+  )
+
   const acted = describeDone(action, target)
 
   // The action itself already happened as real input, so a page that will not
@@ -427,7 +465,10 @@ async function driveAction(
     return { acted, note: NAVIGATED, success: true }
   }
 
-  const { hit, ...result } = after.result as PreviewActResult & { hit?: { tag: string; trusted: boolean } | null }
+  const { hit, landed, ...result } = after.result as PreviewActResult & {
+    hit?: { tag: string; trusted: boolean } | null
+    landed?: boolean
+  }
 
   // The witness the locate trip armed. No record means the input never reached
   // the document, which the agent must hear about — every other signal here
@@ -450,6 +491,23 @@ async function driveAction(
     return {
       ...result,
       error: 'The pointer input never reached the page, so nothing was ' + acted.split(' ')[0] + '.',
+      success: false
+    }
+  }
+
+  // The type postcondition. `landed === false` means the keystrokes were sent
+  // and the page answered, yet no field on it holds the text — the exact
+  // shape of the round-3 regression, where every type answered success into
+  // an empty field and the model built further steps on an imagined page.
+  // `undefined` (rescan threw, or an older pane without the check) keeps the
+  // historical answer rather than inventing a failure.
+  if (action.kind === 'type' && landed === false) {
+    return {
+      ...result,
+      acted,
+      error:
+        'The keystrokes were sent but no field on the page ended up holding the text — it did not land. ' +
+        'The pane may have lost keyboard focus; click the field and type once more, or read_preview to see the real state.',
       success: false
     }
   }

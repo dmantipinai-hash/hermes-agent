@@ -116,6 +116,32 @@ export async function pressKey(input: PreviewInputHandle, key: string): Promise<
   await wait(KEY_MS)
 }
 
+/** The one true select-all modifier per platform: ⌘A on a Mac, Ctrl+A
+ *  everywhere else. The first chord here sent ['control', 'meta'] TOGETHER —
+ *  ⌃⌘A — which is nobody's select-all, so fields ignored it and kept their own
+ *  caret, and typing landed mid-value (#live 14.10 "electronnous"). A
+ *  script-side setSelectionRange was tried next and broke char delivery
+ *  outright: the executeJavaScript round-trip between the click and the
+ *  keystrokes left the guest without working keyboard focus, so every key went
+ *  nowhere while every answer said success (#live round 3). Keep this path
+ *  free of script round-trips; the honest answer comes from the post-action
+ *  landed check in the finish script instead. */
+export const SELECT_ALL_MODIFIERS: readonly string[] =
+  typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform) ? ['meta'] : ['control']
+
+/** Select-all inside whatever has focus, which for a focused field is that
+ *  field's own text and nothing else. NOT a triple-click: that is a POINTER
+ *  gesture, so it selects the paragraph under the cursor whenever the target
+ *  turns out not to be a field. No `char` phase — a chord is not text entry,
+ *  and sending one types a literal 'a'. */
+export async function selectAll(input: PreviewInputHandle): Promise<void> {
+  const chord = [...SELECT_ALL_MODIFIERS]
+
+  input.send({ keyCode: 'a', modifiers: chord, type: 'keyDown' })
+  input.send({ keyCode: 'a', modifiers: chord, type: 'keyUp' })
+  await wait(KEY_MS)
+}
+
 /** Type `text` a character at a time into whatever currently has focus. */
 export async function typeText(input: PreviewInputHandle, text: string): Promise<void> {
   for (const character of text) {

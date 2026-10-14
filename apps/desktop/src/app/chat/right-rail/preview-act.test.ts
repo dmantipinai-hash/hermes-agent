@@ -4,6 +4,7 @@ import { $rightRailActiveTabId } from '@/store/layout'
 import { closeRightRail, openPreview, type PreviewTarget } from '@/store/preview'
 
 import { actOnActivePreview } from './preview-act'
+import { SELECT_ALL_MODIFIERS } from './preview-drive'
 import { registerPreviewInput } from './preview-input'
 import { registerPreviewNav } from './preview-nav'
 import { registerPreviewScriptRunner } from './preview-script-runner'
@@ -149,7 +150,7 @@ describe('actOnActivePreview (drive_preview tool)', () => {
     expect(result.acted).toBe('clicked button "Save"')
   })
 
-  it('types by pressing keys, after a script-side select-all the field cannot veto', async () => {
+  it('types by pressing keys, after the platform select-all chord', async () => {
     const { scripts, send } = withDrivenPane()
 
     await actOnActivePreview({ kind: 'type', ref: '@e1', submit: true, text: 'hi' })
@@ -162,16 +163,55 @@ describe('actOnActivePreview (drive_preview tool)', () => {
     // not to be a field, and the agent was leaving pages with their body text
     // highlighted.
     expect(events.filter(event => event.type === 'mouseDown').map(event => event.clickCount)).toEqual([1])
-    // The selection is made through the SCRIPT channel, not a Ctrl/Cmd+A
-    // chord: the chord is real input a savvy field (Google search) swallows
-    // asynchronously and then restores its own caret, so the keystrokes land
-    // mid-value (#live 14.10 "electronnous"). A setSelectionRange cannot be
-    // vetoed, and the typing itself is still real.
-    expect(scripts.some(code => code.includes('setSelectionRange'))).toBe(true)
-    expect(events.filter(event => event.type === 'keyDown' && event.keyCode === 'a')).toEqual([])
+    // Select-all is the PLATFORM's real chord — exactly one modifier, ⌘A on a
+    // Mac and ⌃A elsewhere. The original sent ['control', 'meta'] together
+    // (⌃⌘A, nobody's select-all), which fields ignored and typing landed
+    // mid-value (#live "electronnous").
+    expect(SELECT_ALL_MODIFIERS).toHaveLength(1)
+    expect(SELECT_ALL_MODIFIERS[0] === 'meta' || SELECT_ALL_MODIFIERS[0] === 'control').toBe(true)
+    expect(events.filter(event => event.type === 'keyDown' && event.keyCode === 'a')[0]).toMatchObject({
+      modifiers: [...SELECT_ALL_MODIFIERS]
+    })
+    // REGRESSION GUARD (round 3): no script may run between the click and the
+    // keystrokes — an executeJavaScript round-trip there broke char delivery
+    // entirely, every type answering success into an empty field. Scripts are
+    // fine before (locate) and after (finish); setSelectionRange in one means
+    // the hot path grew a round-trip again.
+    expect(scripts.some(code => code.includes('setSelectionRange'))).toBe(false)
     // Nothing but the text and the submit Enter may reach the char phase —
     // a select-all that typed a literal 'a' would show up here.
     expect(chars).toEqual(['h', 'i', 'Enter'])
+  })
+
+  // Round 3's core failure mode: the keystrokes were sent, the page answered,
+  // and the finish reported success — over a field that never received the
+  // text. The `landed` postcondition turns that into an honest failure the
+  // model can act on instead of a fabricated state.
+  it('fails honestly when the typed text did not land in any field', async () => {
+    const tabId = openBrowserTab()
+
+    cleanups.push(
+      registerPreviewScriptRunner(tabId, async code =>
+        code.includes('"kind":"locate"')
+          ? JSON.stringify({ acted: 'looking at textbox "Search"', point: { x: 40, y: 20 }, success: true })
+          : JSON.stringify({ elements: [], hit: { tag: 'INPUT', trusted: true }, landed: false, success: true })
+      )
+    )
+    cleanups.push(registerPreviewInput(tabId, { focus: vi.fn(), send: vi.fn() }))
+
+    const result = await actOnActivePreview({ kind: 'type', ref: '@e1', text: 'hermes' })
+
+    expect(result).toMatchObject({ success: false })
+    expect(result.error).toContain('did not land')
+  })
+
+  it('still succeeds for a type when the pane answers the older shape (no landed field)', async () => {
+    const { send } = withDrivenPane()
+
+    const result = await actOnActivePreview({ kind: 'type', ref: '@e1', text: 'hi' })
+
+    expect(result).toMatchObject({ success: true })
+    expect(send.mock.calls.map(([event]) => event).some(event => event.type === 'char')).toBe(true)
   })
 
   it('hovers by walking the pointer over and leaving it there', async () => {
