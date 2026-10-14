@@ -64,6 +64,9 @@ vi.mock('@/store/profile', async () => {
     $activeGatewayProfile: atom('remote-worker'),
     $gatewaySwapTarget: atom(null),
     $profiles: profiles,
+    // store/layout reads this; the SDK's preview-surface export pulls layout
+    // into this test's graph, so the mock must carry the atom too.
+    $showAllProfiles: atom(false),
     ensureGatewayAgent: vi.fn(),
     ensureGatewayProfile: vi.fn(),
     newSessionInProfile: vi.fn(),
@@ -79,6 +82,9 @@ vi.mock('@/store/gateway', async () => {
 
   return {
     $gateway: atom(null),
+    // The SDK's graph reaches store/gateway consumers (layout, preview); the
+    // mock must satisfy the whole graph, not just this file's imports.
+    activeGateway: vi.fn(() => null),
     ensureGatewayForAgent: vi.fn(),
     openGatewayForAgent: vi.fn(),
     openGatewayForProfile: vi.fn(),
