@@ -502,6 +502,13 @@ export function PreviewPane({ embedded = false, onRestartServer, reloadRequest =
         }
 
         webview.sendInputEvent(event)
+      },
+      // The element's own box IS the input coordinate system — the calibration
+      // probe needs it to know where its two test moves are being sent from.
+      viewSize: () => {
+        const webview = webviewRef.current
+
+        return webview ? { height: webview.clientHeight, width: webview.clientWidth } : { height: 0, width: 0 }
       }
     })
   }, [isRemoteHtml, isWebPreview, tabId])
