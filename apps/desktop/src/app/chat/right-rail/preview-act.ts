@@ -337,6 +337,31 @@ ${preamble()}
 })()`
 }
 
+/** Светлая проба для type+submit: ровно ли текст в ЦЕЛИ — ДО Enter.
+ *  Пере-resolvит цель (holder.aimed мог погаснуть отставкой метки оверлея),
+ *  читает значение и отвечает одной строкой; никакого инвентаря и settle. */
+function buildTypedProbeScript(action: PreviewActAction, text: string): string {
+  const locate = { kind: 'locate', ref: action.ref, selector: action.selector }
+
+  return `(function () {
+${preamble()}
+  return wait(80).then(function () {
+    try {
+      var found = act(${JSON.stringify(locate)});
+
+      if (!found.success) { return JSON.stringify({ landedExact: undefined }) }
+      var el = holder.aimed;
+      var exact = !el ? undefined :
+        typeof el.value === 'string' ? el.value === ${JSON.stringify(text)} :
+        el.isContentEditable ? String(el.textContent || '') === ${JSON.stringify(text)} : undefined;
+      return JSON.stringify({ landedExact: exact });
+    } catch (err) {
+      return JSON.stringify({ landedExact: undefined });
+    }
+  });
+})()`
+}
+
 /** The no-real-input fallback: the engine both acts and reads, in one trip.
  *  Both reads mark the field — the explicit `elements` call and the re-read
  *  every other verb does on its way out — so the page is marked after every
@@ -593,6 +618,16 @@ async function driveAction(
     await typeText(input, action.text ?? '')
 
     if (action.submit) {
+      // Проверка ДО разрушительного Enter (#live round 11 / Ozon: клик ставит
+      // каретку в середину непустого поля, реальный ввод вставляет у каретки,
+      // и submit уносит страницу с мусорным запросом РАНЬШЕ finish-проверки
+      // landedExact). Не ровно — чиним in-page заменой, и только потом Enter.
+      const probe = await runJson(run, buildTypedProbeScript(action, action.text ?? ''))
+
+      if (probe.kind === 'answered' && (probe.result as { landedExact?: boolean }).landedExact === false) {
+        await runJson(run, buildScriptedScript({ ...action, kind: 'type' }, 0))
+      }
+
       await pressKey(input, 'Enter')
     }
   } else if (action.kind === 'press') {

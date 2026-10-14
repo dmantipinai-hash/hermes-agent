@@ -47,6 +47,7 @@ type FixtureName =
   | 'combobox'
   | 'collapsed-search'
   | 'nav-submit'
+  | 'replace-submit'
   | 'controlled'
   | 'hover-menu'
   | 'overlay-modal'
@@ -67,6 +68,7 @@ const ALL_FIXTURES: FixtureName[] = [
   'combobox',
   'collapsed-search',
   'nav-submit',
+  'replace-submit',
   'controlled',
   'hover-menu',
   'overlay-modal',
@@ -122,6 +124,7 @@ const MUST_PASS = new Set<string>([
   'textarea@90%x500',
   'nav-submit@90%x500',
   'nav-submit@100%x500',
+  'replace-submit@90%x500',
   'controlled@90%x500'
 ])
 
@@ -309,6 +312,24 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
         success: Boolean(verdict.success),
         witnessOk: q === TYPE_TEXT && nav.some(n => n.q === TYPE_TEXT),
         detail: `url q=${JSON.stringify(q)} nav=${JSON.stringify(nav)} verdict=${verdict.note ?? ''}`
+      }
+    ]
+  },
+
+  async 'replace-submit'({ act, wit }) {
+    // Ловушка Ozon (раунд 11): type+submit в непустое поле. Каретка от клика
+    // стоит в середине — реальный ввод обязан дать РОВНО новый текст к моменту
+    // Enter, иначе поиск уходит с мусором.
+    const verdict = await act({ kind: 'type', selector: '#q', text: 'новый', submit: true })
+    const q = await wit<string>('new URLSearchParams(location.search).get("q")')
+    const nav = await wit<Array<{ q: string }>>('window.__e2e.nav')
+
+    return [
+      {
+        label: 'type+submit replaces a non-empty field (Ozon trap)',
+        success: Boolean(verdict.success),
+        witnessOk: q === 'новый' && nav.some(n => n.q === 'новый'),
+        detail: `url q=${JSON.stringify(q)} nav=${JSON.stringify(nav)} — вставка в середину/конкатенация = прогона не было; verdict=${verdict.note ?? ''}`
       }
     ]
   },

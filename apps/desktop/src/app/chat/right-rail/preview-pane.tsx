@@ -721,6 +721,11 @@ export function PreviewPane({ embedded = false, onRestartServer, reloadRequest =
     const webview = document.createElement('webview') as PreviewWebview
     webview.className = 'flex h-full w-full flex-1 bg-transparent'
     webview.setAttribute('partition', 'persist:hermes-preview')
+    // Локи, live-проверка 15.10: без allowpopups Electron режет window.open /
+    // target=_blank на уровне тега — setWindowOpenHandler гостя НЕ вызывается,
+    // попап-фикс раунда 10 не доходит до панели. Само окно deny'ится в хендлере,
+    // так что атрибут лишь открывает хендлеру дорогу, а не сайтам — окна.
+    webview.setAttribute('allowpopups', '')
     webview.setAttribute('src', target.url)
     webview.setAttribute('webpreferences', 'contextIsolation=yes,nodeIntegration=no,sandbox=yes')
 
