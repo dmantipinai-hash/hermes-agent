@@ -153,7 +153,10 @@ describe('PaneShell composition', () => {
 
     const rendered = render(
       <PaneShell>
-        <Pane id="files" side="left" width="240px">
+        {/* resizable, because that is what an override IS: the persisted side
+            of a drag-resizable pane. A plain width is the component's own
+            business and the store has no say in it. */}
+        <Pane id="files" resizable={true} side="left" width="240px">
           files
         </Pane>
         <PaneMain>main</PaneMain>
