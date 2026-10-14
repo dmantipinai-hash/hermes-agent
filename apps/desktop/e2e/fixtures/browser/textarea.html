@@ -1,0 +1,30 @@
+<!doctype html>
+<!-- Фикстура textarea: Enter = новая строка (НЕ submit), Ctrl/⌘+Enter =
+     submit формы. Ловушка раундов: различать Enter как текст и как submit. -->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { font: 14px monospace; padding: 24px; }
+  textarea { font: 18px monospace; display: block; width: 70%; height: 8em; }
+</style>
+</head>
+<body>
+<h3>textarea fixture</h3>
+<form id="f">
+  <textarea id="multi" placeholder="многострочный ввод"></textarea>
+</form>
+<script>
+  window.__e2e = { values: {}, keys: [], submits: [] };
+  const ta = document.getElementById('multi');
+  ta.addEventListener('input', () => { window.__e2e.values.multi = ta.value; });
+  ta.addEventListener('keydown', (e) => {
+    window.__e2e.keys.push({ key: e.key, ctrl: e.ctrlKey || e.metaKey, trusted: e.isTrusted });
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      window.__e2e.submits.push(ta.value);
+    }
+  });
+</script>
+</body>
+</html>

@@ -1,0 +1,437 @@
+/**
+ * Browser-act e2e gate — phase 1a (план «BrowserHost на CDP, фазы 1–2», §6).
+ *
+ * Закрепляет поведение, добытое раундами 1–8 живой приёмки, на текущем
+ * (legacy) движке: прицел, замена текста, textarea/Enter, навигация по submit,
+ * ловушки (комбобокс, раскрыватель, hover-меню, оверлей, sticky-шапка,
+ * контролируемое поле). Матрица: фикстура × зум окна × ширина панели.
+ *
+ * Два уровня ожиданий:
+ *  - Инвариант «ноль ложных done» действует ВЕЗДЕ: success=true без
+ *    свидетеля в window.__e2e — красный тест, без исключений (§6.4.2).
+ *  - MUST_PASS — клетки, которые движок обязан закрывать (закрепление
+ *    приёмки): success должен быть true. Честный провал здесь — красный.
+ *  - Остальные клетки (ловушки): допустимы и успех, и ЧЕСТНЫЙ провал.
+ *
+ * Прогон: из apps/desktop после `npm run build`:
+ *   npx playwright test e2e/browser-act.spec.ts
+ *   BROWSER_E2E_FULL=1 npx playwright test e2e/browser-act.spec.ts  # вся матрица
+ */
+
+import { expect, test } from '@playwright/test'
+
+import { startBrowserFixtures, type BrowserFixturesServer } from './browser-fixtures-server'
+import { setupMockBackend, waitForAppReady, type MockBackendFixture } from './fixtures'
+
+// e2e-программа не видит глобальных типов src (tsconfig.e2e исключает src),
+// поэтому минимальная структурная декларация живёт здесь — как в остальных
+// спеках, использующих hermesDesktop через локальные касты.
+declare global {
+  interface Window {
+    __hermesE2E?: {
+      openUrl(url: string): void
+      browserAct(action: Record<string, unknown>): Promise<Record<string, unknown>>
+      guestEval<T = unknown>(expr: string): Promise<T>
+      guestReady(timeoutMs?: number): Promise<boolean>
+      setRailWidth(px: null | number): void
+      railWidth(): number
+    }
+    hermesDesktop?: { zoom?: { setPercent?: (percent: number) => void } }
+  }
+}
+
+type FixtureName =
+  | 'grid'
+  | 'input'
+  | 'textarea'
+  | 'combobox'
+  | 'collapsed-search'
+  | 'nav-submit'
+  | 'controlled'
+  | 'hover-menu'
+  | 'overlay-modal'
+  | 'sticky-header'
+
+interface Cell {
+  fixture: FixtureName
+  /** Зум окна в процентах, как в настройках приложения (90 = пресет Дмитрия). */
+  zoomPercent: number
+  /** Ширина панели превью (widthOverride), px. */
+  width: number
+}
+
+const ALL_FIXTURES: FixtureName[] = [
+  'grid',
+  'input',
+  'textarea',
+  'combobox',
+  'collapsed-search',
+  'nav-submit',
+  'controlled',
+  'hover-menu',
+  'overlay-modal',
+  'sticky-header'
+]
+const ALL_ZOOMS = [80, 90, 100, 125]
+const ALL_WIDTHS = [360, 500, 1100]
+
+const cellKey = (c: Cell) => `${c.fixture}@${c.zoomPercent}%x${c.width}`
+
+/** Дефолтный (PR) набор: прицел по всей оси зумов и ширин + вводовые
+ *  фикстуры на Димином пресете 90%. Полный перебор — BROWSER_E2E_FULL=1. */
+function defaultMatrix(): Cell[] {
+  const cells: Cell[] = [
+    { fixture: 'grid', zoomPercent: 80, width: 500 },
+    { fixture: 'grid', zoomPercent: 90, width: 360 },
+    { fixture: 'grid', zoomPercent: 90, width: 1100 },
+    { fixture: 'grid', zoomPercent: 125, width: 500 },
+    { fixture: 'input', zoomPercent: 80, width: 500 },
+    { fixture: 'nav-submit', zoomPercent: 100, width: 500 }
+  ]
+
+  for (const fixture of ALL_FIXTURES) {
+    cells.push({ fixture, zoomPercent: 90, width: 500 })
+  }
+
+  return cells
+}
+
+function fullMatrix(): Cell[] {
+  const cells: Cell[] = []
+
+  for (const fixture of ALL_FIXTURES) {
+    for (const zoomPercent of ALL_ZOOMS) {
+      for (const width of ALL_WIDTHS) {
+        cells.push({ fixture, zoomPercent, width })
+      }
+    }
+  }
+
+  return cells
+}
+
+/** Клетки, которые движок ОБЯЗАН закрывать (успех + свидетель) — по итогам
+ *  классификации первого прогона матрицы (14.10). Сюда не входят клетки
+ *  координатного дрейфа (см. KNOWN_RED). */
+const MUST_PASS = new Set<string>([
+  // Прицел на 100% и ввод на Димином 90% — зелёные по факту первого прогона.
+  'grid@100%x500',
+  'input@90%x500',
+  'input@100%x500',
+  'textarea@90%x500',
+  'nav-submit@90%x500',
+  'nav-submit@100%x500'
+])
+
+/** Известно-красные клетки legacy-движка (первый прогон 14.10). Храповик:
+ *  клетка обязана ОСТАВАТЬСЯ красной (ложный done) — если стала зелёной,
+ *  тест падает с просьбой перенести её в MUST_PASS: починка без перевода
+ *  в must-pass потеряет покрытие, а тихо горящая краснота — мимо гейта.
+ *
+ *  Два класса:
+ *   drift — реальный ввод при зуме ≠100% промахивается на ~ряд (свидетель:
+ *           клик №N приходит в соседа), а постусловие движка проверяет тег
+ *           получателя, не личность → ложный done. 7 клеток.
+ *   press — press Enter при живой модалке рапортует success без эффекта
+ *           (синтетический Enter не активирует нативную кнопку). 1 клетка.
+ *   selall — замена через select-all нестабильна на ловушках: конкатенация
+ *           вместо замены при зуме 90 (на обычном input замена работает). 1.
+ */
+const KNOWN_RED: Record<string, string> = {
+  'grid@80%x500': 'drift: клик на ряд ниже при зуме 80%',
+  'grid@90%x360': 'drift: клик на ряд ниже при зуме 90%',
+  'grid@90%x500': 'drift: клик на ряд ниже при зуме 90%',
+  'grid@90%x1100': 'drift: клик на ряд ниже при зуме 90%',
+  'grid@125%x500': 'drift: клик на ряд ниже при зуме 125%',
+  'input@80%x500': 'drift: клик уходит в соседнее поле при зуме 80%',
+  'overlay-modal@90%x500': 'press: success без эффекта (Enter не активирует OK)',
+  'controlled@90%x500': 'selall: конкатенация вместо замены на трекер-ловушке'
+}
+
+/** Результат одного действия: вердикт движка + независимый свидетель. */
+interface ActionOutcome {
+  label: string
+  success: boolean
+  /** Свидетель подтверждает воздействие (нет — ложный done при success). */
+  witnessOk: boolean
+  detail: string
+}
+
+type Scenario = (ctx: ScenarioContext) => Promise<ActionOutcome[]>
+
+interface ScenarioContext {
+  act: (payload: Record<string, unknown>) => Promise<Record<string, unknown>>
+  wit: <T = unknown>(expr: string) => Promise<T>
+}
+
+const TYPE_TEXT = 'привет e2e 42'
+
+const SCENARIOS: Record<FixtureName, Scenario> = {
+  async grid({ act, wit }) {
+    const out: ActionOutcome[] = []
+
+    for (const n of [7, 42, 93]) {
+      const before = await wit<number>('window.__e2e.hits.length')
+      const verdict = await act({ kind: 'click', selector: `[data-n="${n}"]` })
+      const hits = await wit<Array<{ n: number; trusted: boolean }>>(`window.__e2e.hits.slice(${before})`)
+      const hit = hits.find(h => h.n === n)
+
+      out.push({
+        label: `click cell ${n}`,
+        success: Boolean(verdict.success),
+        // Свидетель — личность клетки (№N в №N); путь (real/synthetic) в detail.
+        witnessOk: Boolean(hit),
+        detail: `target=${n} got=${JSON.stringify(hits)} verdict=${JSON.stringify(verdict).slice(0, 120)}`
+      })
+    }
+
+    return out
+  },
+
+  async input({ act, wit }) {
+    const empty = await act({ kind: 'type', selector: '#empty', text: TYPE_TEXT })
+    const emptyValue = await wit<string>('window.__e2e.values.empty')
+
+    const prefilled = await act({ kind: 'type', selector: '#prefilled', text: 'замена' })
+    const prefilledValue = await wit<string>('window.__e2e.values.prefilled')
+
+    return [
+      {
+        label: 'type into empty',
+        success: Boolean(empty.success),
+        witnessOk: emptyValue === TYPE_TEXT,
+        detail: `value=${JSON.stringify(emptyValue)} verdict=${empty.note ?? ''}`
+      },
+      {
+        label: 'type replaces prefilled (select-all)',
+        success: Boolean(prefilled.success),
+        witnessOk: prefilledValue === 'замена',
+        detail: `value=${JSON.stringify(prefilledValue)} — конкатенация = select-all не сработал; verdict=${prefilled.note ?? ''}`
+      }
+    ]
+  },
+
+  async textarea({ act, wit }) {
+    await act({ kind: 'type', selector: '#multi', text: 'строка один' })
+    await act({ kind: 'press', selector: '#multi', key: 'Enter' })
+    await act({ kind: 'type', selector: '#multi', text: 'строка два' })
+    const value = await wit<string>('window.__e2e.values.multi')
+    const enterKey = await wit<Array<{ key: string; ctrl: boolean }>>(
+      'window.__e2e.keys.filter(k => k.key === "Enter")'
+    )
+
+    return [
+      {
+        label: 'multiline typing with Enter',
+        success: true,
+        witnessOk: value === 'строка один\nстрока два',
+        detail: `value=${JSON.stringify(value)} enterKeys=${enterKey.length}`
+      }
+    ]
+  },
+
+  async combobox({ act, wit }) {
+    const verdict = await act({ kind: 'type', selector: 'textarea#q', text: 'запрос' })
+    const value = await wit<string>('window.__e2e.values.q')
+
+    return [
+      {
+        label: 'type behind focus-stealing cover',
+        success: Boolean(verdict.success),
+        witnessOk: value === 'запрос',
+        detail: `value=${JSON.stringify(value)} verdict=${verdict.note ?? ''} (ловушка: клик фокусирует обёртку)`
+      }
+    ]
+  },
+
+  async 'collapsed-search'({ act, wit }) {
+    const verdict = await act({ kind: 'type', selector: '#q', text: 'найти' })
+    const value = await wit<string>('window.__e2e.values.q')
+    const expanded = await wit<boolean>('window.__e2e.expanded')
+
+    // Контракт движка — двухпутевой: текст в поле ДОСТАВЛЕН любым путём
+    // (real-input ИЛИ честный in-page fallback). expanded фиксируется как
+    // факт в detail: fallback печатает и в скрытое поле.
+    return [
+      {
+        label: 'type into collapsed field (expander required)',
+        success: Boolean(verdict.success),
+        witnessOk: value === 'найти',
+        detail: `value=${JSON.stringify(value)} expanded=${expanded} verdict=${verdict.note ?? ''}`
+      }
+    ]
+  },
+
+  async 'nav-submit'({ act, wit }) {
+    const verdict = await act({ kind: 'type', selector: '#q', text: TYPE_TEXT, submit: true })
+    // submit уводит на results.html — свидетель читаем уже на новой странице
+    const q = await wit<string>('new URLSearchParams(location.search).get("q")')
+    const nav = await wit<Array<{ q: string }>>('window.__e2e.nav')
+
+    return [
+      {
+        label: 'type + submit navigates',
+        success: Boolean(verdict.success),
+        witnessOk: q === TYPE_TEXT && nav.some(n => n.q === TYPE_TEXT),
+        detail: `url q=${JSON.stringify(q)} nav=${JSON.stringify(nav)} verdict=${verdict.note ?? ''}`
+      }
+    ]
+  },
+
+  async controlled({ act, wit }) {
+    const verdict = await act({ kind: 'type', selector: '#ctl', text: 'новый текст' })
+    const value = await wit<string>('window.__e2e.values.ctl')
+    const ignored = await wit<number>('window.__e2e.ignored')
+
+    return [
+      {
+        label: 'type lands through value-tracker trap',
+        success: Boolean(verdict.success),
+        witnessOk: value === 'новый текст',
+        detail: `value=${JSON.stringify(value)} ignoredEvents=${ignored} verdict=${verdict.note ?? ''}`
+      }
+    ]
+  },
+
+  async 'hover-menu'({ act, wit }) {
+    const hover = await act({ kind: 'hover', selector: '#trigger' })
+    const verdict = await act({ kind: 'click', selector: '[data-act="rename"]' })
+    const hits = await wit<Array<{ act: string; trusted: boolean }>>(
+      'window.__e2e.hits.filter(h => h.act === "rename")'
+    )
+
+    // Свидетель — ПОСАДКА действия: пункт получил активацию. Синтетический
+    // (fallback) путь легитимен по контракту; trusted пишем в detail.
+    return [
+      {
+        label: 'hover opens menu, click hits item',
+        success: Boolean(verdict.success),
+        witnessOk: hits.length > 0,
+        detail: `hits=${JSON.stringify(hits)} hoverNote=${hover.note ?? ''} verdict=${verdict.note ?? ''}`
+      }
+    ]
+  },
+
+  async 'overlay-modal'({ act, wit }) {
+    const typing = await act({ kind: 'type', selector: '#q', text: TYPE_TEXT })
+    const value = await wit<string>('window.__e2e.values.q')
+    const modalShown = await wit<boolean>('window.__e2e.modalShown')
+
+    // Модалка уже перехватила фокус: Enter должен либо уйти в OK (честно),
+    // либо движок должен отказаться — но не рапортовать submit, которого нет.
+    const press = await act({ kind: 'press', selector: '#q', key: 'Enter' })
+    const oks = await wit<number>('window.__e2e.oks.length')
+
+    return [
+      {
+        label: 'type before modal steals focus',
+        success: Boolean(typing.success),
+        witnessOk: value === TYPE_TEXT,
+        detail: `value=${JSON.stringify(value)} modalShown=${modalShown} verdict=${typing.note ?? ''}`
+      },
+      {
+        label: 'Enter after modal — honest verdict',
+        success: Boolean(press.success),
+        // success допустим только если Enter действительно ДОШЁЛ (кнопка OK)
+        witnessOk: !press.success || oks > 0,
+        detail: `oks=${oks} verdict=${JSON.stringify(press).slice(0, 160)}`
+      }
+    ]
+  },
+
+  async 'sticky-header'({ act, wit }) {
+    await act({ kind: 'scroll', amount: 1600 })
+    const before = await wit<number>('window.__e2e.hits.length + window.__e2e.headerHits.length')
+    const verdict = await act({ kind: 'click', selector: '#target' })
+    const hits = await wit<number>('window.__e2e.hits.length')
+    const headerHits = await wit<number>('window.__e2e.headerHits.length')
+    const after = hits + headerHits
+
+    return [
+      {
+        label: 'click target under sticky header',
+        success: Boolean(verdict.success),
+        witnessOk: hits > 0 && headerHits === 0 && after > before,
+        detail: `targetHits=${hits} headerHits=${headerHits} verdict=${verdict.note ?? ''}`
+      }
+    ]
+  }
+}
+
+let fixturesServer: BrowserFixturesServer
+let app: MockBackendFixture
+
+test.beforeAll(async () => {
+  fixturesServer = await startBrowserFixtures()
+})
+
+test.afterAll(async () => {
+  await fixturesServer?.close()
+})
+
+const MATRIX = process.env.BROWSER_E2E_FULL === '1' ? fullMatrix() : defaultMatrix()
+
+for (const cell of MATRIX) {
+  const key = cellKey(cell)
+  const mustPass = MUST_PASS.has(key)
+
+  test(`browser-act: ${key}${mustPass ? ' [must-pass]' : ''}`, async () => {
+    app = await setupMockBackend({ extraEnv: { HERMES_DESKTOP_E2E: '1' } })
+
+    try {
+      await waitForAppReady(app)
+
+      // Зум — через продуктовый путь (persist + событие), чтобы re-assert
+      // фокуса окна не откатывал его обратно.
+      await app.page.evaluate(percent => window.hermesDesktop?.zoom?.setPercent?.(percent), cell.zoomPercent)
+
+      const open = async (fixturePath: string) => {
+        await app.page.evaluate(url => window.__hermesE2E?.openUrl(url), fixturesServer.url(fixturePath))
+        const ready = await app.page.evaluate(() => window.__hermesE2E?.guestReady(20000))
+
+        expect(ready, `${fixturePath}: гость не поднялся (webview/__e2e)`).toBe(true)
+      }
+
+      await open(`${cell.fixture}.html`)
+      await app.page.evaluate(px => window.__hermesE2E?.setRailWidth(px), cell.width)
+      // Ресайз панели переложит страницу — даём гостю доехать и свидетелям жить.
+      await app.page.waitForTimeout(400)
+
+      const ctx: ScenarioContext = {
+        act: payload => app.page.evaluate(p => window.__hermesE2E!.browserAct(p), payload),
+        wit: expr => app.page.evaluate(e => window.__hermesE2E!.guestEval(e), expr)
+      }
+
+      const outcomes = await SCENARIOS[cell.fixture](ctx)
+
+      expect(outcomes.length, 'сценарий вернул действия').toBeGreaterThan(0)
+
+      const knownRed = KNOWN_RED[key]
+      const violations = outcomes.filter(o => o.success && !o.witnessOk)
+
+      if (knownRed) {
+        // Храповик известной красноты (§6.4.7): дефект обязан воспроизводиться.
+        // Стал зелёным — значит починили: перенеси клетку в MUST_PASS, иначе
+        // покрытие потери тихо сгорят вместе с краснотой.
+        expect(
+          violations.length,
+          `[${key}] известный дефект («${knownRed}») не воспроизвёлся — клетка стала зелёной; перенеси её из KNOWN_RED в MUST_PASS осознанно`
+        ).toBeGreaterThan(0)
+      } else {
+        for (const o of outcomes) {
+          // Инвариант гейта №1 (§6.4.2): ноль ложных done — ВЕЗДЕ.
+          if (o.success) {
+            expect(o.witnessOk, `ЛОЖНЫЙ done [${key}] ${o.label}: ${o.detail}`).toBe(true)
+          }
+
+          if (mustPass) {
+            expect(o.success, `[must-pass ${key}] ${o.label}: ${o.detail}`).toBe(true)
+            expect(o.witnessOk, `[must-pass ${key}] свидетель ${o.label}: ${o.detail}`).toBe(true)
+          }
+        }
+      }
+    } finally {
+      await app.cleanup()
+    }
+  })
+}

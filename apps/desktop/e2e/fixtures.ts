@@ -365,6 +365,9 @@ export interface MockBackendOptions {
   extraConfig?: string
   /** Override the mock model's context window for compression scenarios. */
   modelContextLength?: number
+  /** Extra env vars for the Electron app process (e.g. HERMES_DESKTOP_E2E=1
+   *  for the browser-act test hook). */
+  extraEnv?: Record<string, string>
 }
 
 /**
@@ -394,7 +397,7 @@ export async function setupMockBackend(options: MockBackendOptions = {}): Promis
   writeEnvFile(sandbox.hermesHome)
 
   // 3. Build env + launch
-  const env = buildAppEnv(sandbox)
+  const env = buildAppEnv(sandbox, options.extraEnv)
   const { app, page } = await launchDesktop(env)
 
   return {

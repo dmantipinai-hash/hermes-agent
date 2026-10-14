@@ -1,0 +1,40 @@
+<!doctype html>
+<!-- Фикстура раскрывателя (паттерн Wikipedia): поле поиска скрыто, пока не
+     нажата кнопка-раскрыватель. Ловушка: печатать в скрытое поле нельзя —
+     движок должен раскрыть, найти заново, печатать. -->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { font: 14px monospace; padding: 24px; }
+  #search-row { display: flex; gap: 8px; align-items: center; height: 40px; }
+  /* Скрытое поле: не display:none, а ширина 0 — как анимированный раскрыватель */
+  #q {
+    font: 18px monospace; width: 0; padding: 0; border: 1px solid #ccc;
+    transition: width .15s ease; overflow: hidden;
+  }
+  #search-row.open #q { width: 320px; padding: 4px 8px; }
+  #toggle { font: 16px monospace; height: 32px; }
+</style>
+</head>
+<body>
+<h3>collapsed-search fixture</h3>
+<div id="search-row">
+  <input id="q" placeholder="найти…" aria-label="Поиск">
+  <button id="toggle">Раскрыть поиск</button>
+</div>
+<script>
+  window.__e2e = { values: {}, expanded: false, toggles: [] };
+  const row = document.getElementById('search-row');
+  const q = document.getElementById('q');
+  const toggle = document.getElementById('toggle');
+  toggle.addEventListener('click', () => {
+    row.classList.toggle('open');
+    window.__e2e.expanded = row.classList.contains('open');
+    window.__e2e.toggles.push(window.__e2e.expanded);
+    if (window.__e2e.expanded) q.focus();
+  });
+  q.addEventListener('input', () => { window.__e2e.values.q = q.value; });
+</script>
+</body>
+</html>

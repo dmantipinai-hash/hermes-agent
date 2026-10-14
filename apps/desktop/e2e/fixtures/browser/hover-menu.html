@@ -1,0 +1,40 @@
+<!doctype html>
+<!-- Фикстура hover-меню: пункты видны только при :hover на триггере.
+     Ловушка: клик по пункту требует сначала навести (hover-хвост). -->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { font: 14px monospace; padding: 24px; }
+  #menu-wrap { display: inline-block; }
+  #menu { display: none; position: absolute; background: #fff; border: 1px solid #999; min-width: 160px; }
+  #menu-wrap:hover #menu, #menu-wrap.open #menu { display: block; }
+  #menu button { display: block; width: 100%; font: 14px monospace; padding: 6px 10px; }
+</style>
+</head>
+<body>
+<h3>hover-menu fixture</h3>
+<div id="menu-wrap">
+  <button id="trigger">Действия ▾</button>
+  <div id="menu">
+    <button data-act="open">Открыть</button>
+    <button data-act="rename">Переименовать</button>
+    <button data-act="delete">Удалить</button>
+  </div>
+</div>
+<script>
+  window.__e2e = { hits: [], clicks: [], hovers: [] };
+  const wrap = document.getElementById('menu-wrap');
+  wrap.addEventListener('pointerenter', () => window.__e2e.hovers.push('enter'));
+  wrap.addEventListener('pointerleave', () => window.__e2e.hovers.push('leave'));
+  document.getElementById('menu').addEventListener('pointerdown', (e) => {
+    const b = e.target.closest('button');
+    if (b) window.__e2e.hits.push({ act: b.dataset.act, trusted: e.isTrusted });
+  });
+  document.getElementById('menu').addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (b) window.__e2e.clicks.push(b.dataset.act);
+  });
+</script>
+</body>
+</html>

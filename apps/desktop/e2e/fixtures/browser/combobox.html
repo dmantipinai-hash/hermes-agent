@@ -1,0 +1,49 @@
+<!doctype html>
+<!-- Фикстура-комбобокс (паттерн Google, спайк 14.10): прозрачная накладка
+     поверх всего комбобокса перехватывает клики (elementFromPoint в центре
+     textarea даёт НЕ textarea), mousedown фокусирует обёртку, а не поле.
+     Ловушка: real-input клик не даёт фокус полю; печатать должен fallback. -->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { font: 14px monospace; padding: 24px; }
+  .wrapper {
+    position: relative;
+    display: flex; align-items: center; gap: 8px;
+    border: 2px solid #4a90d9; border-radius: 24px; padding: 8px 16px;
+    width: 70%; background: #fff;
+  }
+  .wrapper textarea {
+    border: none; outline: none; font: 18px monospace; flex: 1; resize: none; height: 1.4em;
+  }
+  #cover { position: absolute; inset: 0; background: transparent; }
+</style>
+</head>
+<body>
+<h3>combobox fixture</h3>
+<div class="wrapper" role="combobox" aria-label="Поиск" tabindex="0">
+  <span>🔍</span>
+  <textarea id="q" name="q" aria-label="Найти" rows="1"></textarea>
+  <div id="cover"></div>
+</div>
+<script>
+  window.__e2e = { values: {}, focusLog: [], coverHits: [] };
+  const wrap = document.querySelector('.wrapper');
+  const q = document.getElementById('q');
+  const cover = document.getElementById('cover');
+  // Накладка ловит pointerdown по всему комбобоксу (включая центр textarea)
+  // и фокусирует обёртку — как живой виджет Google (спайк CDP, 14.10).
+  cover.addEventListener('pointerdown', (e) => {
+    window.__e2e.coverHits.push({ x: e.clientX, y: e.clientY, trusted: e.isTrusted });
+  });
+  cover.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    window.__e2e.focusLog.push('wrapper');
+    wrap.focus();
+  });
+  q.addEventListener('input', () => { window.__e2e.values.q = q.value; });
+  q.addEventListener('focus', () => window.__e2e.focusLog.push('q'));
+</script>
+</body>
+</html>

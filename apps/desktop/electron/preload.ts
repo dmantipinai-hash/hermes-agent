@@ -1,6 +1,10 @@
 import { contextBridge, ipcRenderer, webFrame, webUtils } from 'electron'
 
 contextBridge.exposeInMainWorld('hermesDesktop', {
+  // E2E harness gate — true only when the app was launched with
+  // HERMES_DESKTOP_E2E=1. Static at preload time (the env never changes
+  // mid-run); gates the window.__hermesE2E hook (src/e2e/browser-e2e-hook.ts).
+  e2e: { enabled: process.env.HERMES_DESKTOP_E2E === '1' },
   getConnection: profile => ipcRenderer.invoke('hermes:connection', profile),
   // Registry-scoped backend resolution: { connectionId, profile } → descriptor.
   getConnectionFor: payload => ipcRenderer.invoke('hermes:connection:for', payload),

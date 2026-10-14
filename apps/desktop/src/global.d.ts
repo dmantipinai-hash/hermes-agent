@@ -15,6 +15,10 @@ export {}
 declare global {
   interface Window {
     hermesDesktop: {
+      // E2E harness gate — true only when launched with HERMES_DESKTOP_E2E=1.
+      // Static at preload time; gates window.__hermesE2E (see
+      // src/e2e/browser-e2e-hook.ts, which also declares that hook's type).
+      e2e?: { enabled: boolean }
       // Resolve a backend connection. Omit `profile` (or pass the primary) for
       // the window's backend; pass a named profile to lazily spawn/reuse that
       // profile's backend from the pool.
