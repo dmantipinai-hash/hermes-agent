@@ -210,6 +210,96 @@ describe('actOnActivePreview (drive_preview tool)', () => {
     })
   })
 
+  // Round 6's poisoned solve, as a contract: 1.87x/-0.54y (an inverted Y from
+  // samples that were not ours) sailed through the old |s|>0.05 check and sent
+  // the pointer off-screen. A solve outside positive human range is rejected
+  // wholesale — aim unscaled, let the miss verdict catch the rest.
+  it('rejects a poisoned solve and aims unscaled rather than off-screen', async () => {
+    const tabId = openBrowserTab()
+    const send = vi.fn()
+
+    cleanups.push(
+      registerPreviewScriptRunner(tabId, async code => {
+        if (code.includes('"kind":"locate"')) {
+          return JSON.stringify({ acted: 'looking at button "Save"', point: { x: 300, y: 100 }, success: true })
+        }
+
+        if (code.includes('__hermesCalib')) {
+          // Inverted Y + wild offsets: not from our probes.
+          return JSON.stringify({ moves: [{ x: 135, y: 120 }, { x: 510, y: 34 }] })
+        }
+
+        return JSON.stringify({ elements: [], hit: { tag: 'BUTTON', trusted: true }, success: true })
+      })
+    )
+    cleanups.push(
+      registerPreviewInput(tabId, {
+        focus: vi.fn(),
+        send,
+        viewSize: () => ({ height: 400, width: 500 })
+      })
+    )
+
+    const result = await actOnActivePreview({ kind: 'click', ref: '@e1' })
+
+    // Unscaled aim: the raw css point, and no 'aim' telemetry (no solve).
+    expect(send.mock.calls.map(([event]) => event).find(event => event.type === 'mouseDown')).toMatchObject({
+      x: 300,
+      y: 100
+    })
+    expect(result.note ?? '').not.toContain('aim')
+  })
+
+  // A pointerdown on HTML/BODY is an unambiguous miss — the same recovery
+  // typing proved: one scripted activation, honestly labelled.
+  it('recovers a click through the in-page fallback when the pointer lands on the background', async () => {
+    const tabId = openBrowserTab()
+
+    cleanups.push(
+      registerPreviewScriptRunner(tabId, async code => {
+        if (code.includes('"kind":"locate"')) {
+          return JSON.stringify({ acted: 'looking at link "Repo"', point: { x: 300, y: 500 }, success: true })
+        }
+
+        if (code.includes('"kind":"click"')) {
+          return JSON.stringify({ acted: 'clicked link "Repo"', success: true })
+        }
+
+        return JSON.stringify({ elements: [], hit: { tag: 'HTML', trusted: true }, success: true })
+      })
+    )
+    cleanups.push(registerPreviewInput(tabId, { focus: vi.fn(), send: vi.fn() }))
+
+    const result = await actOnActivePreview({ kind: 'click', ref: '@e1' })
+
+    expect(result).toMatchObject({ success: true })
+    expect(result.note).toContain('in-page fallback')
+  })
+
+  it('keeps the honest miss verdict when the scripted click retry also fails', async () => {
+    const tabId = openBrowserTab()
+
+    cleanups.push(
+      registerPreviewScriptRunner(tabId, async code => {
+        if (code.includes('"kind":"locate"')) {
+          return JSON.stringify({ acted: 'looking at link "Repo"', point: { x: 300, y: 500 }, success: true })
+        }
+
+        if (code.includes('"kind":"click"')) {
+          return JSON.stringify({ error: 'no such element', success: false })
+        }
+
+        return JSON.stringify({ elements: [], hit: { tag: 'BODY', trusted: true }, success: true })
+      })
+    )
+    cleanups.push(registerPreviewInput(tabId, { focus: vi.fn(), send: vi.fn() }))
+
+    const result = await actOnActivePreview({ kind: 'click', ref: '@e1' })
+
+    expect(result).toMatchObject({ success: false })
+    expect(result.error).toContain('pointer missed the target')
+  })
+
   it('clicks with real input, walking the pointer to where the page said', async () => {
     const { send } = withDrivenPane()
 

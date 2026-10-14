@@ -171,7 +171,11 @@ ${preamble()}
     };
   }, { capture: true, once: true });
   document.addEventListener('pointermove', function (e) {
-    if (w.__hermesCalib) {
+    // Trusted only (#live round 6): pages dispatch their own synthetic
+    // pointermoves (analytics, carousels, hover drivers), and one of those in
+    // the buffer poisons the solve — round 6 saw 1.87x/-0.54y with offsets
+    // that sent the pointer off-screen.
+    if (w.__hermesCalib && e.isTrusted === true) {
       w.__hermesCalib.push({ x: e.clientX, y: e.clientY });
       if (w.__hermesCalib.length > 4) { w.__hermesCalib.shift() }
     }
@@ -466,9 +470,15 @@ ${preamble()}
   const sx = (two.x - one.x) / (b.x - a.x)
   const sy = (two.y - one.y) / (b.y - a.y)
 
-  // A degenerate solve (listener never fired, moves coalesced into one spot)
-  // must not become a divide-by-almost-zero aiming the pointer off-screen.
-  if (!Number.isFinite(sx) || !Number.isFinite(sy) || Math.abs(sx) < 0.05 || Math.abs(sy) < 0.05) {
+  // A degenerate solve must not become a divide-by-almost-zero aiming the
+  // pointer off-screen — and neither must a POISONED one (#live round 6:
+  // 1.87x/-0.54y sailed through the old |s|>0.05 check and threw the pointer
+  // past the viewport). The transform between two viewports of the same page
+  // is a positive scale in human range; anything else means the samples are
+  // not from our probes, so aim unscaled and let the miss-verdict catch it.
+  const sane = (s: number) => Number.isFinite(s) && s >= 0.3 && s <= 3.0
+
+  if (!sane(sx) || !sane(sy)) {
     return null
   }
 
@@ -586,6 +596,36 @@ async function driveAction(
     return {
       ...result,
       error: 'The pointer input never reached the page, so nothing was ' + acted.split(' ')[0] + '.',
+      success: false
+    }
+  }
+
+  // The miss verdict for clicks (#live round 6: a garbage solve sent the
+  // pointer past the viewport and the pointerdown landed on the page root).
+  // HTML/BODY as the receiver is an unambiguous miss — no control is the page
+  // background. Same recovery pattern typing already proved: one retry through
+  // the engine's in-page activation (pointer/mouse replay + el.click()), which
+  // does not care about the aim at all, and an honest note about the path.
+  if (action.kind === 'click' && hit && (hit.tag === 'HTML' || hit.tag === 'BODY')) {
+    const retry = await runJson(run, buildScriptedScript({ ...action, kind: 'click' }, SETTLE_MS))
+
+    if (retry.kind === 'answered' && retry.result && retry.result.success) {
+      return {
+        ...retry.result,
+        acted,
+        note:
+          'Clicked through the in-page fallback: the pointer missed and landed on the page background ' +
+          '(the aim was off for this action), so the activation was synthetic instead of real input.',
+        success: true
+      }
+    }
+
+    return {
+      ...result,
+      acted,
+      error:
+        'The pointer missed the target — the pointerdown landed on the page background. ' +
+        'Scroll the target into view and call elements for fresh refs, then click again.',
       success: false
     }
   }
