@@ -12,6 +12,12 @@ export const LOCALE_OPTIONS = [
     configValue: 'en'
   },
   {
+    id: 'ru',
+    name: 'Русский',
+    englishName: 'Russian',
+    configValue: 'ru'
+  },
+  {
     id: 'zh',
     name: '简体中文',
     englishName: 'Simplified Chinese',
@@ -49,6 +55,10 @@ const LOCALE_ALIASES: Record<string, Locale> = {
   en: 'en',
   'en-us': 'en',
   en_us: 'en',
+  ru: 'ru',
+  'ru-ru': 'ru',
+  ru_ru: 'ru',
+  russian: 'ru',
   zh: 'zh',
   'zh-cn': 'zh',
   zh_cn: 'zh',
