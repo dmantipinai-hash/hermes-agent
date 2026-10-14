@@ -20,6 +20,7 @@ import {
 } from '@/lib/gateway-events'
 import { triggerHaptic } from '@/lib/haptics'
 import { modelOptionsQueryKey } from '@/lib/model-options'
+import type { PreviewActAction } from '@/lib/preview-act/act-in-page'
 import { isProviderSetupErrorMessage } from '@/lib/provider-setup-errors'
 import { invalidateSlashCompletions } from '@/lib/slash-completion-cache'
 import type { TourAction, TourStep } from '@/lib/tour'
@@ -1427,6 +1428,46 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
               text: result ? JSON.stringify(result) : ''
             })
           })
+        }
+      } else if (event.type === 'preview.act.request') {
+        // drive_preview tool: click/type/scroll/press inside the guest page, or
+        // drive the pane's history. Dynamic import keeps the injected engine off
+        // the boot path. Active session only: a background turn must never reach
+        // into the page the user is working in (desktop AGENTS.md: offer, don't
+        // hijack).
+        const requestId = typeof payload?.request_id === 'string' ? payload.request_id : ''
+
+        if (requestId) {
+          const answer = (result: unknown) =>
+            $gateway.get()?.request('preview.act.respond', {
+              request_id: requestId,
+              text: result ? JSON.stringify(result) : ''
+            })
+
+          if (isActiveEvent) {
+            void import('@/app/chat/right-rail/preview-act')
+              .then(({ actOnActivePreview }) =>
+                actOnActivePreview({
+                  amount: payload?.amount,
+                  key: payload?.key,
+                  kind: payload?.action ?? '',
+                  max: payload?.max,
+                  ref: payload?.ref,
+                  selector: payload?.selector,
+                  submit: payload?.submit,
+                  text: payload?.text,
+                  to: payload?.to as PreviewActAction['to']
+                })
+              )
+              .then(answer, error =>
+                answer({ error: error instanceof Error ? error.message : String(error), success: false })
+              )
+          } else {
+            void answer({
+              error: 'The in-app browser only takes actions in the session the user is looking at.',
+              success: false
+            })
+          }
         }
       } else if (event.type === 'window.read.request') {
         // read_window_below tool: main owns native window enumeration, so ask
