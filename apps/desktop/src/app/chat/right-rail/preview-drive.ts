@@ -116,20 +116,6 @@ export async function pressKey(input: PreviewInputHandle, key: string): Promise<
   await wait(KEY_MS)
 }
 
-/** Select-all inside whatever has focus, which for a focused field is that
- *  field's own text and nothing else. This replaced a triple-click: a triple
- *  click is a POINTER gesture, so it selects whatever paragraph sits under the
- *  cursor whenever the target turns out not to be a field, and the agent was
- *  leaving pages with their body text highlighted. There is no `char` phase —
- *  a chord is not text entry, and sending one types a literal 'a'. */
-export async function selectAll(input: PreviewInputHandle): Promise<void> {
-  const chord = ['control', 'meta']
-
-  input.send({ keyCode: 'a', modifiers: chord, type: 'keyDown' })
-  input.send({ keyCode: 'a', modifiers: chord, type: 'keyUp' })
-  await wait(KEY_MS)
-}
-
 /** Type `text` a character at a time into whatever currently has focus. */
 export async function typeText(input: PreviewInputHandle, text: string): Promise<void> {
   for (const character of text) {

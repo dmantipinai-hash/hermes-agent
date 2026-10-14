@@ -29,7 +29,7 @@
 import { actInPage, type PreviewActAction, type PreviewActResult } from '@/lib/preview-act/act-in-page'
 import { watchInPage } from '@/lib/preview-act/watch-in-page'
 
-import { clickAt, glideTo, pointerPlaced, pressKey, selectAll, typeText, wheelBy } from './preview-drive'
+import { clickAt, glideTo, pointerPlaced, pressKey, typeText, wheelBy } from './preview-drive'
 import { activePreviewInput, type PreviewInputHandle } from './preview-input'
 import { activePreviewNav, type PreviewNavHandle } from './preview-nav'
 import { activePreviewScriptRunner, type PreviewScriptRunner } from './preview-script-runner'
@@ -63,6 +63,11 @@ const CLICKS: readonly string[] = ['click', 'type']
 const NOTHING_OPEN = 'No live page is open in the in-app browser — open one with open_preview first.'
 
 const NAVIGATED = 'The page stopped answering right after — it is probably navigating. Call elements to see where you landed.'
+
+/** Locate never returned, so the pointer was not sent. That is not a
+ *  navigation: nothing this action did could have moved the page. */
+const UNANSWERED =
+  'The page did not answer in time, so no input was sent. Call elements to see whether it is still the same page.'
 
 /** A fingerprint of the overlay's source, so the guest page can tell that the
  *  code it is running has changed underneath it.
@@ -327,6 +332,27 @@ function describeDone(action: PreviewActAction, target: string): string {
   return 'clicked ' + target
 }
 
+/** Script-side select-all on whatever holds focus: input/textarea via
+ *  setSelectionRange across the whole value, contenteditable via a Range over
+ *  the element. A Ctrl/Cmd+A chord is real input a page may swallow and then
+ *  restore its own caret (the selectAll this replaces); this one cannot be
+ *  vetoed, and the typing that follows is still real keystrokes. */
+async function selectAllInPage(run: PreviewScriptRunner): Promise<void> {
+  await runJson(run, `(function () {
+  var el = document.activeElement;
+  if (el && typeof el.setSelectionRange === 'function' && typeof el.value === 'string') {
+    try { el.setSelectionRange(0, el.value.length) } catch (e) { /* detached or readonly */ }
+  } else if (el && el.isContentEditable) {
+    var range = document.createRange();
+    range.selectNodeContents(el);
+    var selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
+  return JSON.stringify({ selected: true });
+})()`)
+}
+
 /** Look at the target, walk the pointer over, and act on it for real. */
 async function driveAction(
   run: PreviewScriptRunner,
@@ -342,7 +368,10 @@ async function driveAction(
   }
 
   if (trip.kind === 'silent') {
-    return { acted: action.kind, note: NAVIGATED, success: true }
+    // Silence after the pointer has been sent can be a navigation tearing the
+    // document down. Silence here is earlier: locate never returned, so no
+    // input was sent.
+    return { error: UNANSWERED, success: false }
   }
 
   const found = trip.result
@@ -369,11 +398,13 @@ async function driveAction(
 
     input.focus()
     await clickAt(input)
-    // Select-all inside the now-focused field, so typing replaces what is there
-    // the way it would for a person. NOT a triple-click: that is a pointer
-    // gesture and selects the paragraph under the cursor whenever the target
-    // turns out not to be a field.
-    await selectAll(input)
+    // Select the field's text through the script channel, not a Ctrl/Cmd+A
+    // chord: the chord is real input a savvy field can swallow asynchronously
+    // and then restore its own caret — real keystrokes after that land
+    // mid-value (#live 14.10: a Google query became "electronnous"). A
+    // setSelectionRange the page cannot veto, and the typing that follows is
+    // still real.
+    await selectAllInPage(run)
     await typeText(input, action.text ?? '')
 
     if (action.submit) {
@@ -402,6 +433,20 @@ async function driveAction(
   // the document, which the agent must hear about — every other signal here
   // travels on the script channel and would report success regardless.
   if (!hit && CLICKS.indexOf(action.kind) !== -1) {
+    // One thing can legitimately eat the witness: a submit that navigated.
+    // The witness dies with the document that armed it, so the finish script
+    // answers from the NEW page, where no pointer ever landed — exactly the
+    // shape of a swallowed click. The URL is what tells them apart: it moved,
+    // the action landed (and its effects are the new page). Reporting the
+    // navigation as failure sends the model retrying an action that already
+    // happened (#live 14.10: type+submit on Google "succeeded" into a false
+    // negative, then would have typed the query twice).
+    const navigatedAway = typeof result.url === 'string' && typeof found.url === 'string' && result.url !== found.url
+
+    if (navigatedAway) {
+      return { ...result, acted, note: NAVIGATED, success: true }
+    }
+
     return {
       ...result,
       error: 'The pointer input never reached the page, so nothing was ' + acted.split(' ')[0] + '.',

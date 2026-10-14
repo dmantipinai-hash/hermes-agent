@@ -107,28 +107,32 @@ describe('actOnActivePreview (drive_preview tool)', () => {
   })
 
   /** A pane that answers the locate trip with a fixed on-screen point, and the
-   *  read-back trip with an empty inventory. Returns the input spy. */
+   *  read-back trip with an empty inventory. Returns the input spy and every
+   *  script the pane was asked to run. */
   const withDrivenPane = () => {
     const tabId = openBrowserTab()
     const send = vi.fn()
+    const scripts: string[] = []
 
     cleanups.push(
-      registerPreviewScriptRunner(tabId, async code =>
-        code.includes('"kind":"locate"')
+      registerPreviewScriptRunner(tabId, async code => {
+        scripts.push(code)
+
+        return code.includes('"kind":"locate"')
           ? JSON.stringify({ acted: 'looking at button "Save"', point: { x: 120, y: 80 }, success: true })
           : // `hit` is the page's witness that the real pointerdown arrived.
             JSON.stringify({ elements: [], hit: { tag: 'BUTTON', trusted: true }, success: true })
-      )
+      })
     )
     cleanups.push(registerPreviewInput(tabId, { focus: vi.fn(), send }))
 
-    return send
+    return { scripts, send }
   }
 
   const sentTypes = (send: ReturnType<typeof vi.fn>) => send.mock.calls.map(([event]) => event.type)
 
   it('clicks with real input, walking the pointer to where the page said', async () => {
-    const send = withDrivenPane()
+    const { send } = withDrivenPane()
 
     const result = await actOnActivePreview({ kind: 'click', ref: '@e1' })
     const types = sentTypes(send)
@@ -145,28 +149,33 @@ describe('actOnActivePreview (drive_preview tool)', () => {
     expect(result.acted).toBe('clicked button "Save"')
   })
 
-  it('types by pressing keys, after selecting whatever the field held', async () => {
-    const send = withDrivenPane()
+  it('types by pressing keys, after a script-side select-all the field cannot veto', async () => {
+    const { scripts, send } = withDrivenPane()
 
     await actOnActivePreview({ kind: 'type', ref: '@e1', submit: true, text: 'hi' })
 
     const events = send.mock.calls.map(([event]) => event)
     const chars = events.filter(event => event.type === 'char').map(event => event.keyCode)
 
-    // One click to focus, then select-all by keyboard — NOT the triple-click
-    // this used to do. A triple-click is a pointer gesture, so it grabs the
-    // paragraph under the cursor whenever the target turns out not to be a
-    // field, and the agent was leaving pages with their body text highlighted.
+    // One click to focus — NOT a triple-click: that is a pointer gesture, so
+    // it grabs the paragraph under the cursor whenever the target turns out
+    // not to be a field, and the agent was leaving pages with their body text
+    // highlighted.
     expect(events.filter(event => event.type === 'mouseDown').map(event => event.clickCount)).toEqual([1])
-    expect(events.filter(event => event.type === 'keyDown' && event.keyCode === 'a')[0]).toMatchObject({
-      modifiers: ['control', 'meta']
-    })
-    // The chord must not send a `char` phase, or select-all types a literal 'a'.
+    // The selection is made through the SCRIPT channel, not a Ctrl/Cmd+A
+    // chord: the chord is real input a savvy field (Google search) swallows
+    // asynchronously and then restores its own caret, so the keystrokes land
+    // mid-value (#live 14.10 "electronnous"). A setSelectionRange cannot be
+    // vetoed, and the typing itself is still real.
+    expect(scripts.some(code => code.includes('setSelectionRange'))).toBe(true)
+    expect(events.filter(event => event.type === 'keyDown' && event.keyCode === 'a')).toEqual([])
+    // Nothing but the text and the submit Enter may reach the char phase —
+    // a select-all that typed a literal 'a' would show up here.
     expect(chars).toEqual(['h', 'i', 'Enter'])
   })
 
   it('hovers by walking the pointer over and leaving it there', async () => {
-    const send = withDrivenPane()
+    const { send } = withDrivenPane()
 
     const result = await actOnActivePreview({ kind: 'hover', ref: '@e1' })
     const types = sentTypes(send)
@@ -198,6 +207,54 @@ describe('actOnActivePreview (drive_preview tool)', () => {
     ]) {
       expect(await actOnActivePreview(action)).toMatchObject({ success: true })
     }
+  })
+
+  // The witness dies with the document that armed it, so a submit that
+  // navigated reads back from the NEW page as "no pointer ever landed" —
+  // indistinguishable from a swallowed click unless the URL is checked.
+  // Reporting the navigation as failure sent the model retrying an action
+  // that had already happened (#live 14.10: type+submit on Google).
+  const withWitnessPane = (urls: { finish: string; locate: string; witness: unknown }) => {
+    const tabId = openBrowserTab()
+
+    cleanups.push(
+      registerPreviewScriptRunner(tabId, async code =>
+        code.includes('"kind":"locate"')
+          ? JSON.stringify({
+              acted: 'looking at textbox "Search"',
+              point: { x: 40, y: 20 },
+              success: true,
+              url: urls.locate
+            })
+          : JSON.stringify({ elements: [], hit: urls.witness, success: true, url: urls.finish })
+      )
+    )
+    cleanups.push(registerPreviewInput(tabId, { focus: vi.fn(), send: vi.fn() }))
+  }
+
+  it('counts a lost witness as success when the URL moved — the submit navigated', async () => {
+    withWitnessPane({
+      finish: 'https://www.google.com/search?q=hermes',
+      locate: 'https://www.google.com/',
+      witness: null
+    })
+
+    const result = await actOnActivePreview({ kind: 'type', ref: '@e1', submit: true, text: 'hermes' })
+
+    expect(result).toMatchObject({ note: expect.stringContaining('navigating'), success: true })
+  })
+
+  it('still reports a lost witness on an unmoved page — that input really never landed', async () => {
+    withWitnessPane({
+      finish: 'https://www.google.com/',
+      locate: 'https://www.google.com/',
+      witness: null
+    })
+
+    const result = await actOnActivePreview({ kind: 'click', ref: '@e1' })
+
+    expect(result).toMatchObject({ success: false })
+    expect(result.error).toContain('never reached the page')
   })
 
   it('scrolls by wheeling for real, not by scripting the page', async () => {
