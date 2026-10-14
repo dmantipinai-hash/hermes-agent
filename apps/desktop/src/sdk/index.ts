@@ -19,7 +19,7 @@
  */
 
 import { atom, computed, type ReadableAtom } from 'nanostores'
-import type { ReactNode } from 'react'
+import type { ComponentType, ReactNode } from 'react'
 
 import { PRIMARY_SESSION_VIEW } from '@/app/chat/session-view'
 import { openSession, type OpenSessionIntent } from '@/app/open-session'
@@ -746,6 +746,24 @@ export {
 
 // -- ui: the design language --------------------------------------------------
 
+/** THE in-app browser/preview surface, for full-page browser plugins (Р12 of
+ *  the Jarvis plan): `PreviewTilePane` renders one `$previewTabs` entry —
+ *  webview + address bar + console/DevTools/annotate, and registers the
+ *  script-runner/nav handle the drive_preview bridge resolves, so the agent
+ *  acts on the page wherever it is mounted. The page owns only chrome (tab
+ *  strip, new-tab, empty state); there is exactly one live webview per tab
+ *  because the chat's zone tiles unmount while a full page is showing.
+ *
+ *  Deliberately LAZY: the pane module drags the whole contrib/panes graph,
+ *  and a static re-export put that weight on every SDK importer's boot path
+ *  (and test module graph). `loadPreviewTilePane()` is the only door. */
+export type PreviewTilePaneComponent = ComponentType<{ tabId: string }>
+
+export function loadPreviewTilePane(): Promise<PreviewTilePaneComponent> {
+  return import('@/app/chat/right-rail/preview').then(mod => mod.PreviewTilePane)
+}
+
+export { forgetPreviewConsole } from '@/app/chat/right-rail/preview-console-store'
 export { PALETTE_AREA, type PaletteContribution } from '@/app/command-palette/contrib'
 export { type RouteContribution, ROUTES_AREA, SIDEBAR_NAV_AREA, type SidebarNavContribution } from '@/app/routes'
 /** THE full per-toolset config panel core Settings renders — provider picker,
@@ -765,9 +783,9 @@ export {
   ModelMenuCloseContext,
   type ModelMenuController
 } from '@/app/shell/model-catalog-menu'
+
 export type { StatusbarItem } from '@/app/shell/statusbar-controls'
 export type { TitlebarTool } from '@/app/shell/titlebar-controls'
-
 /** THE whole Capabilities surface (Skills / Tools / MCP tabs, installed
  *  lists, full-skill detail pane, embedded hub picker with one-click
  *  installs). For plugin dialogs pass `embedded` (tab state stays local —
@@ -858,13 +876,13 @@ export type {
  *  `ctx.register` stays the door for permanent contributions. Namespace the
  *  id with your plugin slug (`kanban:board-switcher`). */
 export { Contribute, type ContributeProps } from '@/contrib/react/contribute'
-
-// -- contracts ----------------------------------------------------------------
-
 export type { Contribution } from '@/contrib/types'
 /** The live gateway instance type — for typing the `gateway` prop `McpTab`
  *  takes; obtain the instance from `host.getGateway()`. */
 export type { HermesGateway } from '@/hermes'
+
+// -- contracts ----------------------------------------------------------------
+
 /** Grab-to-pan for overflow containers (boards, timelines, wide tables) —
  *  the shared scrub primitive; don't hand-roll drag-to-scroll. */
 export { type GrabScroll, useGrabScroll } from '@/hooks/use-grab-scroll'
@@ -878,6 +896,7 @@ export {
   type PluginMessages,
   type PluginMessageValue,
   type PluginTranslate,
+  registerPluginLocales,
   useI18n,
   usePluginI18n
 } from '@/i18n'
@@ -912,16 +931,13 @@ export {
   type ReasoningEffort,
   reasoningEffortLabel
 } from '@/lib/reasoning-effort'
-
-export const PANES_AREA = 'panes'
 /** The app's own gateway-readiness evaluation (setup.status +
  *  setup.runtime_check, reconciled) — pass `host.request`. Don't hand-roll
  *  readiness from raw RPC shapes. */
 export { evaluateRuntimeReadiness, type RuntimeReadinessResult } from '@/lib/runtime-readiness'
-export const STATUSBAR_AREAS = { left: 'statusBar.left', right: 'statusBar.right' } as const
-export const TITLEBAR_AREAS = { center: 'titleBar.center', left: 'titleBar.left', right: 'titleBar.right' } as const
-
 export { coarseElapsed, fmtDateTime, fmtDayTime, relativeTime } from '@/lib/time'
+
+export const PANES_AREA = 'panes'
 /** The transcript as a contribution area: register a named `::directive{...}`
  *  and the model can render your component inline in assistant messages. */
 export {
@@ -929,7 +945,19 @@ export {
   type TranscriptDirectiveContribution,
   type TranscriptDirectiveProps
 } from '@/lib/transcript-directives'
+export const STATUSBAR_AREAS = { left: 'statusBar.left', right: 'statusBar.right' } as const
+export const TITLEBAR_AREAS = { center: 'titleBar.center', left: 'titleBar.left', right: 'titleBar.right' } as const
+
 export { cn } from '@/lib/utils'
+export { $rightRailActiveTabId, selectRightRailTab } from '@/store/layout'
+export {
+  $previewTabs,
+  closeRightRailTab,
+  openBrowserTab,
+  openPreview,
+  type PreviewTab,
+  type PreviewTarget
+} from '@/store/preview'
 export { THEMES_AREA } from '@/themes/user-themes'
 export type { RpcEvent, StatusResponse } from '@/types/hermes'
 /** Subscribe a component to a `host.state` atom. */
