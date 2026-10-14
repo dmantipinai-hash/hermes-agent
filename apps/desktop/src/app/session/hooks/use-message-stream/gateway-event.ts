@@ -1494,7 +1494,10 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
               ? relay({
                   actionId: typeof payload?.actionId === 'string' ? payload.actionId : undefined,
                   tabId: typeof payload?.tabId === 'string' ? payload.tabId : undefined,
-                  payload: action as unknown as Record<string, unknown>
+                  payload: {
+                    ...action,
+                    ...(typeof payload?.engine === 'string' ? { engine: payload.engine } : {})
+                  } as unknown as Record<string, unknown>
                 }).then(answer, error =>
                   answer({ error: error instanceof Error ? error.message : String(error), success: false })
                 )

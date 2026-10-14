@@ -55,6 +55,7 @@ def drive_preview_tool(
     amount: Optional[int] = None,
     to: Optional[str] = None,
     limit: Optional[int] = None,
+    engine: Optional[str] = None,
     callback: Optional[Callable] = None,
 ) -> str:
     """Dispatch one interaction to the desktop renderer and return its outcome."""
@@ -79,6 +80,9 @@ def drive_preview_tool(
     if to is not None and to not in SCROLL_TO:
         return tool_error(f"to must be one of: {', '.join(SCROLL_TO)}.")
 
+    if engine is not None and engine not in ("auto", "cdp", "legacy"):
+        return tool_error("engine must be one of: auto, cdp, legacy.")
+
     try:
         payload = {
             name: val
@@ -93,6 +97,7 @@ def drive_preview_tool(
                 ("to", to),
                 ("amount", None if amount is None else int(amount)),
                 ("max", None if limit is None else int(limit)),
+                ("engine", engine),
             )
             if val is not None
         }

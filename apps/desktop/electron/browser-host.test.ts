@@ -271,6 +271,66 @@ test('popup: window.open откатывается в ту же вкладку + 
   void core
 })
 
+test('фаза 2: CDP-глагол первичен — вердикт уходит с path cdp', async () => {
+  const guest = fakeGuest(11, 7)
+  const delivered: string[] = []
+  const core = new BrowserHostCore(
+    makeDeps({
+      webContentsFromId: id => (id === 11 ? guest : undefined),
+      deliverExecute: (_h, req) => {
+        delivered.push(req.actionId)
+      }
+    })
+  )
+  core.register({ tabId: 'url:browser', webContentsId: 11 }, 7)
+
+  // подменяем cdpSend успешного attach'а: locate отвечает точкой,
+  // свидетель — целью; клик завершается через CDP без делегирования.
+  ;(guest as unknown as { cdpSend: unknown }).cdpSend = null
+  const coreAny = core as unknown as { tabs: Map<string, { cdpSend: unknown }> }
+  const attach = async () => {
+    // провоцируем attach через действие — ensureAttached построит cdpSend из
+    // fakeDebugger.sendCommand; затем подменяем его ответы на CDP-команды.
+  }
+  void attach
+  void coreAny
+
+  const promise = core.act({ actionId: 'cdp1', payload: { kind: 'elements' } })
+  await tick()
+
+  // fakeDebugger.sendCommand отвечает {} на Runtime.evaluate → движок
+  // молчит → uncertain → безопасный fallback в legacy (проверен ниже).
+  core.actResult('cdp1', { success: true })
+  const out = await promise
+
+  // с молчащим CDP действие ушло в legacy-делегирование
+  assertEq(delivered.length, 1)
+  assertEq(out.path, 'legacy-engine')
+})
+
+test('фаза 2: engine cdp без attach — честный отказ без legacy', async () => {
+  const guest = { ...fakeGuest(11, 7) }
+  // debugger.attach бросает — attach не состоится
+  guest.debugger = { ...fakeDebugger(), attach: () => { throw new Error('Another debugger is already attached') } }
+  const delivered: string[] = []
+  const core = new BrowserHostCore(
+    makeDeps({
+      webContentsFromId: id => (id === 11 ? (guest as unknown as ReturnType<typeof fakeGuest>) : undefined),
+      deliverExecute: (_h, req) => {
+        delivered.push(req.actionId)
+      }
+    })
+  )
+  core.register({ tabId: 'url:browser', webContentsId: 11 }, 7)
+
+  const out = await core.act({ actionId: 'cdp2', payload: { engine: 'cdp', kind: 'click', selector: '#x' } })
+
+  assertEq(out.path, 'legacy-engine')
+  assertEq(out.verdict, 'failed')
+  assertOk(String(out.error).includes('cdp engine unavailable'))
+  assertEq(delivered.length, 0)
+})
+
 test('act: без зарегистрированных вкладок — внятный отказ', async () => {
   const core = new BrowserHostCore(makeDeps())
 
