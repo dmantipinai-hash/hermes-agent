@@ -31,6 +31,7 @@ import { watchInPage } from '@/lib/preview-act/watch-in-page'
 
 import {
   clickAt,
+  wait,
   glideTo,
   pointerPlaced,
   pressKey,
@@ -51,6 +52,11 @@ const NAV_ACTIONS: readonly (keyof PreviewNavHandle)[] = ['back', 'forward', 're
  *  page anyway, so the cost of being early is a slightly stale inventory, not a
  *  wrong one. That trade is worth several hundred ms on every single step. */
 const SETTLE_MS = 220
+
+/** Hover-удержание до переинвентаря: CSS-меню с переходом (Vector «Инструменты»)
+ *  раскрываются не мгновенно, и инвентарь, пришедший раньше меню, выглядел как
+ *  «hover не работает» (#live round 9). */
+const HOVER_DWELL_MS = 350
 
 /** Cap on one round trip into the guest page. A click that starts a navigation
  *  tears the document down mid-settle, so the injected promise dies with it and
@@ -169,6 +175,7 @@ ${preamble()}
       text: t && t.textContent ? String(t.textContent).trim().slice(0, 40) : '',
       trusted: e.isTrusted === true
     };
+    w.__hermesHitEl = t;
   }, { capture: true, once: true });
   document.addEventListener('pointermove', function (e) {
     // Trusted only (#live round 6): pages dispatch their own synthetic
@@ -284,10 +291,22 @@ function buildFinishScript(settleMs: number, typed?: string): string {
           if (v.indexOf(want) !== -1) { out.landed = true; break }
         }
       }
-    } catch (err) { out.landed = undefined; }`
+      // Раунд 9 / Ozon: type означает ЗАМЕНУ. Буквы могли дойти (landed=true),
+      // а выделение select-all — нет: в поле конкатенация, и без этой проверки
+      // движок рапортовал успех. Ровный текст в ЦЕЛИ — единственное «готово».
+      var aimedEl = targetEl;
+      out.landedExact = !aimedEl ? undefined :
+        typeof aimedEl.value === 'string' ? aimedEl.value === want :
+        aimedEl.isContentEditable ? String(aimedEl.textContent || '') === want : undefined;
+    } catch (err) { out.landed = undefined; out.landedExact = undefined; }`
 
   return `(function () {
 ${preamble()}
+  // Снимок цели ДО оверлея: watch('strike') гасит метку и обнуляет
+  // holder.aimed при отставке (watch-in-page), а hitOnTarget/landedExact
+  // ниже должны видеть, ПО ЧЕМ били (#live round 9: stale-guard всегда
+  // молчал, потому что читал уже погашенный aimed).
+  var targetEl = holder.aimed || null;
   watch('strike');
   return wait(${settleMs}).then(function () {
     // A rescan that throws must still answer — an unresolved promise here costs
@@ -295,7 +314,21 @@ ${preamble()}
     try {
       var out = act({ kind: 'elements' });
       watch('sweep');
-      out.hit = w.__hermesHit || null;${landedCheck}
+      out.hit = w.__hermesHit || null;
+      try {
+        // Stale-layout guard (#live round 9): цель, которую резолвил locate —
+        // снимок выше; получатель — в __hermesHitEl. Не-цель при честном
+        // прицеле = layout сдвинулся между locate и кликом.
+        var tgt = targetEl;
+        var hitEl = w.__hermesHitEl;
+        out.hitOnTarget = !tgt || !hitEl ? undefined :
+          tgt === hitEl ||
+          (tgt.contains && tgt.contains(hitEl)) ||
+          (hitEl.contains && hitEl.contains(tgt));
+      } catch (err) { out.hitOnTarget = undefined; }
+      try {
+        out.hoverHeld = targetEl && targetEl.matches ? targetEl.matches(':hover') : undefined;
+      } catch (err) { out.hoverHeld = undefined; }${landedCheck}
       return JSON.stringify(out);
     } catch (err) {
       return JSON.stringify({ note: 'The page changed before it could be re-read: ' + err, success: true });
@@ -563,11 +596,26 @@ async function driveAction(
       await pressKey(input, 'Enter')
     }
   } else if (action.kind === 'press') {
-    input.focus()
-    await pressKey(input, action.key || 'Enter')
+    // Enter на кнопке — это АКТИВАЦИЯ, а не текстовый ввод: синтетический
+    // Enter не активирует нативные кнопки (#live round 9: модалка DDG съела
+    // Enter, success без эффекта). Указатель уже на цели — жмём по-настоящему.
+    const key = action.key || 'Enter'
+    const targetName = String(found.acted || '')
+
+    if (key === 'Enter' && /\bbutton\b/i.test(targetName)) {
+      await clickAt(input)
+    } else {
+      input.focus()
+      await pressKey(input, key)
+    }
+  } else if (action.kind === 'hover') {
+    // hover is the glide and nothing else — the pointer is already sitting on
+    // the target, which is the whole request. But a menu that unfolds on a
+    // CSS transition needs the pointer HELD there before the re-inventory,
+    // or the fresh element list arrives before the menu exists (#live
+    // round 9: Wikipedia «Инструменты»).
+    await wait(HOVER_DWELL_MS)
   }
-  // hover is the glide and nothing else — the pointer is already sitting on the
-  // target, which is the whole request.
 
   const target = String(found.acted || '').replace(/^looking at /, '')
 
@@ -584,9 +632,64 @@ async function driveAction(
     return { acted, note: NAVIGATED, success: true }
   }
 
-  const { hit, landed, ...result } = after.result as PreviewActResult & {
+  const { hit, hitOnTarget, hoverHeld, landed, landedExact, ...result } = after.result as PreviewActResult & {
     hit?: { tag: string; text?: string; trusted: boolean } | null
+    hitOnTarget?: boolean
+    hoverHeld?: boolean
     landed?: boolean
+    landedExact?: boolean
+  }
+
+  // Stale-layout guard (#live round 9: Wikipedia ToC раскрылся между кликами и
+  // сдвинул список; Ozon-лента сдвигается ленивыми картинками). Прицел честный,
+  // но pointerdown принял НЕ цель и не её потомок — позиция из locate протухла.
+  // Один повтор по свежей позиции; повторный промах — честная ошибка.
+  if (action.kind === 'click' && hitOnTarget === false) {
+    const reTrip = await runJson(run, buildLocateScript(action, false))
+
+    if (reTrip.kind === 'answered' && reTrip.result.success && reTrip.result.point) {
+      const reCalib = await calibrate(run, input)
+
+      await glideTo(input, toInput(reTrip.result.point, reCalib))
+      await clickAt(input)
+
+      const retried = await runJson(run, buildFinishScript(SETTLE_MS))
+
+      if (retried.kind !== 'answered') {
+        return { acted, note: NAVIGATED, success: true }
+      }
+
+      const reOut = retried.result as PreviewActResult & {
+        hit?: { tag: string; text?: string; trusted: boolean } | null
+        hitOnTarget?: boolean
+      }
+      const { hit: reHit, hitOnTarget: reOnTarget, ...reResult } = reOut
+
+      if (reOnTarget !== false) {
+        return {
+          ...reResult,
+          acted,
+          note: [
+            're-aimed after the layout shifted between locate and click',
+            hitNote(reHit),
+            aimNote(reCalib)
+          ]
+            .filter(Boolean)
+            .join(' '),
+          success: true
+        }
+      }
+
+      return {
+        ...reResult,
+        acted,
+        error:
+          `The click landed on ${reHit ? reHit.tag : 'something else'} — the page keeps shifting under ` +
+          'the target. Let it settle (a small scroll), call elements again, then click.',
+        success: false
+      }
+    }
+    // Повторный locate цели не нашёл — обычные ветки ниже ответят честно.
   }
 
   // The witness the locate trip armed. No record means the input never reached
@@ -650,7 +753,7 @@ async function driveAction(
   // an empty field and the model built further steps on an imagined page.
   // `undefined` (rescan threw, or an older pane without the check) keeps the
   // historical answer rather than inventing a failure.
-  if (action.kind === 'type' && landed === false) {
+  if (action.kind === 'type' && (landed === false || landedExact === false)) {
     // Last resort (#live round 5): real keystrokes need the field FOCUSED,
     // which needs the aim — and on pages where the aim still misses, the
     // engine's in-page typing (prototype value setter + proper input events,
@@ -679,7 +782,17 @@ async function driveAction(
     }
   }
 
-  return { ...result, acted, note: [hitNote(hit), aimNote(calib)].filter(Boolean).join(' '), success: true }
+  const hoverNote =
+    action.kind === 'hover' && hoverHeld === false
+      ? 'the pointer is on the target but :hover did not hold — this menu may open on click instead'
+      : undefined
+
+  return {
+    ...result,
+    acted,
+    note: [hitNote(hit), aimNote(calib), hoverNote].filter(Boolean).join(' '),
+    success: true
+  }
 }
 
 /** The solved aim as one terse telemetry line (#live round 5 asked for it):

@@ -24,7 +24,7 @@ import {
 /** One normalized browser event (§2.6), as actions and future listeners see it. */
 export interface BrowserHostEvent {
   seq: number
-  kind: 'crash' | 'detach' | 'nav'
+  kind: 'crash' | 'detach' | 'nav' | 'popup'
   at: number
   url?: string
 }
@@ -57,6 +57,8 @@ export interface BrowserHostGuestWebContents {
   hostWebContents: { id: number } | null
   on(event: string, listener: (...args: unknown[]) => void): void
   send(channel: string, ...args: unknown[]): void
+  loadURL(url: string): Promise<unknown>
+  setWindowOpenHandler(handler: (details: { url: string }) => { action: string }): void
   debugger: BrowserHostDebugger
 }
 
@@ -565,6 +567,22 @@ export class BrowserHostCore {
     tab.wc.on('did-navigate', onNav)
     tab.wc.on('render-process-gone', onCrash)
     tab.wc.on('destroyed', onDestroyed)
+
+    // §2.6, одна вкладка: window.open / target=_blank не должны теряться
+    // молча — webview их блокирует без обработчика, и карточки товаров
+    // (Ozon, WB, Avito) перестают открываться вовсе. Открываем ТАМ ЖЕ и
+    // сообщаем событием popup — агент узнаёт о редиректе из факта.
+    tab.wc.setWindowOpenHandler(({ url }) => {
+      if (/^https?:/i.test(url)) {
+        this.emit(tab, 'popup', url)
+        void tab.wc?.loadURL(url).catch(() => {
+          // Навигация могла проиграть гонку с закрытием вкладки — событие
+          // popup уже рассказал агенту, куда хотели уйти.
+        })
+      }
+
+      return { action: 'deny' }
+    })
     tab.unwire.push(() => {
       /* Electron WebContents#removeListener нет в минимальном интерфейсе —
          записи короткоживущие (гость умирает вместе с панелью), утечек нет. */
