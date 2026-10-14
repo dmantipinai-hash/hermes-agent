@@ -91,6 +91,25 @@ describe('elements', () => {
     expect(inventory(holder).elements).toHaveLength(10)
     expect(actInPage(document, holder, { kind: 'elements', max: 3 }).elements).toHaveLength(3)
   })
+
+  // The engine ships to the guest page as actInPage.toString(), so a single
+  // module-scope reference anywhere in its body is a ReferenceError in the
+  // live pane — exactly what the 14.10 "elements always throws" bug was.
+  // jsdom cannot catch it (the closure resolves), so assert the contract
+  // directly: the function must survive extraction from this module.
+  it('is self-contained after toString() — survives running outside this module', async () => {
+    const holder = page('<button id="save">Save</button><a href="/x">Link</a>')
+
+    const source = `(${actInPage.toString()})(document, {}, { kind: 'elements' })`
+    // Run the stringified body in THIS module's scope, but through a fresh
+    // Function so the engine's own closure is gone: any free identifier it
+    // still references resolves only via globals, not module bindings.
+    const runInPage = await import('node:vm')
+    const result = runInPage.runInNewContext(source, { document }) as { success: boolean; elements?: unknown[] }
+
+    expect(result.success).toBe(true)
+    expect(result.elements).toHaveLength(2)
+  })
 })
 
 describe('click', () => {

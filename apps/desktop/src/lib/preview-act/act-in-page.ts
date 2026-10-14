@@ -279,7 +279,10 @@ export function actInPage(doc: Document, holder: PreviewActHolder, action: Previ
   }
 
   if (action.kind === 'elements') {
-    const elements = collect(Math.max(1, Math.min(action.max || ACT_MAX_ELEMENTS, ACT_MAX_ELEMENTS)))
+    // 120 is a local literal on purpose: this function is injected into the
+    // guest page via toString(), so it must not close over module scope —
+    // ACT_MAX_ELEMENTS at module top would be a ReferenceError in the page.
+    const elements = collect(Math.max(1, Math.min(action.max || 120, 120)))
 
     return answer({
       elements,
