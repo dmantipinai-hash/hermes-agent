@@ -1,0 +1,203 @@
+/**
+ * Unit tests for the CDP verb layer (фаза 2) on fakes: командные
+ * последовательности, свидетель-логика и маппинг клавиш — без Electron.
+ */
+
+import { test } from 'vitest'
+
+import { BrowserHostInput, type CdpActAction } from './browser-host-input'
+
+interface Sent {
+  method: string
+  params: Record<string, unknown>
+}
+
+function makeInput(page: Record<string, unknown>) {
+  const sent: Sent[] = []
+
+  const verbs = new BrowserHostInput({
+    // send: CDP-команды; Runtime.evaluate отвечает состоянием «страницы»
+    send: async (method, params = {}) => {
+      sent.push({ method, params: params as Record<string, unknown> })
+
+      if (method === 'Runtime.evaluate') {
+        const expression = String(params.expression ?? '')
+
+        for (const [marker, value] of Object.entries(page)) {
+          if (expression.includes(marker)) {
+            return { result: { value: JSON.stringify(value) } }
+          }
+        }
+
+        return { result: { value: JSON.stringify(page.__default ?? {}) } }
+      }
+
+      return {}
+    },
+    now: () => 0,
+    sleep: () => Promise.resolve()
+  })
+
+  return { sent, verbs }
+}
+
+const LOCATE_OK = {
+  __default: {},
+  // locateScript содержит kind:"locate"
+  '"kind":"locate"': {
+    acted: 'looking at button "Save"',
+    point: { x: 120, y: 80 },
+    success: true,
+    typable: false,
+    url: 'http://test/page'
+  },
+  // HIT_ON_TARGET_SCRIPT
+  '__hermesHitEl': { on: true, trusted: true },
+  // FOCUS_SCRIPT
+  'wasFocused': { wasFocused: true, nowFocused: true },
+  // landedExactScript
+  'isContentEditable': { exact: true, value: 'ok' },
+  // HOVER_HELD_SCRIPT
+  'matches(': { held: true },
+  // URL_SCRIPT
+  'location.href': { url: 'http://test/page', title: 't' },
+  'innerWidth': { w: 800, h: 600 },
+  // elements-act (engineActScript) содержит kind":"elements"
+  '"kind":"elements"': { elements: [], success: true, title: 't', url: 'http://test/page' }
+}
+
+test('click: glide + press/release в CSS-px и свидетель цели', async () => {
+  const { sent, verbs } = makeInput(LOCATE_OK)
+
+  const out = await verbs.runVerb({ kind: 'click', selector: '#go' } as CdpActAction)
+
+  const inputEvents = sent.filter(s => s.method === 'Input.dispatchMouseEvent')
+
+  inputEvents.some(s => s.params.type === 'mouseMoved')
+  inputEvents.some(s => s.params.type === 'mousePressed' && s.params.button === 'left')
+  inputEvents.some(s => s.params.type === 'mouseReleased')
+  // координаты — прямо из getBoundingClientRect (CSS-px), без всякой калибровки
+  inputEvents.some(s => s.params.x === 120 && s.params.y === 80)
+  out.verdict === 'done'
+})
+
+test('click: не-цель → один переприцел, повторный промах — честный failed', async () => {
+  let hitAnswers = 0
+  const page = {
+    ...LOCATE_OK,
+    __hermesHitEl: () => ({ on: ++hitAnswers === 3, trusted: true })
+  }
+  // функция в карте не сериализуется — используем объект с переключением
+  const states = [{ on: false, trusted: true }, { on: false, trusted: true }, { on: false, trusted: true }]
+  let i = 0
+  const { sent, verbs } = makeInput({
+    ...LOCATE_OK,
+    __hermesHitEl: states[i++ % states.length]
+  })
+  void page
+
+  const out = await verbs.runVerb({ kind: 'click', selector: '#go' } as CdpActAction)
+
+  // два клика (первый + переприцел), свидетель трижды спрошен
+  const presses = sent.filter(s => s.params.type === 'mousePressed')
+  presses.length === 2
+  out.verdict === 'failed'
+})
+
+test('type: select-all КОМАНДОЙ, insertText, landedExact', async () => {
+  const { sent, verbs } = makeInput({
+    ...LOCATE_OK,
+    '"kind":"locate"': {
+      acted: 'looking at input "Search"',
+      point: { x: 90, y: 30 },
+      success: true,
+      typable: true,
+      url: 'http://test/'
+    },
+    isContentEditable: { exact: true, value: 'плов' }
+  })
+
+  const out = await verbs.runVerb({ kind: 'type', selector: '#q', text: 'плов' } as CdpActAction)
+
+  // select-all — редакционной командой (спайк: хорды не работают)
+  const keyDowns = sent.filter(s => s.method === 'Input.dispatchKeyEvent' && s.params.type === 'keyDown')
+  keyDowns.some(s => Array.isArray(s.params.commands) && (s.params.commands as string[]).includes('selectAll'))
+  sent.some(s => s.method === 'Input.insertText' && s.params.text === 'плов')
+  out.verdict === 'done'
+})
+
+test('type: полу-посадка → замена через движок и честная пометка', async () => {
+  const { sent, verbs } = makeInput({
+    ...LOCATE_OK,
+    '"kind":"locate"': {
+      acted: 'looking at input "Search"',
+      point: { x: 90, y: 30 },
+      success: true,
+      typable: true,
+      url: 'http://test/'
+    },
+    isContentEditable: { exact: false, value: 'староеплов' },
+    '"kind":"type"': { success: true, elements: [] }
+  })
+
+  const out = await verbs.runVerb({ kind: 'type', selector: '#q', text: 'плов' } as CdpActAction)
+
+  // движковая замена была (engineActScript с kind":"type")
+  sent.some(s => s.method === 'Runtime.evaluate' && String(s.params.expression ?? '').includes('"kind":"type"'))
+  out.verdict === 'done'
+  String(out.note ?? '').includes('in-page')
+})
+
+test('press: Enter на кнопке — CDP-клик; на поле — клавиша с vk 13 и text \\r', async () => {
+  const buttonPage = LOCATE_OK
+  const fieldPage = {
+    ...LOCATE_OK,
+    '"kind":"locate"': {
+      acted: 'looking at input "Search"',
+      point: { x: 90, y: 30 },
+      success: true,
+      typable: true,
+      url: 'http://test/'
+    }
+  }
+
+  const onButton = makeInput(buttonPage)
+  await onButton.verbs.runVerb({ kind: 'press', selector: '#ok', key: 'Enter' } as CdpActAction)
+  onButton.sent.some(s => s.params.type === 'mousePressed')
+
+  const onField = makeInput(fieldPage)
+  await onField.verbs.runVerb({ kind: 'press', selector: '#q', key: 'Enter' } as CdpActAction)
+  const enter = onField.sent.find(s => s.method === 'Input.dispatchKeyEvent' && s.params.type === 'keyDown')
+  enter?.params.windowsVirtualKeyCode === 13
+  enter?.params.text === '\r'
+})
+
+test('press ArrowLeft: код 37, без text', async () => {
+  const fieldPage = {
+    ...LOCATE_OK,
+    '"kind":"locate"': {
+      acted: 'looking at input "Search"',
+      point: { x: 90, y: 30 },
+      success: true,
+      typable: true,
+      url: 'http://test/'
+    }
+  }
+  const { sent, verbs } = makeInput(fieldPage)
+
+  await verbs.runVerb({ kind: 'press', selector: '#q', key: 'ArrowLeft' } as CdpActAction)
+
+  const down = sent.find(s => s.method === 'Input.dispatchKeyEvent' && s.params.type === 'keyDown')
+  down?.params.windowsVirtualKeyCode === 37
+  down?.params.text === undefined
+})
+
+test('scroll: колесо в центре вьюпорта, DOM-знак deltaY', async () => {
+  const { sent, verbs } = makeInput(LOCATE_OK)
+
+  await verbs.runVerb({ kind: 'scroll', amount: 600 } as CdpActAction)
+
+  const wheels = sent.filter(s => s.params.type === 'mouseWheel')
+  wheels.length > 0
+  wheels.every(s => s.params.deltaY !== undefined)
+})

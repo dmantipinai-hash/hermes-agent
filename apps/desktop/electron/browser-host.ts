@@ -20,6 +20,7 @@ import {
   guestRegistrationError,
   isPreviewPartitionSession
 } from './browser-host-policy'
+import { BrowserHostInput, type CdpVerbOutcome } from './browser-host-input'
 
 /** One normalized browser event (§2.6), as actions and future listeners see it. */
 export interface BrowserHostEvent {
@@ -36,7 +37,7 @@ export interface BrowserHostActResult extends Record<string, unknown> {
   v: 2
   actionId: string
   verdict: BrowserHostVerdict
-  path: 'legacy-engine'
+  path: 'cdp' | 'legacy-engine'
   success: boolean
   events_since_last: BrowserHostEvent[]
 }
@@ -71,6 +72,8 @@ export interface BrowserHostDebugger {
 
 export interface BrowserHostDeps {
   webContentsFromId(id: number): BrowserHostGuestWebContents | undefined
+  /** Таймеры сна для CDP-глаголов; в тестах — мгновенные. */
+  sleep?(ms: number): Promise<void>
   /** Resolves the preview-partition session for identity comparison. Lazy:
    *  session.fromPartition is illegal before app 'ready', and register only
    *  ever happens on a live guest, i.e. long after it. Electron caches the
@@ -104,6 +107,8 @@ interface GuestTab {
   tabId: string
   /** null только у псевдо-вкладки отправителя (гонка регистрации). */
   wc: BrowserHostGuestWebContents | null
+  /** Обёртка sendCommand живого attach'а (promise-форма, с таймаутом). */
+  cdpSend: ((method: string, params?: Record<string, unknown>) => Promise<unknown>) | null
   hostWebContentsId: number
   sessionId?: string
   attached: boolean
@@ -173,6 +178,7 @@ export class BrowserHostCore {
     const tab: GuestTab = {
       tabId: reg.tabId,
       wc,
+      cdpSend: null,
       hostWebContentsId: senderWebContentsId,
       sessionId: reg.sessionId,
       attached: false,
@@ -367,6 +373,7 @@ export class BrowserHostCore {
     const tab: GuestTab = {
       tabId,
       wc: null,
+      cdpSend: null,
       hostWebContentsId: senderWebContentsId,
       sessionId: undefined,
       attached: false,
@@ -412,21 +419,62 @@ export class BrowserHostCore {
     tab.running = entry
     entry.startedAt = this.deps.now()
 
-    // Ленивый attach (§2.3): до первого действия CDP не висит. Отказ
-    // (DevTools занял debugger) не роняет действие — legacy-исполнение в 1b
-    // его не использует, попытка повторится со следующим действием.
-    void this.ensureAttached(tab).finally(() => {
-      this.deps.deliverExecute(tab.hostWebContentsId, { actionId: entry.actionId, payload: entry.payload })
+    entry.budgetHandle = this.deps.setTimeout(() => {
+      if (!entry.settled) {
+        this.settle(tab, entry, {
+          verdict: 'uncertain',
+          error: 'timed out in main (20s); the action may have landed'
+        })
+      }
+    }, BROWSER_HOST_ACTION_BUDGET_MS)
 
-      entry.budgetHandle = this.deps.setTimeout(() => {
-        if (!entry.settled) {
-          this.settle(tab, entry, {
-            verdict: 'uncertain',
-            error: 'timed out in main (20s); the action may have landed'
-          })
+    // Ленивый attach (§2.3), затем фаза 2: CDP-глагол первичен за
+    // engine:'auto'. Fallback на legacy-делегирование — ТОЛЬКО когда ввод
+    // ещё не отправлялся (attach не вышел / CDP бросил / locate не ответил):
+    // повтор уже отправленного ввода = двойное действие.
+    void this.ensureAttached(tab)
+      .then(async () => {
+        const action = entry.payload as { engine?: string; kind?: string }
+        const engine = action.engine ?? 'auto'
+        const navVerb = action.kind === 'back' || action.kind === 'forward' || action.kind === 'reload'
+
+        if (tab.cdpSend && tab.wc && engine !== 'legacy' && !navVerb) {
+          try {
+            const verbs = new BrowserHostInput({
+              send: tab.cdpSend,
+              now: this.deps.now,
+              sleep: (ms: number) => new Promise<void>(resolve => this.deps.setTimeout(resolve, ms))
+            })
+            const outcome = await verbs.runVerb(action as Parameters<typeof verbs.runVerb>[0])
+
+            // uncertain = глагол не дошёл до ввода — можно упасть к legacy.
+            if (outcome.verdict !== 'uncertain') {
+              this.settle(tab, entry, { cdp: outcome })
+
+              return
+            }
+          } catch {
+            // CDP-ошибка до ввода — вниз к legacy; после ввода вердикт уже
+            // был бы settle'd, сюда двойное действие не попадает.
+          }
         }
-      }, BROWSER_HOST_ACTION_BUDGET_MS)
-    })
+
+        if (engine === 'cdp' && !navVerb) {
+          this.settle(tab, entry, {
+            verdict: 'failed',
+            error: 'cdp engine unavailable (' + (tab.attachFailed ?? 'debugger not attached') + ')'
+          })
+
+          return
+        }
+
+        this.deps.deliverExecute(tab.hostWebContentsId, { actionId: entry.actionId, payload: entry.payload })
+      })
+      .catch(() => {
+        if (!entry.settled) {
+          this.deps.deliverExecute(tab.hostWebContentsId, { actionId: entry.actionId, payload: entry.payload })
+        }
+      })
   }
 
   private async ensureAttached(tab: GuestTab): Promise<void> {
@@ -439,6 +487,7 @@ export class BrowserHostCore {
     try {
       dbg.on('detach', (_event: unknown, reason: unknown) => {
         tab.attached = false
+        tab.cdpSend = null
         tab.attachFailed = null
         this.emit(tab, 'detach', String(reason ?? ''))
       })
@@ -458,6 +507,8 @@ export class BrowserHostCore {
         await withTimeout(dbg.sendCommand(method, method === 'Page.setLifecycleEventsEnabled' ? { enabled: true } : {}), 3000, method)
       }
 
+      tab.cdpSend = (method: string, params: Record<string, unknown> = {}) =>
+        withTimeout(dbg.sendCommand(method, params), 8000, method)
       tab.attached = true
     } catch (err) {
       tab.attachFailed = String((err as Error)?.message ?? err)
@@ -467,7 +518,7 @@ export class BrowserHostCore {
   private settle(
     tab: GuestTab,
     entry: QueueEntry,
-    outcome: { engine: Record<string, unknown> } | { error: string; verdict: 'failed' | 'uncertain' }
+    outcome: { engine: Record<string, unknown> } | { cdp: CdpVerbOutcome } | { error: string; verdict: 'failed' | 'uncertain' }
   ): void {
     if (entry.settled) {
       return
@@ -483,10 +534,34 @@ export class BrowserHostCore {
       tab.running = null
     }
 
-    const wrapped = this.wrapLegacy(this.collectEvents(tab), entry.actionId, tab, outcome)
+    const wrapped =
+      'cdp' in outcome
+        ? this.wrapCdp(this.collectEvents(tab), entry.actionId, tab, outcome.cdp)
+        : this.wrapLegacy(this.collectEvents(tab), entry.actionId, tab, outcome)
     this.results.set(entry.actionId, wrapped)
     entry.resolve(wrapped)
     this.drain(tab)
+  }
+
+  /** v2-ответ CDP-глагола (§3.3): path 'cdp', success из verdict. */
+  private wrapCdp(
+    events: BrowserHostEvent[],
+    actionId: string,
+    tab: GuestTab | null,
+    outcome: CdpVerbOutcome
+  ): BrowserHostActResult {
+    return {
+      ...(outcome.result ?? {}),
+      v: 2,
+      actionId,
+      verdict: outcome.verdict,
+      path: 'cdp',
+      success: outcome.verdict === 'done',
+      acted: outcome.acted,
+      note: outcome.note,
+      error: outcome.error,
+      events_since_last: events
+    }
   }
 
   /** v2-ответ поверх результата движка (§3.3): verdict + computed success. */

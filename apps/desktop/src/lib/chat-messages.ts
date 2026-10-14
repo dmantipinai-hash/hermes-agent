@@ -94,6 +94,8 @@ export type GatewayEventPayload = {
   // (по умолчанию — единственная браузерная).
   actionId?: string
   tabId?: string
+  /** preview.act.request (фаза 2): 'auto' | 'cdp' | 'legacy'. */
+  engine?: string
   choices?: string[] | null
   multi_select?: boolean
   // clarify.request batch form: questions replaces question/choices, and

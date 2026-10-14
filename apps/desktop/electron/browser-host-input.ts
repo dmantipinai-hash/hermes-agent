@@ -1,0 +1,513 @@
+/**
+ * BrowserHost input verbs on CDP — фаза 2 (план «BrowserHost на CDP», §2.5).
+ *
+ * Координаты — CSS-пиксели главного фрейма прямо из getBoundingClientRect
+ * движка: Input.dispatchMouseEvent ест именно их, и никакой калибровки в
+ * горячем пути быть не должно (спайк 14.10: 100/100 клеток на зумах
+ * 0.8–1.25). Резолв цели и свидетели — тот же in-page движок (act-in-page),
+ * теперь отправляемый через Runtime.evaluate из main: main — единственный,
+ * кто трогает страницу (§2.1), а рефы @eN нумеруются одинаково в обоих
+ * транспортах.
+ *
+ * Select-all — через редакционную команду CDP (commands:['selectAll']):
+ * эмуляция хордов не работает ни в одном из испытанных конвейеров (спайк),
+ * команда — детерминированна.
+ */
+
+import { actInPage } from '../src/lib/preview-act/act-in-page'
+
+export interface CdpActAction {
+  kind: string
+  ref?: string
+  selector?: string
+  text?: string
+  key?: string
+  submit?: boolean
+  amount?: number
+  to?: string
+  max?: number
+}
+
+export interface CdpVerbOutcome {
+  verdict: 'done' | 'failed' | 'uncertain'
+  acted?: string
+  error?: string
+  note?: string
+  /** Поля движка для ответа тула: elements/url/title. */
+  result?: Record<string, unknown>
+}
+
+export interface CdpVerbDeps {
+  send(method: string, params?: Record<string, unknown>): Promise<unknown>
+  now(): number
+  sleep(ms: number): Promise<void>
+}
+
+/** JS `KeyboardEvent.key` → параметры CDP-клавиши. Enter сохраняет text '\r' —
+ *  он активирует нативные кнопки и сабмитит формы (поведение Puppeteer). */
+const CDP_KEYS: Record<string, { code: string; text?: string; vk: number }> = {
+  ArrowDown: { code: 'ArrowDown', vk: 40 },
+  ArrowLeft: { code: 'ArrowLeft', vk: 37 },
+  ArrowRight: { code: 'ArrowRight', vk: 39 },
+  ArrowUp: { code: 'ArrowUp', vk: 38 },
+  Backspace: { code: 'Backspace', vk: 8 },
+  Delete: { code: 'Delete', vk: 46 },
+  End: { code: 'End', vk: 35 },
+  Enter: { code: 'Enter', text: '\r', vk: 13 },
+  Escape: { code: 'Escape', vk: 27 },
+  Home: { code: 'Home', vk: 36 },
+  PageDown: { code: 'PageDown', vk: 34 },
+  PageUp: { code: 'PageUp', vk: 33 },
+  Space: { code: 'Space', text: ' ', vk: 32 },
+  Tab: { code: 'Tab', vk: 9 }
+}
+
+const GLIDE_STEPS = 3
+const GLIDE_MS = 36
+const KEY_MS = 7
+const HOVER_DWELL_MS = 350
+const NAV_WAIT_MS = 1500
+
+/** Прекомпактный преамбул: движок + холдер + свидетели указателя. Оверлей не
+ *  нужен — main не рисует; свидетели arm'ятся на каждое действие (once:true
+ *  у pointerdown-наблюдателя в рендерере — здесь так же). */
+function locateScript(action: CdpActAction): string {
+  return `(function () {
+  var w = window;
+  w.__hermesActHolder = w.__hermesActHolder || {};
+  w.__hermesAct = (${actInPage.toString()});
+  var holder = w.__hermesActHolder;
+  w.__hermesHit = null; w.__hermesHitEl = null;
+  document.addEventListener('pointerdown', function (e) {
+    var t = e.target;
+    w.__hermesHitEl = t;
+    w.__hermesHit = { tag: t ? t.tagName : '?', trusted: e.isTrusted === true };
+  }, { capture: true, once: true });
+  var r = w.__hermesAct(document, holder, ${JSON.stringify({ focus: false, kind: 'locate', ref: action.ref, selector: action.selector })});
+  return JSON.stringify(r);
+})()`
+}
+
+function evalScript(expression: string): string {
+  return expression
+}
+
+/** Ответ движка на произвольное действие (elements/type-замена/…). */
+function engineActScript(action: Record<string, unknown>): string {
+  return `(function () {
+  var w = window;
+  w.__hermesActHolder = w.__hermesActHolder || {};
+  w.__hermesAct = (${actInPage.toString()});
+  var r = w.__hermesAct(document, w.__hermesActHolder, ${JSON.stringify(action)});
+  return JSON.stringify(r);
+})()`
+}
+
+/** Свидетель клика: получатель ∈ цель? undefined = свидетель не ответил. */
+const HIT_ON_TARGET_SCRIPT = `(function () {
+  var w = window;
+  var h = w.__hermesActHolder || {};
+  var tgt = h.aimed, hitEl = w.__hermesHitEl;
+  var on = !tgt || !hitEl ? undefined :
+    tgt === hitEl || (tgt.contains && tgt.contains(hitEl)) || (hitEl.contains && hitEl.contains(tgt));
+  return JSON.stringify({ on: on, trusted: w.__hermesHit ? w.__hermesHit.trusted : undefined });
+})()`
+
+/** landedExact: значение ЦЕЛИ ровно равно ожидаемому тексту. */
+function landedExactScript(text: string): string {
+  return `(function () {
+  var h = (window.__hermesActHolder || {});
+  var el = h.aimed;
+  var exact = !el ? undefined :
+    typeof el.value === 'string' ? el.value === ${JSON.stringify(text)} :
+    el.isContentEditable ? String(el.textContent || '') === ${JSON.stringify(text)} : undefined;
+  return JSON.stringify({ exact: exact, value: el && typeof el.value === 'string' ? el.value : undefined });
+})()`
+}
+
+const FOCUS_SCRIPT = `(function () {
+  var h = (window.__hermesActHolder || {});
+  var el = h.aimed;
+  var focused = !!el && document.activeElement === el;
+  if (!focused && el && el.focus) { try { el.focus() } catch (err) {} }
+  return JSON.stringify({ wasFocused: focused, nowFocused: !!el && document.activeElement === el });
+})()`
+
+const HOVER_HELD_SCRIPT = `(function () {
+  var h = (window.__hermesActHolder || {});
+  var el = h.aimed;
+  return JSON.stringify({ held: el && el.matches ? el.matches(':hover') : undefined });
+})()`
+
+const URL_SCRIPT = `(function () { return JSON.stringify({ url: location.href, title: document.title }) })()`
+
+export class BrowserHostInput {
+  constructor(private readonly deps: CdpVerbDeps) {}
+
+  private async evalInPage<T>(expression: string): Promise<T | undefined> {
+    const response = (await this.deps.send('Runtime.evaluate', {
+      expression,
+      returnByValue: true,
+      awaitPromise: true
+    })) as { result?: { value?: unknown } } | undefined
+
+    const value = response?.result?.value
+
+    return typeof value === 'string' ? (JSON.parse(value) as T) : (value as T | undefined)
+  }
+
+  /** Один CDP-глагол. Бюджет и очередь — в browser-host; здесь только
+   *  последовательность команда-свидетель. */
+  async runVerb(action: CdpActAction): Promise<CdpVerbOutcome> {
+    const kind = action.kind
+
+    if (kind === 'elements') {
+      const out = await this.engineAct({ kind: 'elements', max: action.max })
+
+      return out
+        ? { verdict: 'done', result: out as Record<string, unknown> }
+        : { verdict: 'uncertain', error: 'the page did not answer the inventory read' }
+    }
+
+    if (kind === 'back' || kind === 'forward' || kind === 'reload') {
+      // Навигационные глаголы хост исполняет на webContents напрямую.
+      return { verdict: 'done', note: `navigation verbs are handled by the host webContents` }
+    }
+
+    if (kind === 'hover') {
+      return this.runHover(action)
+    }
+
+    if (kind === 'scroll') {
+      return this.runScroll(action)
+    }
+
+    if (kind === 'press') {
+      return this.runPress(action)
+    }
+
+    if (kind === 'click') {
+      return this.runClick(action)
+    }
+
+    if (kind === 'type') {
+      return this.runType(action)
+    }
+
+    return { verdict: 'failed', error: `unknown action ${kind}` }
+  }
+
+  private async engineAct(action: Record<string, unknown>): Promise<Record<string, unknown> | undefined> {
+    return this.evalInPage<Record<string, unknown>>(evalScript(engineActScript(action)))
+  }
+
+  private async locate(action: CdpActAction): Promise<
+    { acted?: string; point?: { x: number; y: number }; success: boolean; typable?: boolean; error?: string; url?: string } | undefined
+  > {
+    return this.evalInPage(locateScript(action))
+  }
+
+  private async glideTo(point: { x: number; y: number }): Promise<void> {
+    const easeOut = (t: number) => 1 - Math.pow(1 - t, 3)
+
+    for (let step = 1; step <= GLIDE_STEPS; step++) {
+      const progress = easeOut(step / GLIDE_STEPS)
+
+      await this.deps.send('Input.dispatchMouseEvent', {
+        type: 'mouseMoved',
+        x: Math.round(point.x * progress),
+        y: Math.round(point.y * progress),
+        button: 'none',
+        buttons: 0
+      })
+      await this.deps.sleep(GLIDE_MS / GLIDE_STEPS)
+    }
+
+    await this.deps.send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: Math.round(point.x),
+      y: Math.round(point.y),
+      button: 'none',
+      buttons: 0
+    })
+  }
+
+  private async cdpClick(point: { x: number; y: number }): Promise<void> {
+    const x = Math.round(point.x)
+    const y = Math.round(point.y)
+
+    await this.deps.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 })
+    await this.deps.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 })
+  }
+
+  private async cdpKey(key: string, extra: Record<string, unknown> = {}): Promise<void> {
+    const mapped = CDP_KEYS[key] ?? (key.length === 1 ? { code: key, text: key, vk: key.toUpperCase().charCodeAt(0) } : { code: key, vk: 0 })
+    const keyName = key.length === 1 ? key : mapped.code
+
+    await this.deps.send('Input.dispatchKeyEvent', {
+      type: 'keyDown',
+      key: keyName,
+      code: mapped.code,
+      windowsVirtualKeyCode: mapped.vk,
+      nativeVirtualKeyCode: mapped.vk,
+      ...(mapped.text ? { text: mapped.text } : {}),
+      ...extra
+    })
+    await this.deps.send('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      key: mapped.code,
+      code: mapped.code,
+      windowsVirtualKeyCode: mapped.vk,
+      nativeVirtualKeyCode: mapped.vk
+    })
+    await this.deps.sleep(KEY_MS)
+  }
+
+  private async hitWitness(): Promise<{ on?: boolean; trusted?: boolean } | undefined> {
+    return this.evalInPage(HIT_ON_TARGET_SCRIPT)
+  }
+
+  private async runClick(action: CdpActAction): Promise<CdpVerbOutcome> {
+    let located = await this.locate(action)
+
+    if (!located) {
+      return { verdict: 'uncertain', error: 'the page did not answer the locate read' }
+    }
+
+    if (!located.success || !located.point) {
+      return { verdict: 'failed', error: located.error ?? 'could not place the target on screen', acted: located.acted }
+    }
+
+    const target = String(located.acted ?? '').replace(/^looking at /, '')
+    await this.glideTo(located.point)
+    await this.cdpClick(located.point)
+    await this.deps.sleep(80)
+
+    let witness = await this.hitWitness()
+
+    if (witness?.on === false && located.point) {
+      // Stale-layout: переприцел по свежей позиции (раунды 10–11 — та же
+      // семантика, что у legacy-движка, для одинакового поведения движков).
+      const reLocated = await this.locate(action)
+
+      if (reLocated?.success && reLocated.point) {
+        located = reLocated
+        await this.glideTo(reLocated.point)
+        await this.cdpClick(reLocated.point)
+        await this.deps.sleep(80)
+        witness = await this.hitWitness()
+      }
+    }
+
+    const elements = await this.engineAct({ kind: 'elements' })
+
+    if (witness?.on === false) {
+      return {
+        verdict: 'failed',
+        acted: `clicked ${target}`,
+        error: 'the pointerdown landed on a different element — the page keeps shifting under the target',
+        result: elements as Record<string, unknown> | undefined
+      }
+    }
+
+    return {
+      verdict: 'done',
+      acted: `clicked ${target}`,
+      note: witness?.on === undefined ? 'the hit witness did not answer; the click was delivered' : undefined,
+      result: elements as Record<string, unknown> | undefined
+    }
+  }
+
+  private async runType(action: CdpActAction): Promise<CdpVerbOutcome> {
+    const text = action.text ?? ''
+    const located = await this.locate(action)
+
+    if (!located) {
+      return { verdict: 'uncertain', error: 'the page did not answer the locate read' }
+    }
+
+    if (!located.success || !located.point) {
+      return { verdict: 'failed', error: located.error ?? 'could not place the field on screen', acted: located.acted }
+    }
+
+    if (located.typable === false) {
+      return { verdict: 'failed', error: 'that element is not a text field', acted: located.acted }
+    }
+
+    const target = String(located.acted ?? '').replace(/^looking at /, '')
+    const notes: string[] = []
+
+    await this.glideTo(located.point)
+    await this.cdpClick(located.point)
+    await this.deps.sleep(60)
+
+    const focus = await this.evalInPage<{ wasFocused: boolean; nowFocused: boolean }>(FOCUS_SCRIPT)
+
+    if (focus && !focus.wasFocused && focus.nowFocused) {
+      notes.push('focus assisted by script')
+    }
+
+    // Select-all командой редактирования (спайк 14.10: хорды не работают
+    // ни через sendInputEvent, ни через CDP-модификаторы; команда — да).
+    await this.deps.send('Input.dispatchKeyEvent', { type: 'keyDown', commands: ['selectAll'] })
+    await this.deps.send('Input.dispatchKeyEvent', { type: 'keyUp' })
+    await this.deps.sleep(KEY_MS)
+
+    await this.deps.send('Input.insertText', { text })
+    await this.deps.sleep(100)
+
+    const landed = await this.evalInPage<{ exact?: boolean; value?: string }>(landedExactScript(text))
+
+    if (landed?.exact === false) {
+      // Полу-посадка (вставка у каретки и т.п.) — замена in-page, как в
+      // раундах 10–11 у legacy-пути: контракт type = замена.
+      const repaired = await this.engineAct({ kind: 'type', ref: action.ref, selector: action.selector, text })
+
+      if (!repaired?.success) {
+        return {
+          verdict: 'failed',
+          acted: `typed into ${target}`,
+          error: `the keystrokes landed but the field does not hold exactly the text (got ${JSON.stringify(landed.value ?? '')})`,
+          result: repaired
+        }
+      }
+
+      notes.push('text landed at the caret; replaced through the in-page engine')
+    }
+
+    let navigated = false
+
+    if (action.submit) {
+      await this.cdpKey('Enter')
+      const started = this.deps.now()
+
+      while (this.deps.now() - started < NAV_WAIT_MS) {
+        const state = await this.evalInPage<{ url: string }>(URL_SCRIPT)
+
+        if (state && state.url !== located.url) {
+          navigated = true
+          break
+        }
+
+        await this.deps.sleep(120)
+      }
+
+      if (!navigated) {
+        // Enter доставлен, но форма не ушла (фокус-ловушки виджетов —
+        // живой Google). Честный синтетический submit + пометка.
+        const submitted = await this.evalInPage<{ ok: boolean }>(
+          `(function () {
+  var h = (window.__hermesActHolder || {});
+  var el = h.aimed;
+  var form = el && el.closest ? el.closest('form') : null;
+  if (!form) { return JSON.stringify({ ok: false }) }
+  try { form.requestSubmit ? form.requestSubmit() : form.submit(); return JSON.stringify({ ok: true }) } catch (err) { return JSON.stringify({ ok: false }) }
+})()`
+        )
+
+        if (submitted?.ok) {
+          notes.push('Enter delivered; the form needed a scripted submit (widget focus trap)')
+        }
+      }
+    }
+
+    const elements = navigated ? undefined : await this.engineAct({ kind: 'elements' })
+
+    return {
+      verdict: 'done',
+      acted: `typed into ${target}`,
+      note: notes.join('; ') || undefined,
+      result: elements as Record<string, unknown> | undefined
+    }
+  }
+
+  private async runPress(action: CdpActAction): Promise<CdpVerbOutcome> {
+    const key = action.key || 'Enter'
+    const located = await this.locate(action)
+
+    if (!located) {
+      return { verdict: 'uncertain', error: 'the page did not answer the locate read' }
+    }
+
+    if (!located.success || !located.point) {
+      return { verdict: 'failed', error: located.error ?? 'could not place the target on screen', acted: located.acted }
+    }
+
+    const target = String(located.acted ?? '').replace(/^looking at /, '')
+
+    await this.glideTo(located.point)
+
+    if (key === 'Enter' && /button/i.test(target)) {
+      // Enter на кнопке — активация (раунд 10): CDP-клик и есть нативная
+      // активация, надёжнее синтетического keyDown.
+      await this.cdpClick(located.point)
+    } else {
+      await this.cdpKey(key)
+    }
+
+    await this.deps.sleep(80)
+    const elements = await this.engineAct({ kind: 'elements' })
+
+    return { verdict: 'done', acted: `pressed ${key} on ${target}`, result: elements as Record<string, unknown> | undefined }
+  }
+
+  private async runHover(action: CdpActAction): Promise<CdpVerbOutcome> {
+    const located = await this.locate(action)
+
+    if (!located) {
+      return { verdict: 'uncertain', error: 'the page did not answer the locate read' }
+    }
+
+    if (!located.success || !located.point) {
+      return { verdict: 'failed', error: located.error ?? 'could not place the target on screen', acted: located.acted }
+    }
+
+    const target = String(located.acted ?? '').replace(/^looking at /, '')
+    await this.glideTo(located.point)
+    await this.deps.sleep(HOVER_DWELL_MS)
+
+    const held = await this.evalInPage<{ held?: boolean }>(HOVER_HELD_SCRIPT)
+    const elements = await this.engineAct({ kind: 'elements' })
+
+    return {
+      verdict: 'done',
+      acted: `hovered over ${target}`,
+      note:
+        held?.held === false
+          ? 'the pointer is on the target but :hover did not hold — this menu may open on click instead'
+          : undefined,
+      result: elements as Record<string, unknown> | undefined
+    }
+  }
+
+  private async runScroll(action: CdpActAction): Promise<CdpVerbOutcome> {
+    // Скролл — колесо в точке, где стоит указатель; цель не обязательна.
+    const amount = action.to === 'top' ? -1e7 : action.to === 'bottom' ? 1e7 : (action.amount ?? 600)
+    const anchor = await this.evalInPage<{ w: number; h: number }>(
+      `(function () { return JSON.stringify({ w: window.innerWidth, h: window.innerHeight }) })()`
+    )
+
+    const x = Math.round((anchor?.w ?? 800) / 2)
+    const y = Math.round((anchor?.h ?? 600) / 2)
+    const steps = 6
+    const easeOut = (t: number) => 1 - Math.pow(1 - t, 3)
+    let sent = 0
+
+    for (let step = 1; step <= steps; step++) {
+      const soFar = Math.round(amount * easeOut(step / steps))
+      const notch = soFar - sent
+
+      sent = soFar
+
+      if (notch) {
+        await this.deps.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: 0, deltaY: notch })
+      }
+
+      await this.deps.sleep(40)
+    }
+
+    const elements = await this.engineAct({ kind: 'elements' })
+
+    return { verdict: 'done', acted: 'scrolled the page', result: elements as Record<string, unknown> | undefined }
+  }
+}

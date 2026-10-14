@@ -16,6 +16,12 @@
     "rootDir": "..",
     "outDir": "build/electron-types"
   },
-  "include": ["electron", "../shared/src/translucency.ts"],
-  "exclude": ["src", "electron/**/*.e2e.mts"]
+  "include": [
+    "electron",
+    "../shared/src/translucency.ts",
+    "src/lib/preview-act/act-in-page.ts"
+  ],
+  "exclude": [
+    "electron/**/*.e2e.mts"
+  ]
 }
