@@ -318,6 +318,110 @@ describe('actOnActivePreview (drive_preview tool)', () => {
     expect(result.acted).toBe('clicked button "Save"')
   })
 
+  // Раунд 9, класс 2 / Ozon: прицел честный, но между locate и кликом layout
+  // сдвинулся — получатель не цель. Один повтор по свежей позиции.
+  it('re-aims once when the click receiver is not the target — layout shifted', async () => {
+    const tabId = openBrowserTab()
+    const send = vi.fn()
+    let finishTrips = 0
+    let locateTrips = 0
+
+    cleanups.push(
+      registerPreviewScriptRunner(tabId, async code => {
+        if (code.includes('"kind":"locate"')) {
+          locateTrips++
+
+          return JSON.stringify({ acted: 'looking at link "См. также"', point: { x: 100, y: 60 }, success: true })
+        }
+
+        finishTrips++
+
+        return JSON.stringify({
+          elements: [],
+          hit: { tag: 'DIV', trusted: true },
+          hitOnTarget: finishTrips === 1 ? false : undefined,
+          success: true
+        })
+      })
+    )
+    cleanups.push(registerPreviewInput(tabId, { focus: vi.fn(), send }))
+
+    const result = await actOnActivePreview({ kind: 'click', ref: '@e9' })
+
+    expect(locateTrips).toBe(2)
+    expect(finishTrips).toBe(2)
+    expect(result.success).toBe(true)
+    expect(result.note).toContain('re-aimed')
+  })
+
+  it('fails honestly when the re-aimed click still misses the target', async () => {
+    const tabId = openBrowserTab()
+
+    cleanups.push(
+      registerPreviewScriptRunner(tabId, async code =>
+        code.includes('"kind":"locate"')
+          ? JSON.stringify({ acted: 'looking at button "Сегодня"', point: { x: 200, y: 90 }, success: true })
+          : JSON.stringify({ elements: [], hit: { tag: 'FOOTER', trusted: true }, hitOnTarget: false, success: true })
+      )
+    )
+    cleanups.push(registerPreviewInput(tabId, { focus: vi.fn(), send: vi.fn() }))
+
+    const result = await actOnActivePreview({ kind: 'click', ref: '@e2' })
+
+    expect(result.success).toBe(false)
+    expect(result.error).toContain('keeps shifting')
+  })
+
+  // Раунд 9, БАГ A: press не-печатной клавиши не должен вставлять литерал.
+  it('activates a button with a real click when Enter is pressed on it (#live round 9)', async () => {
+    const tabId = openBrowserTab()
+    const send = vi.fn()
+
+    cleanups.push(
+      registerPreviewScriptRunner(tabId, async code =>
+        code.includes('"kind":"locate"')
+          ? JSON.stringify({ acted: 'looking at button "OK"', point: { x: 60, y: 40 }, success: true })
+          : JSON.stringify({ elements: [], success: true })
+      )
+    )
+    cleanups.push(registerPreviewInput(tabId, { focus: vi.fn(), send }))
+
+    await actOnActivePreview({ kind: 'press', ref: '@e5', key: 'Enter' })
+
+    const types = sentTypes(send)
+
+    expect(types).toContain('mouseDown')
+    expect(types).toContain('mouseUp')
+    expect(types.filter(type => type === 'keyDown')).toHaveLength(0)
+  })
+
+  it('presses non-printing keys without a char phase — no literal «Arr»', async () => {
+    const tabId = openBrowserTab()
+    const send = vi.fn()
+
+    cleanups.push(
+      registerPreviewScriptRunner(tabId, async code =>
+        code.includes('"kind":"locate"')
+          ? JSON.stringify({
+              acted: 'looking at input "Search"',
+              point: { x: 40, y: 20 },
+              success: true,
+              typable: true
+            })
+          : JSON.stringify({ elements: [], success: true })
+      )
+    )
+    cleanups.push(registerPreviewInput(tabId, { focus: vi.fn(), send }))
+
+    await actOnActivePreview({ kind: 'press', ref: '@e1', key: 'ArrowLeft' })
+
+    const events = send.mock.calls.map(([event]) => event)
+
+    expect(events.filter(event => event.type === 'char')).toHaveLength(0)
+    expect(events.find(event => event.type === 'keyDown')).toMatchObject({ keyCode: 'Left' })
+    expect(events.find(event => event.type === 'keyUp')).toMatchObject({ keyCode: 'Left' })
+  })
+
   it('types by pressing keys, after the platform select-all chord', async () => {
     const { scripts, send } = withDrivenPane()
 

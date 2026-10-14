@@ -53,7 +53,7 @@ export function pointerPlaced(): boolean {
   return placed
 }
 
-const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+export const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 
 /** Decelerating, like a hand arriving at a target rather than a linear sweep. */
 const easeOut = (t: number) => 1 - Math.pow(1 - t, 3)
@@ -108,11 +108,51 @@ export async function wheelBy(input: PreviewInputHandle, down: number): Promise<
   }
 }
 
-/** Send one key the long way round, so a page watching any of the three sees it. */
+/** Non-printing keys the agent may press, in JS `KeyboardEvent.key` spelling,
+ *  mapped to the key-code names Electron's input events understand. Sending
+ *  the JS name as a `keyCode` makes the char phase TYPE IT AS TEXT — the
+ *  round-9 live acceptance saw `press ArrowLeft` print a literal «Arr» into
+ *  the field (#live 15.10, Ozon/Wikipedia suggest navigation). */
+const KEY_CODE_MAP: Record<string, string> = {
+  ArrowDown: 'Down',
+  ArrowLeft: 'Left',
+  ArrowRight: 'Right',
+  ArrowUp: 'Up',
+  Backspace: 'Backspace',
+  Delete: 'Delete',
+  End: 'End',
+  Escape: 'Escape',
+  Home: 'Home',
+  PageDown: 'PageDown',
+  PageUp: 'PageUp',
+  Tab: 'Tab'
+}
+
+/** A key that produces text gets the char phase; anything else (arrows,
+ *  Escape…) must not, or the guest types the key's NAME. Enter is the tested
+ *  exception: its keyDown+char+keyUp triplet is what live submits ran on, so
+ *  it keeps the char phase rather than gambling on keyDown alone. */
+function isPrintableKey(key: string): boolean {
+  return key.length === 1 || key === 'Enter'
+}
+
+export function normalizeKeyCode(key: string): string {
+  return KEY_CODE_MAP[key] ?? key
+}
+
+/** Send one key the long way round, so a page watching any of the three sees
+ *  it. Non-printing keys skip the char phase — a char event for «ArrowLeft»
+ *  types a literal into the field. */
 export async function pressKey(input: PreviewInputHandle, key: string): Promise<void> {
-  input.send({ keyCode: key, type: 'keyDown' })
-  input.send({ keyCode: key, type: 'char' })
-  input.send({ keyCode: key, type: 'keyUp' })
+  const keyCode = normalizeKeyCode(key)
+
+  input.send({ keyCode, type: 'keyDown' })
+
+  if (isPrintableKey(key)) {
+    input.send({ keyCode, type: 'char' })
+  }
+
+  input.send({ keyCode, type: 'keyUp' })
   await wait(KEY_MS)
 }
 

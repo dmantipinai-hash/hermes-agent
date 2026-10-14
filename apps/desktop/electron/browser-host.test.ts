@@ -24,10 +24,14 @@ function fakeDebugger(): BrowserHostDebugger {
   }
 }
 
+interface RecordingGuest extends FakeGuest {
+  __openHandler: (details: { url: string }) => { action: string }
+  __loaded: string | undefined
+}
+
 function fakeGuest(id: number, hostId: number): FakeGuest {
   const listeners = new Map<string, Array<(...args: unknown[]) => void>>()
-
-  return {
+  const guest: RecordingGuest = {
     id,
     getType: () => 'webview',
     isDestroyed: () => false,
@@ -39,13 +43,25 @@ function fakeGuest(id: number, hostId: number): FakeGuest {
       listeners.set(event, list)
     },
     send() {},
+    loadURL(url) {
+      guest.__loaded = url
+
+      return Promise.resolve({})
+    },
+    setWindowOpenHandler(handler) {
+      guest.__openHandler = handler
+    },
     debugger: fakeDebugger(),
+    __openHandler: undefined as unknown as (details: { url: string }) => { action: string },
+    __loaded: undefined,
     __fire(event, ...args) {
       for (const fn of listeners.get(event) ?? []) {
         fn({}, ...args)
       }
     }
   }
+
+  return guest
 }
 
 function makeDeps(overrides: Partial<BrowserHostDeps> = {}): BrowserHostDeps {
@@ -234,6 +250,25 @@ test('events: did-navigate пишет nav-события, ответ несёт 
   core.actResult('e2', { success: true })
 
   assertEq((await next).events_since_last.length, 0)
+})
+
+test('popup: window.open откатывается в ту же вкладку + событие', async () => {
+  const { core, guest } = harness()
+  const rec = guest as unknown as RecordingGuest
+
+  assertOk(rec.__openHandler, 'setWindowOpenHandler установлен при регистрации')
+
+  const verdict = rec.__openHandler({ url: 'https://ozon.ru/product/123' })
+  assertEq(verdict.action, 'deny')
+
+  await new Promise(resolve => setTimeout(resolve, 5))
+  assertEq(rec.__loaded, 'https://ozon.ru/product/123', 'loadURL в ту же вкладку')
+
+  // не-http popup (about:, blob:) — просто deny, без навигации
+  const boring = rec.__openHandler({ url: 'about:blank' })
+  assertEq(boring.action, 'deny')
+  assertEq(rec.__loaded, 'https://ozon.ru/product/123', 'не-http не навигируется')
+  void core
 })
 
 test('act: без зарегистрированных вкладок — внятный отказ', async () => {

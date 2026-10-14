@@ -25,7 +25,11 @@
       window.__e2e.inputs.push({ id, trusted: undefined });
     });
     el.addEventListener('keydown', (e) => {
-      window.__e2e.keys.push({ id, key: e.key, trusted: e.isTrusted });
+      window.__e2e.keys.push({ id, key: e.key, meta: e.metaKey || e.ctrlKey || false, trusted: e.isTrusted });
+    });
+    el.addEventListener('select', () => {
+      window.__e2e.selections = window.__e2e.selections || [];
+      window.__e2e.selections.push({ id, s: el.selectionStart, e: el.selectionEnd, len: (el.value || '').length });
     });
   }
 </script>
