@@ -19,6 +19,7 @@ import { createRoot } from 'react-dom/client'
 import { HashRouter } from 'react-router'
 
 import App from './app'
+import { installBrowserHostExecutor } from './app/browser-host-executor'
 import { RootErrorBoundary } from './components/error-boundary'
 import { HapticsProvider } from './components/haptics-provider'
 import { RootTooltipProvider } from './components/ui/tooltip'
@@ -46,6 +47,12 @@ const winParam = new URLSearchParams(window.location.search).get('win')
 // loads. The main window only: auxiliary windows have no preview rail.
 if (!winParam && window.hermesDesktop?.e2e?.enabled) {
   void import('./e2e/browser-e2e-hook')
+}
+
+// BrowserHost executor (фаза 1b): слушает делегированные main-ом действия и
+// исполняет их legacy-движком. No-op без моста (юнит-тесты, старый preload).
+if (!winParam) {
+  installBrowserHostExecutor()
 }
 
 if (winParam === 'hud') {

@@ -4,6 +4,23 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
   // E2E harness gate — true only when the app was launched with
   // HERMES_DESKTOP_E2E=1. Static at preload time (the env never changes
   // mid-run); gates the window.__hermesE2E hook (src/e2e/browser-e2e-hook.ts).
+  // BrowserHost (фаза 1b): main владеет реестром гостей превью, очередью
+  // действий и событиями. Рендерер регистрирует живой webview и остаётся
+  // ретранслятором одной строкой; исполнение глаголов возвращается сюда же
+  // событием onExecute (legacy-движок, до фазы 2).
+  browserHost: {
+    register: payload => ipcRenderer.invoke('hermes:browser-host:register', payload),
+    unregister: tabId => ipcRenderer.invoke('hermes:browser-host:unregister', tabId),
+    act: payload => ipcRenderer.invoke('hermes:browser-host:act', payload),
+    actResult: payload => ipcRenderer.invoke('hermes:browser-host:act-result', payload),
+    setOwner: payload => ipcRenderer.invoke('hermes:browser-host:set-owner', payload),
+    onExecute: callback => {
+      const listener = (_event, request) => callback(request)
+      ipcRenderer.on('hermes:browser-host:execute', listener)
+
+      return () => ipcRenderer.removeListener('hermes:browser-host:execute', listener)
+    }
+  },
   e2e: { enabled: process.env.HERMES_DESKTOP_E2E === '1' },
   getConnection: profile => ipcRenderer.invoke('hermes:connection', profile),
   // Registry-scoped backend resolution: { connectionId, profile } → descriptor.

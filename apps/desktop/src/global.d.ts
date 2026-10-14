@@ -19,6 +19,19 @@ declare global {
       // Static at preload time; gates window.__hermesE2E (see
       // src/e2e/browser-e2e-hook.ts, which also declares that hook's type).
       e2e?: { enabled: boolean }
+      // BrowserHost (фаза 1b): main владеет реестром гостей превью, очередью
+      // действий и событиями. Электроновская фактическая форма ответа —
+      // Record; строгая форма возвращается движком и описана в тестах.
+      browserHost?: {
+        register: (payload: { sessionId?: string; tabId: string; webContentsId: number }) => Promise<{ error?: string; ok: boolean }>
+        unregister: (tabId: string) => Promise<{ ok: boolean }>
+        act: (payload: { actionId?: string; payload: Record<string, unknown>; tabId?: string }) => Promise<Record<string, unknown>>
+        actResult: (payload: { actionId: string; error?: string; result?: Record<string, unknown> | null }) => Promise<{ ok: boolean }>
+        setOwner: (payload: { owner: 'agent' | 'paused' | 'user'; tabId: string }) => Promise<{ ok: boolean }>
+        onExecute: (
+          callback: (request: { actionId: string; payload: Record<string, unknown> }) => void
+        ) => () => void
+      }
       // Resolve a backend connection. Omit `profile` (or pass the primary) for
       // the window's backend; pass a named profile to lazily spawn/reuse that
       // profile's backend from the pool.

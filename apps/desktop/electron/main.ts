@@ -132,6 +132,7 @@ import {
   uninstallArgsForMode
 } from './desktop-uninstall'
 import { describeDevCdpDecision, resolveDevCdpPort } from './dev-cdp'
+import { registerBrowserHostIpc } from './browser-host-ipc'
 import { installEmbedReferer } from './embed-referer'
 import { createEventDeduper } from './event-dedupe'
 import {
@@ -14303,6 +14304,10 @@ ipcMain.handle('hermes:stop-find-in-page', event => {
 // The renderer can't know whether a loopback URL is reachable — only main
 // knows which transport backs this gateway. Ask before loading one.
 ipcMain.handle('hermes:preview:reach', async (_event, url) => reachablePreviewUrl(String(url || '')))
+
+// BrowserHost (фаза 1b): реестр preview-гостей, очередь действий и события
+// живут в main; рендерер — ретранслятор. См. electron/browser-host.ts.
+registerBrowserHostIpc()
 
 ipcMain.handle('hermes:openPreviewInBrowser', async (_event, url) => {
   if (!(await openPreviewInBrowser(url))) {

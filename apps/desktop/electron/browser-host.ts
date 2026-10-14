@@ -1,0 +1,590 @@
+/**
+ * BrowserHost — phase 1b transport (план «BrowserHost на CDP», §2–3).
+ *
+ * The main process becomes the single owner of browser-driven actions: a
+ * registry of live preview guests, a lazy CDP attach per tab, a strict
+ * per-tab FIFO action queue with idempotent actionIds and a 20 s budget
+ * (inside the gateway's 45 s), and a normalized event buffer. Verb EXECUTION
+ * in 1b still delegates to the renderer's legacy engine (preview-act) — one
+ * change at a time: transport now, CDP engine in phase 2. The spike (14.10)
+ * additionally proved main-side guest.sendInputEvent works on Electron 40,
+ * so phase 2 needs no renderer round-trip for input either.
+ *
+ * Everything time-ful and Electron-ful is injected, so the queue/registry
+ * semantics are unit-testable on fakes (browser-host.test.ts).
+ */
+
+import {
+  BROWSER_HOST_CDP_ATTACH,
+  BROWSER_GUEST_PARTITION,
+  guestRegistrationError,
+  isPreviewPartitionSession
+} from './browser-host-policy'
+
+/** One normalized browser event (§2.6), as actions and future listeners see it. */
+export interface BrowserHostEvent {
+  seq: number
+  kind: 'crash' | 'detach' | 'nav'
+  at: number
+  url?: string
+}
+
+export type BrowserHostVerdict = 'done' | 'failed' | 'navigated' | 'uncertain'
+
+/** The v2 answer every action resolves with (§3.3). Engine fields ride along. */
+export interface BrowserHostActResult extends Record<string, unknown> {
+  v: 2
+  actionId: string
+  verdict: BrowserHostVerdict
+  path: 'legacy-engine'
+  success: boolean
+  events_since_last: BrowserHostEvent[]
+}
+
+export interface GuestRegistration {
+  tabId: string
+  webContentsId: number
+  sessionId?: string
+}
+
+/** The Electron surface the core needs — fakes in tests, real in main.ts. */
+export interface BrowserHostGuestWebContents {
+  id: number
+  /** Electron exposes the kind as getType() — a method, not a property. */
+  getType(): string
+  isDestroyed(): boolean
+  session: unknown
+  hostWebContents: { id: number } | null
+  on(event: string, listener: (...args: unknown[]) => void): void
+  send(channel: string, ...args: unknown[]): void
+  debugger: BrowserHostDebugger
+}
+
+export interface BrowserHostDebugger {
+  attach(protocolVersion?: string): void
+  detach(): void
+  on(event: 'detach' | 'message', listener: (...args: unknown[]) => void): void
+  sendCommand(method: string, params?: Record<string, unknown>): Promise<unknown>
+}
+
+export interface BrowserHostDeps {
+  webContentsFromId(id: number): BrowserHostGuestWebContents | undefined
+  /** Resolves the preview-partition session for identity comparison. Lazy:
+   *  session.fromPartition is illegal before app 'ready', and register only
+   *  ever happens on a live guest, i.e. long after it. Electron caches the
+   *  session object per partition, so identity stays stable across calls. */
+  partitionSession(): unknown
+  /** Delivers the execution request to the registering window's renderer. */
+  deliverExecute(hostWebContentsId: number, request: { actionId: string; payload: Record<string, unknown> }): void
+  newActionId(): string
+  now(): number
+  setTimeout(fn: () => void, ms: number): unknown
+  clearTimeout(handle: unknown): void
+}
+
+/** Бюджет действия в main — меньше 45 с шлюза, чтобы ответ успевал (§2.4). */
+export const BROWSER_HOST_ACTION_BUDGET_MS = 20_000
+
+/** Events kept per tab for `events_since_last`; responses carry at most 20. */
+const EVENT_RING = 50
+const EVENTS_IN_RESPONSE = 20
+
+interface QueueEntry {
+  actionId: string
+  payload: Record<string, unknown>
+  resolve: (result: BrowserHostActResult) => void
+  startedAt: number
+  budgetHandle: unknown
+  settled: boolean
+}
+
+interface GuestTab {
+  tabId: string
+  /** null только у псевдо-вкладки отправителя (гонка регистрации). */
+  wc: BrowserHostGuestWebContents | null
+  hostWebContentsId: number
+  sessionId?: string
+  attached: boolean
+  attachFailed: string | null
+  owner: 'agent' | 'paused' | 'user'
+  queue: QueueEntry[]
+  running: QueueEntry | null
+  events: BrowserHostEvent[]
+  lastDeliveredSeq: number
+  eventSeq: number
+  unwire: Array<() => void>
+}
+
+type EmitEvents = (tab: GuestTab, kind: BrowserHostEvent['kind'], url?: string) => void
+
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+
+export class BrowserHostCore {
+  private readonly tabs = new Map<string, GuestTab>()
+  private readonly results = new Map<string, BrowserHostActResult>()
+
+  constructor(private readonly deps: BrowserHostDeps) {}
+
+  /** Register (or re-register after a pane rebuild) a preview guest. */
+  register(
+    reg: GuestRegistration,
+    senderWebContentsId: number
+  ): { ok: boolean; error?: string } {
+    const wc = this.deps.webContentsFromId(reg.webContentsId)
+
+    if (!wc) {
+      return { ok: false, error: 'webContents not found' }
+    }
+
+    if (!isPreviewPartitionSession(wc.session, this.deps.partitionSession())) {
+      return { ok: false, error: `guest partition is not ${BROWSER_GUEST_PARTITION}` }
+    }
+
+    const policyError = guestRegistrationError(
+      {
+        type: wc.getType(),
+        destroyed: wc.isDestroyed(),
+        session: wc.session,
+        hostWebContentsId: wc.hostWebContents?.id
+      },
+      senderWebContentsId
+    )
+
+    if (policyError) {
+      return { ok: false, error: policyError }
+    }
+
+    // dom-ready гостя стреляет на КАЖДУЮ навигацию, а панель регистрируется
+    // и на монтировании, и на dom-ready: повторная регистрация ТОГО ЖЕ гостя
+    // — обновление полей, не замена. Замена (с гашением очереди) — только
+    // когда гость действительно другой (панель пересоздала webview).
+    const existing = this.tabs.get(reg.tabId)
+
+    if (existing?.wc && existing.wc.id === wc.id) {
+      existing.sessionId = reg.sessionId
+
+      return { ok: true }
+    }
+
+    this.unregister(reg.tabId, 'tab closed (re-registered)')
+
+    const tab: GuestTab = {
+      tabId: reg.tabId,
+      wc,
+      hostWebContentsId: senderWebContentsId,
+      sessionId: reg.sessionId,
+      attached: false,
+      attachFailed: null,
+      owner: 'agent',
+      queue: [],
+      running: null,
+      events: [],
+      lastDeliveredSeq: 0,
+      eventSeq: 0,
+      unwire: []
+    }
+
+    this.wireGuestEvents(tab)
+    this.tabs.set(reg.tabId, tab)
+
+    return { ok: true }
+  }
+
+  unregister(tabId: string, reason = 'tab closed'): void {
+    const tab = this.tabs.get(tabId)
+
+    if (!tab) {
+      return
+    }
+
+    for (const off of tab.unwire) {
+      off()
+    }
+
+    tab.unwire = []
+    this.tabs.delete(tabId)
+
+    // The guest is gone: everything queued (and running) fails closed.
+    const doomed = tab.running ? [tab.running, ...tab.queue] : tab.queue
+
+    tab.queue = []
+    tab.running = null
+
+    for (const entry of doomed) {
+      this.settle(tab, entry, {
+        verdict: 'failed',
+        error: reason
+      })
+    }
+
+    if (tab.attached && tab.wc) {
+      try {
+        tab.wc!.debugger.detach()
+      } catch {
+        // The guest dying takes the debugger with it — nothing to do.
+      }
+    }
+  }
+
+  /** Phase-5 руль, механизм заводим сразу (§2.2). */
+  setOwner(tabId: string, owner: 'agent' | 'paused' | 'user'): void {
+    const tab = this.tabs.get(tabId)
+
+    if (tab) {
+      tab.owner = owner
+    }
+  }
+
+  tabsSnapshot(): Array<{ attached: boolean; owner: GuestTab['owner']; tabId: string; url?: string }> {
+    return [...this.tabs.values()].map(tab => ({
+      tabId: tab.tabId,
+      owner: tab.owner,
+      attached: tab.attached,
+      url: tab.events.at(-1)?.url
+    }))
+  }
+
+  /**
+   * Queue one action for a tab. Same actionId while in flight coalesces onto
+   * the pending entry; a settled actionId replays its cached verdict — the
+   * «напечатал запрос дважды» protection (§3.4).
+   *
+   * `senderWebContentsId` — окно-отправитель. Если реестр ещё не знает
+   * вкладку (гонка: панель регистрируется по dom-ready, действие по
+   * свежеоткрытой странице приходит раньше), в 1b исполнение всё равно
+   * возможно: движок рендерера сам резолвит активную вкладку. Действие
+   * доставляется отправителю под псевдо-вкладкой — честнее, чем отказ в
+   * действии, которое движок выполнить может.
+   */
+  async act(input: {
+    payload: Record<string, unknown>
+    tabId?: string
+    actionId?: string
+    senderWebContentsId?: number
+  }): Promise<BrowserHostActResult> {
+    const actionId = input.actionId || this.deps.newActionId()
+    let tabId = input.tabId || this.defaultTabId()
+
+    if (!tabId) {
+      return this.wrapLegacy([], actionId, null, {
+        verdict: 'failed',
+        error: 'no preview tab is registered'
+      })
+    }
+
+    let tab = this.tabs.get(tabId)
+
+    if (!tab && input.senderWebContentsId !== undefined) {
+      tabId = `sender:${input.senderWebContentsId}`
+      tab = this.tabs.get(tabId) ?? this.createSenderTab(tabId, input.senderWebContentsId)
+    }
+
+    if (!tab) {
+      return this.wrapLegacy([], actionId, null, {
+        verdict: 'failed',
+        error: 'preview tab is not open'
+      })
+    }
+
+    const cached = this.results.get(actionId)
+
+    if (cached) {
+      return cached
+    }
+
+    const inFlight = tab.running?.actionId === actionId || tab.queue.some(e => e.actionId === actionId)
+
+    if (inFlight) {
+      // Coalesce: the running entry's settle resolves us too. Simplest honest
+      // shape — poll the cache briefly while the twin runs.
+      for (let i = 0; i < 400 && !this.results.has(actionId); i++) {
+        await sleep(50)
+      }
+
+      return (
+        this.results.get(actionId) ?? {
+          v: 2,
+          actionId,
+          verdict: 'uncertain',
+          path: 'legacy-engine',
+          success: false,
+          error: 'duplicate action still in flight',
+          events_since_last: []
+        }
+      )
+    }
+
+    if (tab.owner !== 'agent') {
+      return this.wrapLegacy(this.collectEvents(tab), actionId, tab, {
+        verdict: 'failed',
+        error: 'paused by user'
+      })
+    }
+
+    return new Promise<BrowserHostActResult>(resolve => {
+      const entry: QueueEntry = {
+        actionId,
+        payload: input.payload,
+        resolve,
+        startedAt: 0,
+        budgetHandle: null,
+        settled: false
+      }
+
+      tab.queue.push(entry)
+      this.drain(tab)
+    })
+  }
+
+  /** The renderer executor's answer for a delivered action. */
+  actResult(actionId: string, result: null | Record<string, unknown>, error?: string): boolean {
+    for (const tab of this.tabs.values()) {
+      if (tab.running?.actionId === actionId) {
+        this.settle(tab, tab.running, error ? { verdict: 'failed', error } : { engine: result ?? {} })
+
+        return true
+      }
+    }
+
+    // Late answer after a budget timeout: replace the cached uncertain
+    // verdict so the NEXT retry of the same actionId learns the truth.
+    if (this.results.has(actionId)) {
+      const late = this.wrapLegacy([], actionId, null, error ? { verdict: 'failed', error } : { engine: result ?? {} })
+
+      this.results.set(actionId, late)
+    }
+
+    return false
+  }
+
+  // ── внутренности ────────────────────────────────────────────────────────
+
+  /** Псевдо-вкладка окна-отправителя: без гостя (нет attach и событий), но с
+   *  честной очередью — для гонки «действие раньше регистрации». */
+  private createSenderTab(tabId: string, senderWebContentsId: number): GuestTab {
+    const tab: GuestTab = {
+      tabId,
+      wc: null,
+      hostWebContentsId: senderWebContentsId,
+      sessionId: undefined,
+      attached: false,
+      attachFailed: null,
+      owner: 'agent',
+      queue: [],
+      running: null,
+      events: [],
+      lastDeliveredSeq: 0,
+      eventSeq: 0,
+      unwire: []
+    }
+
+    this.tabs.set(tabId, tab)
+
+    return tab
+  }
+
+  private defaultTabId(): string | undefined {
+    // Today exactly one browser tab exists by design (store/preview.ts); the
+    // first registered tab is it. §2.2's explicit tabId stays authoritative
+    // when present. Псевдо-вкладки отправителя — не цель по умолчанию.
+    for (const tabId of this.tabs.keys()) {
+      if (!tabId.startsWith('sender:')) {
+        return tabId
+      }
+    }
+
+    return undefined
+  }
+
+  private drain(tab: GuestTab): void {
+    if (tab.running || tab.queue.length === 0) {
+      return
+    }
+
+    const entry = tab.queue.shift()
+
+    if (!entry) {
+      return
+    }
+
+    tab.running = entry
+    entry.startedAt = this.deps.now()
+
+    // Ленивый attach (§2.3): до первого действия CDP не висит. Отказ
+    // (DevTools занял debugger) не роняет действие — legacy-исполнение в 1b
+    // его не использует, попытка повторится со следующим действием.
+    void this.ensureAttached(tab).finally(() => {
+      this.deps.deliverExecute(tab.hostWebContentsId, { actionId: entry.actionId, payload: entry.payload })
+
+      entry.budgetHandle = this.deps.setTimeout(() => {
+        if (!entry.settled) {
+          this.settle(tab, entry, {
+            verdict: 'uncertain',
+            error: 'timed out in main (20s); the action may have landed'
+          })
+        }
+      }, BROWSER_HOST_ACTION_BUDGET_MS)
+    })
+  }
+
+  private async ensureAttached(tab: GuestTab): Promise<void> {
+    if (!tab.wc || tab.attached || tab.attachFailed) {
+      return
+    }
+
+    const dbg = tab.wc.debugger
+
+    try {
+      dbg.on('detach', (_event: unknown, reason: unknown) => {
+        tab.attached = false
+        tab.attachFailed = null
+        this.emit(tab, 'detach', String(reason ?? ''))
+      })
+      dbg.on('message', (_event: unknown, method: unknown, params: unknown) => {
+        if (method === 'Page.frameNavigated') {
+          const frame = (params as { frame?: { parentId?: string; url?: string } } | undefined)?.frame
+
+          if (frame && !frame.parentId) {
+            this.emit(tab, 'nav', frame.url)
+          }
+        }
+      })
+      dbg.attach('1.3')
+
+      // Electron 40: sendCommand — promise-форма, колбэк молчит (спайк 14.10)
+      for (const method of BROWSER_HOST_CDP_ATTACH) {
+        await withTimeout(dbg.sendCommand(method, method === 'Page.setLifecycleEventsEnabled' ? { enabled: true } : {}), 3000, method)
+      }
+
+      tab.attached = true
+    } catch (err) {
+      tab.attachFailed = String((err as Error)?.message ?? err)
+    }
+  }
+
+  private settle(
+    tab: GuestTab,
+    entry: QueueEntry,
+    outcome: { engine: Record<string, unknown> } | { error: string; verdict: 'failed' | 'uncertain' }
+  ): void {
+    if (entry.settled) {
+      return
+    }
+
+    entry.settled = true
+
+    if (entry.budgetHandle) {
+      this.deps.clearTimeout(entry.budgetHandle)
+    }
+
+    if (tab.running === entry) {
+      tab.running = null
+    }
+
+    const wrapped = this.wrapLegacy(this.collectEvents(tab), entry.actionId, tab, outcome)
+    this.results.set(entry.actionId, wrapped)
+    entry.resolve(wrapped)
+    this.drain(tab)
+  }
+
+  /** v2-ответ поверх результата движка (§3.3): verdict + computed success. */
+  private wrapLegacy(
+    events: BrowserHostEvent[],
+    actionId: string,
+    tab: GuestTab | null,
+    outcome: { engine: Record<string, unknown> } | { error: string; verdict: BrowserHostVerdict }
+  ): BrowserHostActResult {
+    let verdict: BrowserHostVerdict
+    let engine: Record<string, unknown> = {}
+
+    if ('engine' in outcome) {
+      engine = outcome.engine
+      const note = String(engine.note ?? '')
+      // NAVIGATED — маркер движка «страница ушла на другой документ» (раунд 2)
+      verdict = engine.success ? (note.includes('navigating') ? 'navigated' : 'done') : 'failed'
+    } else {
+      verdict = outcome.verdict
+      engine.error = outcome.error
+    }
+
+    const result: BrowserHostActResult = {
+      ...engine,
+      v: 2,
+      actionId,
+      verdict,
+      path: 'legacy-engine',
+      success: verdict === 'done' || verdict === 'navigated',
+      events_since_last: events
+    }
+
+    if (tab?.attachFailed && !result.note) {
+      result.note = `CDP attach unavailable (${tab.attachFailed}) — legacy engine only.`
+    }
+
+    return result
+  }
+
+  private collectEvents(tab: GuestTab): BrowserHostEvent[] {
+    const fresh = tab.events.filter(e => e.seq > tab.lastDeliveredSeq)
+
+    if (tab.events.length) {
+      tab.lastDeliveredSeq = tab.events[tab.events.length - 1].seq
+    }
+
+    return fresh.slice(-EVENTS_IN_RESPONSE)
+  }
+
+  private emit: EmitEvents = (tab, kind, url) => {
+    // did-navigate (wc) и Page.frameNavigated (CDP) сообщают об одной и той
+    // же навигации — глотаем дубль в коротком окне.
+    const last = tab.events.at(-1)
+
+    if (last && last.kind === kind && last.url === url && this.deps.now() - last.at < 100) {
+      return
+    }
+
+    tab.eventSeq += 1
+    tab.events.push({ seq: tab.eventSeq, kind, at: this.deps.now(), url })
+
+    if (tab.events.length > EVENT_RING) {
+      tab.events.splice(0, tab.events.length - EVENT_RING)
+    }
+  }
+
+  private wireGuestEvents(tab: GuestTab): void {
+    const onNav = (...args: unknown[]) => {
+      const url = args[1] as string | undefined
+
+      if (typeof url === 'string') {
+        this.emit(tab, 'nav', url)
+      }
+    }
+    const onCrash = () => this.emit(tab, 'crash')
+    const onDestroyed = () => this.unregister(tab.tabId)
+
+    tab.wc.on('did-navigate', onNav)
+    tab.wc.on('render-process-gone', onCrash)
+    tab.wc.on('destroyed', onDestroyed)
+    tab.unwire.push(() => {
+      /* Electron WebContents#removeListener нет в минимальном интерфейсе —
+         записи короткоживущие (гость умирает вместе с панелью), утечек нет. */
+    })
+  }
+}
+
+async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let settled = false
+
+  return Promise.race([
+    promise,
+    sleep(ms).then(() => {
+      if (!settled) {
+        throw new Error(`CDP timeout ${label}`)
+      }
+
+      return undefined as unknown as T
+    })
+  ]).finally(() => {
+    settled = true
+  })
+}

@@ -356,6 +356,20 @@ async function runJson(run: PreviewScriptRunner, code: string): Promise<Trip> {
   }
 
   if (raw instanceof Error) {
+    // A rejection fired as the document dies mid-call (submit navigated away)
+    // is NAVIGATION, not refusal — the false-negative class of round 2; a
+    // transport that shifts timing by milliseconds exposes it, so resolve it
+    // by asking the page itself: a guest that cannot even answer a ping is
+    // gone, and gone means it probably navigated.
+    const ping = await Promise.race([
+      run('1').catch(() => new Error('ping-rejected')),
+      new Promise<undefined>(resolve => setTimeout(resolve, 400))
+    ])
+
+    if (ping === undefined || ping instanceof Error) {
+      return { kind: 'silent' }
+    }
+
     return { error: 'The page rejected the action: ' + raw.message, kind: 'failed' }
   }
 

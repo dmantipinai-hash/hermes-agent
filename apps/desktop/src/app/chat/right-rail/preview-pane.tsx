@@ -883,6 +883,17 @@ export function PreviewPane({ embedded = false, onRestartServer, reloadRequest =
       )
     }
 
+    // BrowserHost (фаза 1b): сообщить main о живом госте. Регистрация —
+    // идемпотентная замена, панель пересоздаёт webview на каждую цель.
+    const onDomReady = () => {
+      const webContentsId = webview.getWebContentsId?.()
+
+      if (typeof webContentsId === 'number' && tabId) {
+        void window.hermesDesktop?.browserHost?.register?.({ tabId, webContentsId })
+      }
+    }
+
+    webview.addEventListener('dom-ready', onDomReady)
     webview.addEventListener('console-message', onConsole)
     webview.addEventListener('context-menu', onGuestContextMenu)
     webview.addEventListener('devtools-closed', onDevToolsClosed)
@@ -895,8 +906,38 @@ export function PreviewPane({ embedded = false, onRestartServer, reloadRequest =
     host.appendChild(webview)
     webviewRef.current = webview
 
+    // отменяемый флаг регистрации (см. ниже) — объявлен до запуска цикла
+    let registerCancelled = false
+
+    // BrowserHost: webContentsId появляется, когда гость приатачится — раньше
+    // dom-ready. Регистрируем как можно раньше (идемпотентная замена), чтобы
+    // main не гонялся с первым действием по свежеоткрытой странице. Отменяемый
+    // флаг: поздняя итерация старого эффекта не должна затирать новую вкладку.
+    if (tabId) {
+      void (async () => {
+        for (let i = 0; i < 40 && !registerCancelled; i++) {
+          const id = webview.getWebContentsId?.()
+
+          if (typeof id === 'number') {
+            if (!registerCancelled) {
+              await window.hermesDesktop?.browserHost?.register?.({ tabId, webContentsId: id })
+            }
+
+            return
+          }
+
+          await new Promise(resolve => setTimeout(resolve, 50))
+        }
+      })()
+    }
+
     return () => {
+      registerCancelled = true
+      webview.removeEventListener('dom-ready', onDomReady)
       webview.removeEventListener('console-message', onConsole)
+      if (tabId) {
+        void window.hermesDesktop?.browserHost?.unregister?.(tabId)
+      }
       webview.removeEventListener('context-menu', onGuestContextMenu)
       webview.removeEventListener('devtools-closed', onDevToolsClosed)
       webview.removeEventListener('devtools-opened', onDevToolsOpened)
@@ -907,7 +948,7 @@ export function PreviewPane({ embedded = false, onRestartServer, reloadRequest =
       webview.removeEventListener('did-stop-loading', onStop)
       webview.remove()
     }
-  }, [appendConsoleEntry, consoleState, copy, isRemoteHtml, isWebPreview, target.url])
+  }, [appendConsoleEntry, consoleState, copy, isRemoteHtml, isWebPreview, tabId, target.url])
 
   return (
     <aside

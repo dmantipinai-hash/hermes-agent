@@ -89,6 +89,11 @@ export type GatewayEventPayload = {
   // clarify.request
   request_id?: string
   question?: string
+  // preview.act.request — BrowserHost (фаза 1b): идемпотентный идентификатор
+  // действия (генерирует drive_preview, кэширует вердикт main) и явная вкладка
+  // (по умолчанию — единственная браузерная).
+  actionId?: string
+  tabId?: string
   choices?: string[] | null
   multi_select?: boolean
   // clarify.request batch form: questions replaces question/choices, and
