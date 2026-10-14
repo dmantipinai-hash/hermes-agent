@@ -170,8 +170,11 @@ describe('actOnActivePreview (drive_preview tool)', () => {
 
     const events = send.mock.calls.map(([event]) => event)
 
-    // The two probe moves went out at the element's 30%/70% interior points.
-    expect(events.filter(event => event.type === 'mouseMove').slice(0, 2)).toEqual([
+    // Warm-up first (give the guest a pointer entry), then the two probe
+    // moves at the element's 30%/70% interior points, each a frame apart so
+    // Chromium's input pipeline cannot coalesce them into one sample.
+    expect(events.filter(event => event.type === 'mouseMove').slice(0, 3)).toEqual([
+      { type: 'mouseMove', x: 2, y: 2 },
       { type: 'mouseMove', x: 150, y: 120 },
       { type: 'mouseMove', x: 350, y: 280 }
     ])
@@ -261,16 +264,24 @@ describe('actOnActivePreview (drive_preview tool)', () => {
   // Round 3's core failure mode: the keystrokes were sent, the page answered,
   // and the finish reported success — over a field that never received the
   // text. The `landed` postcondition turns that into an honest failure the
-  // model can act on instead of a fabricated state.
-  it('fails honestly when the typed text did not land in any field', async () => {
+  // model can act on instead of a fabricated state. The in-page fallback gets
+  // ONE try first (#live round 5); when IT fails too, the honest failure is
+  // the answer.
+  it('fails honestly when the typed text did not land and the in-page fallback fails too', async () => {
     const tabId = openBrowserTab()
 
     cleanups.push(
-      registerPreviewScriptRunner(tabId, async code =>
-        code.includes('"kind":"locate"')
-          ? JSON.stringify({ acted: 'looking at textbox "Search"', point: { x: 40, y: 20 }, success: true })
-          : JSON.stringify({ elements: [], hit: { tag: 'INPUT', trusted: true }, landed: false, success: true })
-      )
+      registerPreviewScriptRunner(tabId, async code => {
+        if (code.includes('"kind":"locate"')) {
+          return JSON.stringify({ acted: 'looking at textbox "Search"', point: { x: 40, y: 20 }, success: true })
+        }
+
+        if (code.includes('"kind":"type"')) {
+          return JSON.stringify({ error: 'no such field', success: false })
+        }
+
+        return JSON.stringify({ elements: [], hit: { tag: 'INPUT', trusted: true }, landed: false, success: true })
+      })
     )
     cleanups.push(registerPreviewInput(tabId, { focus: vi.fn(), send: vi.fn() }))
 
@@ -278,6 +289,33 @@ describe('actOnActivePreview (drive_preview tool)', () => {
 
     expect(result).toMatchObject({ success: false })
     expect(result.error).toContain('did not land')
+  })
+
+  // And when the fallback DOES land the text (engine's in-page typing does not
+  // care about the pointer's aim), the action succeeds and SAYS which path
+  // typed — the model must know the difference between keystrokes and script.
+  it('recovers a type through the in-page fallback when the aim cannot focus the field', async () => {
+    const tabId = openBrowserTab()
+
+    cleanups.push(
+      registerPreviewScriptRunner(tabId, async code => {
+        if (code.includes('"kind":"locate"')) {
+          return JSON.stringify({ acted: 'looking at textbox "Search"', point: { x: 40, y: 20 }, success: true })
+        }
+
+        if (code.includes('"kind":"type"')) {
+          return JSON.stringify({ acted: 'typed into textbox "Search"', success: true })
+        }
+
+        return JSON.stringify({ elements: [], hit: { tag: 'INPUT', trusted: true }, landed: false, success: true })
+      })
+    )
+    cleanups.push(registerPreviewInput(tabId, { focus: vi.fn(), send: vi.fn() }))
+
+    const result = await actOnActivePreview({ kind: 'type', ref: '@e1', submit: true, text: 'hermes' })
+
+    expect(result).toMatchObject({ success: true })
+    expect(result.note).toContain('in-page fallback')
   })
 
   it('still succeeds for a type when the pane answers the older shape (no landed field)', async () => {
