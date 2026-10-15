@@ -27,8 +27,10 @@ import { type SiteMode } from './browser-host-site-modes'
 /** One normalized browser event (§2.6), as actions and future listeners see it. */
 export interface BrowserHostEvent {
   seq: number
-  kind: 'crash' | 'detach' | 'nav' | 'popup'
+  kind: 'crash' | 'detach' | 'dialog' | 'nav' | 'popup'
   at: number
+  /** Для dialog — текст сообщения; для nav/popup — URL. */
+  message?: string
   url?: string
 }
 
@@ -128,6 +130,9 @@ interface GuestTab {
    *  разрешён Димой на этом сайте за задачу («спросить один раз на сайт»). */
   taskMode: SiteMode | null
   confirmedHosts: Set<string>
+  /** Фаза 4.0 (G3): открытый JS-диалог замораживает JS страницы — любое
+   *  действие, кроме глагола dialog, отклоняется мгновенно, без 20с. */
+  dialogOpen: { message: string; type: string } | null
   owner: 'agent' | 'paused' | 'user'
   queue: QueueEntry[]
   running: QueueEntry | null
@@ -200,6 +205,7 @@ export class BrowserHostCore {
       attachFailed: null,
       taskMode: null,
       confirmedHosts: new Set<string>(),
+      dialogOpen: null,
       owner: 'agent',
       queue: [],
       running: null,
@@ -438,6 +444,7 @@ export class BrowserHostCore {
       attachFailed: null,
       taskMode: null,
       confirmedHosts: new Set<string>(),
+      dialogOpen: null,
       owner: 'agent',
       queue: [],
       running: null,
@@ -501,6 +508,32 @@ export class BrowserHostCore {
         const engine = action.engine ?? 'auto'
         const navVerb = action.kind === 'back' || action.kind === 'forward' || action.kind === 'reload'
 
+        // Фаза 4.0 (G3): открытый JS-диалог замораживает JS — любое действие
+        // зависло бы до бюджета. Отказ мгновенный, из события; авто-ответ
+        // запрещён (ответ — осознанный глагол), beforeunload — решает человек.
+        if (tab.dialogOpen && action.kind !== 'dialog') {
+          this.settle(tab, entry, {
+            cdp: {
+              verdict: 'failed',
+              error: `a dialog is open: "${tab.dialogOpen.message}" — answer it with the dialog verb (accept|dismiss)`
+            }
+          })
+
+          return
+        }
+
+        if (tab.dialogOpen?.type === 'beforeunload' && action.kind === 'dialog') {
+          this.settle(tab, entry, {
+            cdp: {
+              verdict: 'handoff',
+              reason: 'irreversible',
+              note: 'a beforeunload dialog is open — leaving the page may lose data; the user decides'
+            }
+          })
+
+          return
+        }
+
         if (tab.cdpSend && tab.wc && engine !== 'legacy' && !navVerb) {
           try {
             const verbs = new BrowserHostInput({
@@ -510,6 +543,7 @@ export class BrowserHostCore {
               // Фаза 4.0: гейт уровня 1. Эффективный режим: явное «на задачу»
               // сильнее карты сайтов; подтверждение запоминается на сайт за
               // задачу («спросить один раз» — ТЗ §2, уровень 1).
+              dialogOpen: () => tab.dialogOpen,
               confirmGate: {
                 modeFor: (host: string) => {
                   if (tab.taskMode) {
@@ -580,6 +614,22 @@ export class BrowserHostCore {
           if (frame && !frame.parentId) {
             this.emit(tab, 'nav', frame.url)
           }
+        }
+
+        // Фаза 4.0 (G3): JS-диалог замораживает Runtime.evaluate — очередь
+        // обязана знать о нём из события, а не из зависшего вызова.
+        if (method === 'Page.javascriptDialogOpening') {
+          const dlg = params as { message?: string; type?: string } | undefined
+
+          tab.dialogOpen = { message: String(dlg?.message ?? ''), type: String(dlg?.type ?? 'alert') }
+          tab.eventSeq += 1
+          tab.events.push({ seq: tab.eventSeq, kind: 'dialog', at: this.deps.now(), message: tab.dialogOpen.message })
+
+          if (tab.events.length > EVENT_RING) {
+            tab.events.splice(0, tab.events.length - EVENT_RING)
+          }
+        } else if (method === 'Page.javascriptDialogClosed') {
+          tab.dialogOpen = null
         }
       })
       dbg.attach('1.3')

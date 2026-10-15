@@ -32,6 +32,9 @@ export interface CdpActAction {
   /** Фаза 4.0: повтор уровня 1 после разрешения человека — модель спросила,
    *  человек согласился, действие уходит снова с подтверждением. */
   confirmed?: boolean
+  /** Глагол dialog: принять (true, по умолчанию) или отклонить страницу. */
+  accept?: boolean
+  promptText?: string
 }
 
 export interface CdpVerbOutcome {
@@ -50,6 +53,8 @@ export interface CdpVerbDeps {
   send(method: string, params?: Record<string, unknown>): Promise<unknown>
   now(): number
   sleep(ms: number): Promise<void>
+  /** Фаза 4.0 (G3): открытый JS-диалог (ядро обновляет его из событий). */
+  dialogOpen?(): { message: string; type: string } | null
   /** Фаза 4.0: гейт уровня 1 — режим вкладки и память «спросили один раз на
    *  сайт за задачу». Строит ядро вокруг состояния вкладки. */
   confirmGate?: {
@@ -217,6 +222,10 @@ export class BrowserHostInput {
     if (kind === 'back' || kind === 'forward' || kind === 'reload') {
       // Навигационные глаголы хост исполняет на webContents напрямую.
       return { verdict: 'done', note: `navigation verbs are handled by the host webContents` }
+    }
+
+    if (kind === 'dialog') {
+      return this.runDialog(action)
     }
 
     if (kind === 'hover') {
@@ -394,19 +403,59 @@ export class BrowserHostInput {
     })
   }
 
+  /** Отправка CDP-команды, толерантная к открывшемуся диалогу: открытый
+   *  JS-диалог вешает Input-команды (mouseReleased не отвечает — живой зонд
+   *  15.10). Гоняем обещание с поллингом флага: диалог открылся — команду
+   *  бросаем (её ответ уже не нужен), ошибки при этом пробрасываем честно. */
+  private dispatchGuard(send: Promise<unknown>): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      let done = false
+
+      send.then(
+        () => {
+          if (!done) {
+            done = true
+            resolve()
+          }
+        },
+        err => {
+          if (!done) {
+            done = true
+            reject(err)
+          }
+        }
+      )
+
+      const poll = async () => {
+        while (!done) {
+          await this.deps.sleep(25)
+
+          if (this.dialogOpenedMidAction() !== null) {
+            done = true
+            resolve()
+
+            return
+          }
+        }
+      }
+
+      void poll()
+    })
+  }
+
   private async cdpClick(point: { x: number; y: number }): Promise<void> {
     const x = Math.round(point.x)
     const y = Math.round(point.y)
 
-    await this.deps.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 })
-    await this.deps.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 })
+    await this.dispatchGuard(this.deps.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 }))
+    await this.dispatchGuard(this.deps.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 }))
   }
 
   private async cdpKey(key: string, extra: Record<string, unknown> = {}): Promise<void> {
     const mapped = CDP_KEYS[key] ?? (key.length === 1 ? { code: key, text: key, vk: key.toUpperCase().charCodeAt(0) } : { code: key, vk: 0 })
     const keyName = key.length === 1 ? key : mapped.code
 
-    await this.deps.send('Input.dispatchKeyEvent', {
+    await this.dispatchGuard(this.deps.send('Input.dispatchKeyEvent', {
       type: 'keyDown',
       key: keyName,
       code: mapped.code,
@@ -414,19 +463,44 @@ export class BrowserHostInput {
       nativeVirtualKeyCode: mapped.vk,
       ...(mapped.text ? { text: mapped.text } : {}),
       ...extra
-    })
-    await this.deps.send('Input.dispatchKeyEvent', {
+    }))
+    await this.dispatchGuard(this.deps.send('Input.dispatchKeyEvent', {
       type: 'keyUp',
       key: mapped.code,
       code: mapped.code,
       windowsVirtualKeyCode: mapped.vk,
       nativeVirtualKeyCode: mapped.vk
-    })
+    }))
     await this.deps.sleep(KEY_MS)
   }
 
   private async hitWitness(): Promise<{ on?: boolean; trusted?: boolean } | undefined> {
     return this.evalInPage(HIT_ON_TARGET_SCRIPT)
+  }
+
+  /** Глагол dialog (фаза 4.0, G3): осознанный ответ на JS-диалог. Авто-ответ
+   *  запрещён — confirm «удалить заказ?» решает человек или агент явно. */
+  private async runDialog(action: CdpActAction): Promise<CdpVerbOutcome> {
+    try {
+      await this.deps.send('Page.handleJavaScriptDialog', {
+        accept: action.accept !== false,
+        ...(action.promptText !== undefined ? { promptText: action.promptText } : {})
+      })
+
+      return { verdict: 'done', acted: `${action.accept === false ? 'dismissed' : 'accepted'} the page dialog` }
+    } catch (err) {
+      return {
+        verdict: 'failed',
+        error: `could not answer the dialog (${String((err as Error)?.message ?? err)}) — it may already be closed`
+      }
+    }
+  }
+
+  /** Диалог открылся во время действия: JS заморожен, свидетели не ответят.
+   *  Сам факт диалога — свидетельство, что обработчик клика отработал:
+   *  честный done с указанием ответить глаголом dialog. */
+  private dialogOpenedMidAction(): string | null {
+    return this.deps.dialogOpen?.()?.message ?? null
   }
 
   private async runClick(action: CdpActAction): Promise<CdpVerbOutcome> {
@@ -458,6 +532,16 @@ export class BrowserHostInput {
     await this.glideTo(located.point)
     await this.cdpClick(located.point)
     await this.deps.sleep(80)
+
+    const openedDialog = this.dialogOpenedMidAction()
+
+    if (openedDialog !== null) {
+      return {
+        verdict: 'done',
+        acted: `clicked ${target}`,
+        note: `the click opened a page dialog: "${openedDialog}" — answer it with the dialog verb (accept|dismiss), then take a fresh inventory`
+      }
+    }
 
     let witness = await this.hitWitness()
 
@@ -531,6 +615,16 @@ export class BrowserHostInput {
     await this.cdpClick(located.point)
     await this.deps.sleep(60)
 
+    const openedByAim = this.dialogOpenedMidAction()
+
+    if (openedByAim !== null) {
+      return {
+        verdict: 'done',
+        acted: `typed into ${target}`,
+        note: `the aiming click opened a page dialog: "${openedByAim}" — answer it with the dialog verb (accept|dismiss), then retry the typing`
+      }
+    }
+
     const focus = await this.evalInPage<{ wasFocused: boolean; nowFocused: boolean }>(FOCUS_SCRIPT)
 
     if (focus && !focus.wasFocused && focus.nowFocused) {
@@ -596,6 +690,17 @@ export class BrowserHostInput {
 
     if (action.submit) {
       await this.cdpKey('Enter')
+
+      const openedDialog = this.dialogOpenedMidAction()
+
+      if (openedDialog !== null) {
+        return {
+          verdict: 'done',
+          acted: `typed into ${target}`,
+          note: `submit opened a page dialog: "${openedDialog}" — answer it with the dialog verb (accept|dismiss), then re-check the page`
+        }
+      }
+
       const started = this.deps.now()
 
       while (this.deps.now() - started < NAV_WAIT_MS) {
@@ -677,6 +782,17 @@ export class BrowserHostInput {
     }
 
     await this.deps.sleep(80)
+
+    const openedDialog = this.dialogOpenedMidAction()
+
+    if (openedDialog !== null) {
+      return {
+        verdict: 'done',
+        acted: `pressed ${key} on ${target}`,
+        note: `the keypress opened a page dialog: "${openedDialog}" — answer it with the dialog verb (accept|dismiss)`
+      }
+    }
+
     const elements = await this.inventory()
 
     return { verdict: 'done', acted: `pressed ${key} on ${target}`, result: elements as Record<string, unknown> | undefined }
