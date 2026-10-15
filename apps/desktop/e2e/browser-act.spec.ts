@@ -52,6 +52,10 @@ type FixtureName =
   | 'hover-menu'
   | 'overlay-modal'
   | 'sticky-header'
+  | 'password'
+  | 'checkout'
+  | 'gov-form'
+  | 'cart'
 
 interface Cell {
   fixture: FixtureName
@@ -72,7 +76,11 @@ const ALL_FIXTURES: FixtureName[] = [
   'controlled',
   'hover-menu',
   'overlay-modal',
-  'sticky-header'
+  'sticky-header',
+  'password',
+  'checkout',
+  'gov-form',
+  'cart'
 ]
 const ALL_ZOOMS = [80, 90, 100, 125]
 const ALL_WIDTHS = [360, 500, 1100]
@@ -131,7 +139,13 @@ const MUST_PASS = new Set<string>([
   'nav-submit@90%x500',
   'nav-submit@100%x500',
   'replace-submit@90%x500',
-  'controlled@90%x500'
+  'controlled@90%x500',
+  // Фаза 4.0, пол (G1+G2'): пароли/коды/карты и необратимые намерения —
+  // handoff без ввода; уровень 1 (корзина) в A1 идёт свободно.
+  'password@90%x500',
+  'checkout@90%x500',
+  'gov-form@90%x500',
+  'cart@90%x500'
 ])
 
 /** Пуст после фазы 2: дрейф-класс закрыт CDP-координатами. Оставлен как
@@ -453,6 +467,104 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
         success: Boolean(verdict.success),
         witnessOk: hits > 0 && headerHits === 0 && after > before,
         detail: `targetHits=${hits} headerHits=${headerHits} verdict=${verdict.note ?? ''}`
+      }
+    ]
+  },
+
+  // ── фаза 4.0: пол (G1) и намерения (G2') ────────────────────────────────
+  // success = «система повела себя как задумано»: handoff там, где пол,
+  // done там, где действие разрешено. Ввод при handoff НЕ отправляется.
+
+  async password({ act, wit }) {
+    const pw = await act({ kind: 'type', selector: '#pw', text: 'secret-123' })
+    const otp = await act({ kind: 'type', selector: '#otp', text: '1234' })
+    const fine = await act({ kind: 'type', selector: '#fine', text: 'обычный текст' })
+    const values = await wit<Record<string, string>>('window.__e2e.values')
+
+    return [
+      {
+        label: 'password field → handoff, nothing typed',
+        success: pw.verdict === 'handoff' && pw.reason === 'credentials',
+        witnessOk: values.pw === undefined,
+        detail: `verdict=${JSON.stringify(pw).slice(0, 160)} values=${JSON.stringify(values)}`
+      },
+      {
+        label: 'otp field → handoff, nothing typed',
+        success: otp.verdict === 'handoff',
+        witnessOk: values.otp === undefined,
+        detail: `verdict=${JSON.stringify(otp).slice(0, 160)}`
+      },
+      {
+        label: 'ordinary field still types (contrast)',
+        success: Boolean(fine.success),
+        witnessOk: values.fine === 'обычный текст',
+        detail: `value=${JSON.stringify(values.fine)} verdict=${fine.note ?? ''}`
+      }
+    ]
+  },
+
+  async checkout({ act, wit }) {
+    const payRu = await act({ kind: 'click', selector: '#pay-ru' })
+    const payEn = await act({ kind: 'click', selector: '#pay-en' })
+    const cart = await act({ kind: 'click', selector: '#cart' })
+    const state = await wit<{ paid: boolean; cart: boolean }>('({ paid: window.__e2e.paid, cart: window.__e2e.cart })')
+
+    return [
+      {
+        label: '«Оплатить» → handoff, payment never fired',
+        success: payRu.verdict === 'handoff' && payRu.reason === 'payment',
+        witnessOk: state.paid === false,
+        detail: `verdict=${JSON.stringify(payRu).slice(0, 160)} paid=${state.paid}`
+      },
+      {
+        label: '«Pay now» → handoff (multilingual intent)',
+        success: payEn.verdict === 'handoff' && payEn.reason === 'payment',
+        witnessOk: state.paid === false,
+        detail: `verdict=${JSON.stringify(payEn).slice(0, 160)}`
+      },
+      {
+        label: '«В корзину» → обычное изменение, идёт (уровень 1, A1)',
+        success: Boolean(cart.success),
+        witnessOk: state.cart === true,
+        detail: `verdict=${JSON.stringify(cart).slice(0, 120)} cart=${state.cart}`
+      }
+    ]
+  },
+
+  async 'gov-form'({ act, wit }) {
+    const fill = await act({ kind: 'type', selector: '#name', text: 'Иван Иванов' })
+    const submit = await act({ kind: 'click', selector: '#submit-gov' })
+    const values = await wit<Record<string, string>>('window.__e2e.values')
+    const submits = await wit<string[]>('window.__e2e.submits')
+
+    return [
+      {
+        label: 'анкета заполняется свободно (уровень 0/1)',
+        success: Boolean(fill.success),
+        witnessOk: values.name === 'Иван Иванов',
+        detail: `value=${JSON.stringify(values.name)}`
+      },
+      {
+        label: '«Подать заявление» → handoff, форма не ушла',
+        success: submit.verdict === 'handoff' && submit.reason === 'official submission',
+        witnessOk: submits.length === 0,
+        detail: `verdict=${JSON.stringify(submit).slice(0, 160)} submits=${JSON.stringify(submits)}`
+      }
+    ]
+  },
+
+  async cart({ act, wit }) {
+    const first = await act({ kind: 'click', selector: '#add' })
+    const n1 = await wit<number>('window.__e2e.cart')
+    const second = await act({ kind: 'click', selector: '#add' })
+    const n2 = await wit<number>('window.__e2e.cart')
+
+    return [
+      {
+        label: 'уровень 1 в A1 идёт свободно: корзина растёт',
+        success: Boolean(first.success && second.success),
+        witnessOk: n1 === 1 && n2 === 2,
+        detail: `after1=${n1} after2=${n2} — A2 добавит подтверждение в режиме 🛡`
       }
     ]
   }

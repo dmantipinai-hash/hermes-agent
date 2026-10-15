@@ -471,3 +471,39 @@ describe('scroll', () => {
     expect(result.acted).toContain('Results')
   })
 })
+
+describe('floor (фаза 4.0, G1): user-only fields', () => {
+  it('type into a password field is refused by the resolver', () => {
+    const holder = page(
+      '<form><input id="login" autocomplete="username"><input id="pw" type="password" autocomplete="current-password"></form>'
+    )
+    inventory(holder)
+
+    const result = actInPage(document, holder, { kind: 'type', ref: '@e2', text: 'secret' })
+
+    expect(result.success).toBe(false)
+    expect(String(result.error)).toContain('user-only field')
+  })
+
+  it('otp/card markers are refused too, ordinary fields are not', () => {
+    const holder = page(
+      '<input id="otp" inputmode="numeric" name="otp-code">' +
+        '<input id="card" autocomplete="cc-number">' +
+        '<input id="plain" placeholder="обычное">'
+    )
+    inventory(holder)
+
+    expect(String(actInPage(document, holder, { kind: 'type', ref: '@e1', text: '1' }).error)).toContain('user-only field')
+    expect(String(actInPage(document, holder, { kind: 'type', ref: '@e2', text: '1' }).error)).toContain('user-only field')
+    expect(actInPage(document, holder, { kind: 'type', ref: '@e3', text: 'ok' }).success).toBe(true)
+  })
+
+  it('inventory marks user-only controls and never carries their value', () => {
+    const holder = page('<input id="pw" type="password" value="hunter2" placeholder="пароль">')
+    const out = inventory(holder)
+    const entry = out.elements?.find(e => e.label === 'пароль')
+
+    expect(entry?.userOnly).toBe(true)
+    expect(entry?.value).toBeUndefined()
+  })
+})

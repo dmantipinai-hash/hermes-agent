@@ -16,6 +16,7 @@
 
 import { actInPage } from '../src/lib/preview-act/act-in-page'
 import { buildAxSnapshot } from './browser-host-snapshot'
+import { matchIntent, type BrowserRiskReason } from './browser-host-policy'
 
 export interface CdpActAction {
   kind: string
@@ -30,10 +31,12 @@ export interface CdpActAction {
 }
 
 export interface CdpVerbOutcome {
-  verdict: 'done' | 'failed' | 'uncertain'
+  verdict: 'done' | 'failed' | 'handoff' | 'uncertain'
   acted?: string
   error?: string
   note?: string
+  /** Фаза 4.0: причина handoff (credentials | payment | official submission | irreversible). */
+  reason?: BrowserRiskReason
   /** Поля движка для ответа тула: elements/url/title. */
   result?: Record<string, unknown>
 }
@@ -71,7 +74,9 @@ const NAV_WAIT_MS = 1500
 
 /** Прекомпактный преамбул: движок + холдер + свидетели указателя. Оверлей не
  *  нужен — main не рисует; свидетели arm'ятся на каждое действие (once:true
- *  у pointerdown-наблюдателя в рендерере — здесь так же). */
+ *  у pointerdown-наблюдателя в рендерере — здесь так же). После резолва
+ *  читается риск цели (фаза 4.0): атрибуты пола и label для словаря
+ *  намерений — сам словарь живёт в main (чистая функция, юнит-тесты). */
 function locateScript(action: CdpActAction): string {
   return `(function () {
   var w = window;
@@ -85,7 +90,22 @@ function locateScript(action: CdpActAction): string {
     w.__hermesHit = { tag: t ? t.tagName : '?', trusted: e.isTrusted === true };
   }, { capture: true, once: true });
   var r = w.__hermesAct(document, holder, ${JSON.stringify({ focus: false, kind: 'locate', ref: action.ref, selector: action.selector })});
-  return JSON.stringify(r);
+  var out = r && typeof r === 'object' ? r : {};
+  if (r && r.success && holder.aimed) {
+    var el = holder.aimed;
+    var isField = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA';
+    var type = isField ? (el.getAttribute('type') || '').toLowerCase() : '';
+    var ac = isField ? (el.getAttribute('autocomplete') || '').toLowerCase() : '';
+    var nameish = isField ? ((el.getAttribute('name') || '') + ' ' + (el.id || '')) : '';
+    var im = isField ? (el.getAttribute('inputmode') || '').toLowerCase() : '';
+    var userOnly = type === 'password' ||
+      /(^|\\s)(current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp)(\\s|$)/.test(ac) ||
+      (im === 'numeric' && /otp|code|pin|cvc|cvv/i.test(nameish));
+    var label = '';
+    try { label = (el.getAttribute('aria-label') || el.value || el.innerText || el.textContent || '').trim().slice(0, 120) } catch (err) {}
+    out.risk = userOnly ? { userOnly: true, label: label } : { label: label };
+  }
+  return JSON.stringify(out);
 })()`
 }
 
@@ -239,6 +259,7 @@ export class BrowserHostInput {
     | {
         acted?: string
         point?: { x: number; y: number }
+        risk?: { label?: string; userOnly?: boolean }
         selector?: string
         success: boolean
         typable?: boolean
@@ -248,6 +269,33 @@ export class BrowserHostInput {
     | undefined
   > {
     return this.evalInPage(locateScript(action))
+  }
+
+  /** Фаза 4.0, пол (G1+G2'): цель уровня 2 → handoff БЕЗ отправки ввода.
+   *  «Агент готовит — человек фиксирует»: довели до кнопки, подсветили
+   *  (holder.aimed уже стоит для оверлея), отдали модели «проверьте». */
+  private handoffFor(located: { acted?: string; risk?: { label?: string; userOnly?: boolean } }): CdpVerbOutcome | undefined {
+    if (located.risk?.userOnly) {
+      return {
+        verdict: 'handoff',
+        reason: 'credentials',
+        acted: `prepared ${String(located.acted ?? 'the target').replace(/^looking at /, '')} for the user`,
+        note: 'user-only field: the agent does not type passwords or codes — tell the user it is ready for them'
+      }
+    }
+
+    const intent = located.risk?.label ? matchIntent(located.risk.label) : undefined
+
+    if (intent) {
+      return {
+        verdict: 'handoff',
+        reason: intent,
+        acted: `prepared ${String(located.acted ?? 'the target').replace(/^looking at /, '')} for the user`,
+        note: 'irreversible action: the agent prepares it, the user commits it — point the user at the highlighted button'
+      }
+    }
+
+    return undefined
   }
 
   private async glideTo(point: { x: number; y: number }): Promise<void> {
@@ -321,6 +369,14 @@ export class BrowserHostInput {
       return { verdict: 'failed', error: located.error ?? 'could not place the target on screen', acted: located.acted }
     }
 
+    // Пол (фаза 4.0): пароль/код/карта или необратимое намерение — ввод не
+    // отправляется вовсе, очередь не тратится.
+    const handoff = this.handoffFor(located)
+
+    if (handoff) {
+      return handoff
+    }
+
     const target = String(located.acted ?? '').replace(/^looking at /, '')
     await this.glideTo(located.point)
     await this.cdpClick(located.point)
@@ -375,6 +431,14 @@ export class BrowserHostInput {
 
     if (located.typable === false) {
       return { verdict: 'failed', error: 'that element is not a text field', acted: located.acted }
+    }
+
+    // Пол (фаза 4.0): user-only поле — движок уже откажет в резолве, но
+    // risk-проба закрывает и это до единого нажатия.
+    const handoff = this.handoffFor(located)
+
+    if (handoff) {
+      return handoff
     }
 
     const target = String(located.acted ?? '').replace(/^looking at /, '')
@@ -501,6 +565,13 @@ export class BrowserHostInput {
 
     if (!located.success || !located.point) {
       return { verdict: 'failed', error: located.error ?? 'could not place the target on screen', acted: located.acted }
+    }
+
+    // Пол (фаза 4.0): Enter на «Оплатить» — уже необратимое намерение.
+    const handoff = this.handoffFor(located)
+
+    if (handoff) {
+      return handoff
     }
 
     const target = String(located.acted ?? '').replace(/^looking at /, '')

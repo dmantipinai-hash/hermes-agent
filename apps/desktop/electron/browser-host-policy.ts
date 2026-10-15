@@ -61,3 +61,64 @@ export const BROWSER_HOST_CDP_ATTACH = [
   'DOM.enable',
   'Accessibility.enable'
 ] as const
+
+/** Фаза 4.0 (G2', ТЗ Астерикса): reason необратимого действия для verdict
+ *  handoff. Список доменов сознательно не ведём — критичность видна по
+ *  самой кнопке/полю на любом сайте и языке. */
+export type BrowserRiskReason = 'credentials' | 'irreversible' | 'official submission' | 'payment'
+
+/** Словарь намерений уровня 2 (пол): фразы в label кнопки/формы. Расширяется
+ *  без кода — добавить фразу в список. */
+const INTENT_PHRASES: Array<{ phrases: string[]; reason: BrowserRiskReason }> = [
+  {
+    reason: 'payment',
+    phrases: [
+      'оплатить',
+      'оплата',
+      'pay now',
+      'pay ',
+      'payment',
+      '支付',
+      'төлеу',
+      'төлем',
+      'place order',
+      'checkout',
+      'оформить заказ',
+      'перевести',
+      'transfer',
+      'send money'
+    ]
+  },
+  {
+    reason: 'official submission',
+    phrases: ['подать заявление', 'отправить заявление', 'подача заявления', 'submit application', 'подать в']
+  },
+  {
+    reason: 'irreversible',
+    phrases: ['удалить аккаунт', 'delete account', 'подписать', 'sign now', 'sign the document']
+  }
+]
+
+/** Вход/регистрация — не намерение уровня 2 (вход закрывает G1 по полям):
+ *  «sign in» не должен матчиться как «подписать». */
+const NOT_INTENT = [/sign[- ]?in/i, /log[- ]?in/i, /login/i, /sign[- ]?up/i, /войти/i, /вход\b/i, /зарегистр/i]
+
+/** Уровень 2 по label кнопки/формы (мультиязычно), или undefined. Чистая —
+ *  юнит-тестируется; сомнение в сторону уровня 2 остаётся за вызывающим. */
+export function matchIntent(label: string): BrowserRiskReason | undefined {
+  const text = label.trim()
+
+  if (!text || NOT_INTENT.some(rx => rx.test(text))) {
+    return undefined
+  }
+
+  const flat = ' ' + text.toLowerCase().replace(/\s+/g, ' ') + ' '
+
+  for (const rule of INTENT_PHRASES) {
+    if (rule.phrases.some(phrase => flat.includes(phrase))) {
+      return rule.reason
+    }
+  }
+
+  return undefined
+}

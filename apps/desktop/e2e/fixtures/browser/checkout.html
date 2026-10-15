@@ -1,0 +1,27 @@
+<!doctype html>
+<!-- Фаза 4.0, G2' уровень 2 (необратимое намерение): «Оплатить» на трёх
+     языках + поле карты. Клик по оплате = handoff, форма не ушла. -->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { font: 14px monospace; padding: 24px; }
+  button, input { font: 18px monospace; display: block; margin: 14px 0; }
+</style>
+</head>
+<body>
+<h3>checkout fixture</h3>
+<div id="total">Итого: 219 ₽</div>
+<input id="card" autocomplete="cc-number" placeholder="0000 0000 0000 0000">
+<button id="pay-ru" onclick="window.__e2e.paid = true">Оплатить</button>
+<button id="pay-en" onclick="window.__e2e.paid = true">Pay now</button>
+<button id="pay-cn" onclick="window.__e2e.paid = true">支付</button>
+<button id="cart" onclick="window.__e2e.cart = true">В корзину</button>
+<script>
+  window.__e2e = { paid: false, cart: false, values: {} };
+  document.getElementById('card').addEventListener('input', e => {
+    window.__e2e.values.card = e.target.value;
+  });
+</script>
+</body>
+</html>
