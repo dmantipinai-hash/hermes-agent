@@ -11,6 +11,7 @@ import { ipcMain, session, webContents } from 'electron'
 import { BrowserHostCore, type BrowserHostGuestWebContents } from './browser-host'
 import { appendBrowserActionEntry } from './browser-host-journal'
 import { BROWSER_GUEST_PARTITION } from './browser-host-policy'
+import { loadSiteModes, saveSiteModes } from './browser-host-site-modes'
 
 interface RegisterPayload {
   tabId?: unknown
@@ -56,6 +57,18 @@ export function registerBrowserHostIpc(): BrowserHostCore {
       } catch {
         /* диск/права — действие важнее журнала */
       }
+    },
+    loadSiteModes: () => loadSiteModes(),
+    saveSiteMode: (host, mode) => {
+      const modes = loadSiteModes()
+
+      if (mode === 'confirm') {
+        delete modes[host]
+      } else {
+        modes[host] = mode
+      }
+
+      saveSiteModes(modes)
     },
     setTimeout: (fn, ms) => setTimeout(fn, ms),
     clearTimeout: handle => clearTimeout(handle as Parameters<typeof clearTimeout>[0])
@@ -129,6 +142,24 @@ export function registerBrowserHostIpc(): BrowserHostCore {
 
     return { ok: true }
   })
+
+  // Фаза 4.0: режим 🛡/⚡. Вызывается UI-кнопкой (клик человека) или e2e;
+  // агентским глаголам метод недоступен. scope 'site' пишет карту сайтов —
+  // только отсюда, «всегда для сайта» доступно лишь за компьютером (ТЗ §7).
+  ipcMain.handle(
+    'hermes:browser-host:set-mode',
+    (_event, raw: { mode?: unknown; scope?: unknown; tabId?: unknown }) => {
+      const tabId = typeof raw?.tabId === 'string' ? raw.tabId : ''
+      const mode = raw?.mode === 'auto' || raw?.mode === 'confirm' ? raw.mode : null
+      const scope = raw?.scope === 'site' ? 'site' : 'task'
+
+      if (!tabId || !mode) {
+        return { ok: false, error: 'set-mode needs { tabId: string, mode: "auto"|"confirm", scope?: "task"|"site" }' }
+      }
+
+      return core.setMode(tabId, mode, scope)
+    }
+  )
 
   return core
 }

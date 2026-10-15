@@ -465,3 +465,25 @@ test('фаза 4.0: журнал действий пишет каждую settle
   assertEq(entries[0].actionId, 'j1')
   assertEq(entries[0].tabId, 'url:browser')
 })
+
+test('фаза 4.0: setMode — task-override и site-карта через deps', async () => {
+  const saved: Array<{ host: string; mode: string }> = []
+  const { core, guest } = harness({
+    loadSiteModes: () => ({ 'shop.test': 'auto' }),
+    saveSiteMode: (host, mode) => saved.push({ host, mode })
+  })
+
+  // task-scope: просто флаг вкладки
+  assertEq(core.setMode('url:browser', 'auto'), { ok: true })
+  assertEq(core.setMode('url:browser', 'confirm'), { ok: true })
+
+  // site-scope без URL — честный отказ
+  const noUrl = core.setMode('url:browser', 'auto', 'site')
+  assertOk(!noUrl.ok && String(noUrl.error).includes('no known URL'), 'site-scope требует URL')
+
+  // после навигации — пишется в карту через deps (файл пишет только main)
+  guest.__fire('did-navigate', 'https://shop.test/cart')
+  const site = core.setMode('url:browser', 'auto', 'site')
+  assertEq(site, { ok: true })
+  assertEq(saved, [{ host: 'shop.test', mode: 'auto' }])
+})
