@@ -57,6 +57,7 @@ type FixtureName =
   | 'checkout'
   | 'gov-form'
   | 'cart'
+  | 'dialog'
 
 interface Cell {
   fixture: FixtureName
@@ -81,7 +82,8 @@ const ALL_FIXTURES: FixtureName[] = [
   'password',
   'checkout',
   'gov-form',
-  'cart'
+  'cart',
+  'dialog'
 ]
 const ALL_ZOOMS = [80, 90, 100, 125]
 const ALL_WIDTHS = [360, 500, 1100]
@@ -146,7 +148,8 @@ const MUST_PASS = new Set<string>([
   'password@90%x500',
   'checkout@90%x500',
   'gov-form@90%x500',
-  'cart@90%x500'
+  'cart@90%x500',
+  'dialog@90%x500'
 ])
 
 /** Пуст после фазы 2: дрейф-класс закрыт CDP-координатами. Оставлен как
@@ -550,6 +553,43 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
         success: submit.verdict === 'handoff' && submit.reason === 'official submission',
         witnessOk: submits.length === 0,
         detail: `verdict=${JSON.stringify(submit).slice(0, 160)} submits=${JSON.stringify(submits)}`
+      }
+    ]
+  },
+
+  async dialog({ act, wit }) {
+    // Фаза 4.0 (G3). Под Playwright JS-диалоги приложения авто-закрываются
+    // самим драйвером (живой факт 15.10: confirm() возвращает false почти
+    // мгновенно), поэтому ПЕРСИСТЕНТНЫЙ диалог здесь не воспроизвести.
+    // Что e2e обязан закрыть: событие диалога доходит агенту из факта
+    // (events_since_last), глагол dialog честно отказывает без живого
+    // диалога, страница жива. Персистентный путь (мгновенный отказ очереди,
+    // beforeunload-руку, толерантная отправка) закрыт юнитами
+    // (browser-host.test.ts 'мгновенный отказ', browser-host-input.test.ts
+    // 'dialog') и standalone-зондом на живом webview-госте 15.10.
+    const open = await act({ kind: 'click', selector: '#open' })
+    const answerState = await wit<null | boolean>('window.__e2e.answer')
+    const stale = await act({ kind: 'dialog', accept: false })
+    const after = await act({ kind: 'elements' })
+
+    return [
+      {
+        label: 'click opens a dialog — the dialog event reaches the agent',
+        success: Boolean(open.success),
+        witnessOk: (open.events_since_last ?? []).some(e => e.kind === 'dialog'),
+        detail: `events=${JSON.stringify(open.events_since_last ?? []).slice(0, 200)}`
+      },
+      {
+        label: 'dialog verb on an already-closed dialog — honest failed',
+        success: stale.verdict === 'failed' && String(stale.error ?? '').includes('dialog'),
+        witnessOk: answerState === false,
+        detail: `answer=${JSON.stringify(answerState)} (Playwright авто-закрыл) verdict=${JSON.stringify(stale).slice(0, 160)}`
+      },
+      {
+        label: 'page stays alive after the dialog round-trip',
+        success: Boolean(after.success),
+        witnessOk: true,
+        detail: `after=${String(after.success)}`
       }
     ]
   },

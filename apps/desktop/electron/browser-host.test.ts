@@ -487,3 +487,59 @@ test('фаза 4.0: setMode — task-override и site-карта через deps
   assertEq(site, { ok: true })
   assertEq(saved, [{ host: 'shop.test', mode: 'auto' }])
 })
+
+test('фаза 4.0 (G3): открытый диалог — мгновенный отказ, beforeunload — человеку', async () => {
+  const dialogMessages: unknown[][] = []
+  const guest = fakeGuest(11, 7)
+
+  guest.debugger = {
+    attach() {},
+    detach() {},
+    on(event: string, listener: (...args: unknown[]) => void) {
+      if (event === 'message') {
+        dialogMessages.push([listener])
+      }
+    },
+    sendCommand: (method: string) => {
+      if (method === 'Page.handleJavaScriptDialog') {
+        return Promise.resolve({}).then(() => {
+          // закрытие прилетает событием
+          for (const [fn] of dialogMessages) {
+            ;(fn as (...a: unknown[]) => void)({}, 'Page.javascriptDialogClosed', {})
+          }
+        })
+      }
+
+      return Promise.resolve({})
+    }
+  }
+
+  const core = new BrowserHostCore(makeDeps({ webContentsFromId: id => (id === 11 ? guest : undefined) }))
+  core.register({ tabId: 'url:browser', webContentsId: 11 }, 7)
+
+  // первый action → attach; затем «открываем» диалог событием
+  const first = core.act({ actionId: 'd0', payload: { kind: 'elements' } })
+  await tick()
+  core.actResult('d0', { success: true })
+  await first
+  for (const [fn] of dialogMessages) {
+    ;(fn as (...a: unknown[]) => void)({}, 'Page.javascriptDialogOpening', { message: 'Удалить заказ?', type: 'confirm' })
+  }
+
+  // элементы при диалоге — мгновенный failed с текстом
+  const blocked = await core.act({ actionId: 'd1', payload: { kind: 'elements' } })
+  assertEq(blocked.verdict, 'failed')
+  assertOk(String(blocked.error).includes('dialog is open'), 'отказ упоминает диалог')
+  assertEq(blocked.path, 'cdp', 'отказ от хоста, не от движка')
+
+  // глагол dialog проходит и закрывает
+  const answered = await core.act({ actionId: 'd2', payload: { accept: false, kind: 'dialog' } })
+  assertEq(answered.verdict, 'done')
+
+  // снова открыли — но beforeunload: глагол dialog уходит человеку
+  for (const [fn] of dialogMessages) {
+    ;(fn as (...a: unknown[]) => void)({}, 'Page.javascriptDialogOpening', { message: 'leave?', type: 'beforeunload' })
+  }
+  const handoff = await core.act({ actionId: 'd3', payload: { kind: 'dialog' } })
+  assertEq(handoff.verdict, 'handoff')
+})

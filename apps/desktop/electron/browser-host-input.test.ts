@@ -15,12 +15,13 @@ interface Sent {
 function makeInput(
   page: Record<string, unknown>,
   cdp: Record<string, unknown> = {},
-  deps: { confirmGate?: CdpVerbDeps['confirmGate'] } = {}
+  deps: { confirmGate?: CdpVerbDeps['confirmGate']; dialogOpen?: CdpVerbDeps['dialogOpen'] } = {}
 ) {
   const sent: Sent[] = []
 
   const verbs = new BrowserHostInput({
     confirmGate: deps.confirmGate,
+    dialogOpen: deps.dialogOpen,
     // send: CDP-команды; Runtime.evaluate отвечает состоянием «страницы»,
     // прочие методы — по карте cdp (фаза 3: AX-снимок и парковка).
     send: async (method, params = {}) => {
@@ -473,4 +474,47 @@ test('уровень 1: confirmed:true исполняет и запоминае�
   }).verbs.runVerb({ kind: 'click', selector: '#add' } as CdpActAction)
 
   expect(auto.verdict).toBe('done')
+})
+
+test('dialog (фаза 4.0, G3): глагол закрывает; открытие в действии — done с note', async () => {
+  // глагол dialog → Page.handleJavaScriptDialog с accept из действия
+  const { sent, verbs } = makeInput({ __default: {} })
+
+  const accepted = await verbs.runVerb({ kind: 'dialog' } as CdpActAction)
+  const dismissed = await verbs.runVerb({ accept: false, kind: 'dialog' } as CdpActAction)
+
+  expect(accepted.verdict).toBe('done')
+  expect(dismissed.verdict).toBe('done')
+  const answers = sent.filter(s => s.method === 'Page.handleJavaScriptDialog')
+  expect(answers.map(a => a.params?.accept)).toEqual([true, false])
+
+  // клик открыл диалог: done + note, свидетели не опрашиваются (JS заморожен)
+  let dialogOpen = false
+  const { sent: sent2, verbs: verbs2 } = makeInput(
+    {
+      __default: {},
+      '"kind":"locate"': {
+        acted: 'looking at button "Открыть подтверждение"',
+        point: { x: 50, y: 30 },
+        risk: { label: 'Открыть подтверждение', level: 0 },
+        success: true,
+        typable: false,
+        url: 'http://t/d'
+      }
+    },
+    {},
+    {
+      dialogOpen: () => (dialogOpen ? { message: 'Удалить заказ?', type: 'confirm' } : null),
+      confirmGate: { modeFor: () => 'auto', isConfirmed: () => false, markConfirmed: () => {} }
+    }
+  )
+  dialogOpen = true
+  const click = await verbs2.runVerb({ kind: 'click', selector: '#open' } as CdpActAction)
+
+  expect(click.verdict).toBe('done')
+  expect(String(click.note)).toContain('dialog')
+  // после самого клика свидетели не опрашиваются (JS заморожен диалогом)
+  const pressIdx = sent2.findIndex(s => s.params?.type === 'mousePressed')
+  const evaluatesAfterClick = sent2.slice(pressIdx + 1).filter(s => s.method === 'Runtime.evaluate')
+  expect(evaluatesAfterClick).toEqual([])
 })

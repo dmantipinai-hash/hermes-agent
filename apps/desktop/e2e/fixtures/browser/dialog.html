@@ -1,0 +1,21 @@
+<!doctype html>
+<!-- Фаза 4.0, G3: JS-диалог замораживает JS страницы. Клик открывает
+     confirm(); следующее действие обязано отказать мгновенно (не 20с),
+     глагол dialog закрывает, дальше страница снова отвечает. -->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { font: 14px monospace; padding: 24px; }
+  button { font: 18px monospace; display: block; margin: 14px 0; }
+</style>
+</head>
+<body>
+<h3>dialog fixture</h3>
+<button id="open" onclick="window.__e2e.answer = confirm('Удалить заказ?')">Открыть подтверждение</button>
+<div id="state">ответа не было</div>
+<script>
+  window.__e2e = { answer: null };
+</script>
+</body>
+</html>
