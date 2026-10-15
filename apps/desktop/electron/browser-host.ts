@@ -14,14 +14,15 @@
  * semantics are unit-testable on fakes (browser-host.test.ts).
  */
 
+import { BrowserHostInput, type CdpVerbOutcome } from './browser-host-input'
+import { type BrowserActionLogEntry } from './browser-host-journal'
 import {
-  BROWSER_HOST_CDP_ATTACH,
   BROWSER_GUEST_PARTITION,
+  BROWSER_HOST_CDP_ATTACH,
   guestRegistrationError,
   isPreviewPartitionSession
 } from './browser-host-policy'
-import { type BrowserActionLogEntry } from './browser-host-journal'
-import { BrowserHostInput, type CdpVerbOutcome } from './browser-host-input'
+import { type SiteMode } from './browser-host-site-modes'
 
 /** One normalized browser event (§2.6), as actions and future listeners see it. */
 export interface BrowserHostEvent {
@@ -31,7 +32,7 @@ export interface BrowserHostEvent {
   url?: string
 }
 
-export type BrowserHostVerdict = 'done' | 'failed' | 'handoff' | 'navigated' | 'uncertain'
+export type BrowserHostVerdict = 'done' | 'failed' | 'handoff' | 'awaiting_confirmation' | 'navigated' | 'uncertain'
 
 /** The v2 answer every action resolves with (§3.3). Engine fields ride along. */
 export interface BrowserHostActResult extends Record<string, unknown> {
@@ -79,6 +80,10 @@ export interface BrowserHostDeps {
    *  действии. Задел недельной сводки качества (шаг 6 по коррекции курса).
    *  Сбои журнала НЕ ломают действия. */
   appendJournal?(entry: BrowserActionLogEntry): void
+  /** Фаза 4.0: постоянные режимы сайтов (~/.hermes/browser-site-modes.json,
+   *  пишет только main по клику человека). */
+  loadSiteModes?(): Record<string, SiteMode>
+  saveSiteMode?(host: string, mode: SiteMode): void
   /** Resolves the preview-partition session for identity comparison. Lazy:
    *  session.fromPartition is illegal before app 'ready', and register only
    *  ever happens on a live guest, i.e. long after it. Electron caches the
@@ -118,6 +123,11 @@ interface GuestTab {
   sessionId?: string
   attached: boolean
   attachFailed: string | null
+  /** Фаза 4.0: рулевые режимы. taskMode — явное переключение «на задачу»
+   *  (null → решает карта сайтов по хосту); confirmedHosts — уровень 1 уже
+   *  разрешён Димой на этом сайте за задачу («спросить один раз на сайт»). */
+  taskMode: SiteMode | null
+  confirmedHosts: Set<string>
   owner: 'agent' | 'paused' | 'user'
   queue: QueueEntry[]
   running: QueueEntry | null
@@ -188,6 +198,8 @@ export class BrowserHostCore {
       sessionId: reg.sessionId,
       attached: false,
       attachFailed: null,
+      taskMode: null,
+      confirmedHosts: new Set<string>(),
       owner: 'agent',
       queue: [],
       running: null,
@@ -246,6 +258,47 @@ export class BrowserHostCore {
     if (tab) {
       tab.owner = owner
     }
+  }
+
+  /** Фаза 4.0: режим подтверждений вкладки. scope 'task' — до конца
+   *  сессии (ставится человеком в UI или e2e); scope 'site' — «всегда для
+   *  сайта», пишет только main по клику человека (ТЗ §3/§7): агенту метод
+   *  недоступен ни через один глагол. */
+  setMode(tabId: string, mode: SiteMode, scope: 'site' | 'task' = 'task'): { error?: string; ok: boolean } {
+    const tab = this.tabs.get(tabId)
+
+    if (!tab) {
+      return { ok: false, error: 'no such tab' }
+    }
+
+    if (scope === 'task') {
+      tab.taskMode = mode === 'confirm' ? null : mode
+
+      return { ok: true }
+    }
+
+    const lastUrl = [...tab.events].reverse().find(e => e.url)?.url
+
+    if (!lastUrl) {
+      return { ok: false, error: 'the tab has no known URL yet — open a page first' }
+    }
+
+    let host = ''
+
+    try {
+      host = new URL(lastUrl).host
+    } catch {
+      return { ok: false, error: 'cannot derive the site from ' + lastUrl }
+    }
+
+    if (!this.deps.saveSiteMode) {
+      return { ok: false, error: 'site modes are not wired' }
+    }
+
+    this.deps.saveSiteMode(host, mode)
+    tab.taskMode = null
+
+    return { ok: true }
   }
 
   tabsSnapshot(): Array<{ attached: boolean; owner: GuestTab['owner']; tabId: string; url?: string }> {
@@ -383,6 +436,8 @@ export class BrowserHostCore {
       sessionId: undefined,
       attached: false,
       attachFailed: null,
+      taskMode: null,
+      confirmedHosts: new Set<string>(),
       owner: 'agent',
       queue: [],
       running: null,
@@ -451,8 +506,27 @@ export class BrowserHostCore {
             const verbs = new BrowserHostInput({
               send: tab.cdpSend,
               now: this.deps.now,
-              sleep: (ms: number) => new Promise<void>(resolve => this.deps.setTimeout(resolve, ms))
+              sleep: (ms: number) => new Promise<void>(resolve => this.deps.setTimeout(resolve, ms)),
+              // Фаза 4.0: гейт уровня 1. Эффективный режим: явное «на задачу»
+              // сильнее карты сайтов; подтверждение запоминается на сайт за
+              // задачу («спросить один раз» — ТЗ §2, уровень 1).
+              confirmGate: {
+                modeFor: (host: string) => {
+                  if (tab.taskMode) {
+                    return tab.taskMode
+                  }
+
+                  const siteModes = this.deps.loadSiteModes?.() ?? {}
+
+                  return siteModes[host] === 'auto' ? 'auto' : 'confirm'
+                },
+                isConfirmed: (host: string) => tab.confirmedHosts.has(host),
+                markConfirmed: (host: string) => {
+                  tab.confirmedHosts.add(host)
+                }
+              }
             })
+
             const outcome = await verbs.runVerb(action as Parameters<typeof verbs.runVerb>[0])
 
             // uncertain = глагол не дошёл до ввода — можно упасть к legacy.
@@ -546,6 +620,7 @@ export class BrowserHostCore {
       'cdp' in outcome
         ? this.wrapCdp(this.collectEvents(tab), entry.actionId, tab, outcome.cdp)
         : this.wrapLegacy(this.collectEvents(tab), entry.actionId, tab, outcome)
+
     this.results.set(entry.actionId, wrapped)
 
     // Журнал действий (фаза 4.0): все действия, не только guarded — из него
@@ -671,6 +746,7 @@ export class BrowserHostCore {
         this.emit(tab, 'nav', url)
       }
     }
+
     const onCrash = () => this.emit(tab, 'crash')
     const onDestroyed = () => this.unregister(tab.tabId)
 

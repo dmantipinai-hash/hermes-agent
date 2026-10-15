@@ -34,6 +34,7 @@ declare global {
       guestEval<T = unknown>(expr: string): Promise<T>
       guestReady(timeoutMs?: number): Promise<boolean>
       setRailWidth(px: null | number): void
+      setMode(mode: 'auto' | 'confirm', scope?: 'site' | 'task'): void
       railWidth(): number
     }
     hermesDesktop?: { zoom?: { setPercent?: (percent: number) => void } }
@@ -523,10 +524,10 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
         detail: `verdict=${JSON.stringify(payEn).slice(0, 160)}`
       },
       {
-        label: '«В корзину» → обычное изменение, идёт (уровень 1, A1)',
-        success: Boolean(cart.success),
-        witnessOk: state.cart === true,
-        detail: `verdict=${JSON.stringify(cart).slice(0, 120)} cart=${state.cart}`
+        label: '«В корзину» → уровень 1: спрашивает, с confirmed проходит',
+        success: cart.verdict === 'awaiting_confirmation',
+        witnessOk: state.cart === false,
+        detail: `verdict=${JSON.stringify(cart).slice(0, 180)} cart=${state.cart} — «Оплатить» остаётся handoff в любом режиме`
       }
     ]
   },
@@ -554,17 +555,26 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
   },
 
   async cart({ act, wit }) {
-    const first = await act({ kind: 'click', selector: '#add' })
+    // Фаза 4.0 (🛡): уровень 1 — спросить один раз на сайт за задачу.
+    const ask = await act({ kind: 'click', selector: '#add' })
+    const midCart = await wit<number>('window.__e2e.cart')
+    const retry = await act({ kind: 'click', selector: '#add', confirmed: true })
     const n1 = await wit<number>('window.__e2e.cart')
     const second = await act({ kind: 'click', selector: '#add' })
     const n2 = await wit<number>('window.__e2e.cart')
 
     return [
       {
-        label: 'уровень 1 в A1 идёт свободно: корзина растёт',
-        success: Boolean(first.success && second.success),
+        label: 'уровень 1 в 🛡: первый клик спрашивает и НЕ исполняется',
+        success: ask.verdict === 'awaiting_confirmation',
+        witnessOk: midCart === 0,
+        detail: `verdict=${JSON.stringify(ask).slice(0, 180)} cart=${midCart}`
+      },
+      {
+        label: 'повтор с confirmed:true исполняется и запоминает сайт',
+        success: Boolean(retry.success && second.success),
         witnessOk: n1 === 1 && n2 === 2,
-        detail: `after1=${n1} after2=${n2} — A2 добавит подтверждение в режиме 🛡`
+        detail: `retry=${JSON.stringify(retry).slice(0, 100)} afterRetry=${n1} afterSecond=${n2} — второй раз без вопроса`
       }
     ]
   }
@@ -580,6 +590,10 @@ test.beforeAll(async () => {
 test.afterAll(async () => {
   await fixturesServer?.close()
 })
+
+/** Фаза 4.0: эти фикстуры работают в режиме 🛡 и проверяют гейт
+ *  подтверждений уровня 1; остальные ячейки переводятся в ⚡. */
+const CONFIRM_FIXTURES = new Set<FixtureName>(['cart', 'checkout'])
 
 const MATRIX = process.env.BROWSER_E2E_FULL === '1' ? fullMatrix() : defaultMatrix()
 
@@ -612,6 +626,14 @@ for (const cell of MATRIX) {
       }
 
       await open(`${cell.fixture}.html`)
+
+      // Фаза 4.0: по умолчанию режим 🛡 («с подтверждением»). Фикстуры,
+      // проверяющие ДРУГОЕ (прицел/ввод/пол), работают в ⚡ — их сценарии
+      // не о подтверждениях; cart/checkout остаются в 🛡 и проверяют гейт.
+      if (!CONFIRM_FIXTURES.has(cell.fixture)) {
+        await app.page.evaluate(() => window.__hermesE2E?.setMode('auto'))
+      }
+
       await app.page.evaluate(px => window.__hermesE2E?.setRailWidth(px), cell.width)
       // Ресайз панели переложит страницу — даём гостю доехать и свидетелям жить.
       await app.page.waitForTimeout(400)

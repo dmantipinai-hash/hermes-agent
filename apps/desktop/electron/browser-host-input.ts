@@ -15,8 +15,9 @@
  */
 
 import { actInPage } from '../src/lib/preview-act/act-in-page'
+
+import { matchIntent } from './browser-host-policy'
 import { buildAxSnapshot } from './browser-host-snapshot'
-import { matchIntent, type BrowserRiskReason } from './browser-host-policy'
 
 export interface CdpActAction {
   kind: string
@@ -28,15 +29,19 @@ export interface CdpActAction {
   amount?: number
   to?: string
   max?: number
+  /** Фаза 4.0: повтор уровня 1 после разрешения человека — модель спросила,
+   *  человек согласился, действие уходит снова с подтверждением. */
+  confirmed?: boolean
 }
 
 export interface CdpVerbOutcome {
-  verdict: 'done' | 'failed' | 'handoff' | 'uncertain'
+  verdict: 'done' | 'failed' | 'handoff' | 'awaiting_confirmation' | 'uncertain'
   acted?: string
   error?: string
   note?: string
-  /** Фаза 4.0: причина handoff (credentials | payment | official submission | irreversible). */
-  reason?: BrowserRiskReason
+  /** Фаза 4.0: причина handoff (credentials | payment | official submission |
+   *  irreversible) или текст awaiting_confirmation. */
+  reason?: string
   /** Поля движка для ответа тула: elements/url/title. */
   result?: Record<string, unknown>
 }
@@ -45,6 +50,13 @@ export interface CdpVerbDeps {
   send(method: string, params?: Record<string, unknown>): Promise<unknown>
   now(): number
   sleep(ms: number): Promise<void>
+  /** Фаза 4.0: гейт уровня 1 — режим вкладки и память «спросили один раз на
+   *  сайт за задачу». Строит ядро вокруг состояния вкладки. */
+  confirmGate?: {
+    modeFor(host: string): 'auto' | 'confirm'
+    isConfirmed(host: string): boolean
+    markConfirmed(host: string): void
+  }
 }
 
 /** JS `KeyboardEvent.key` → параметры CDP-клавиши. Enter сохраняет text '\r' —
@@ -103,7 +115,19 @@ function locateScript(action: CdpActAction): string {
       (im === 'numeric' && /otp|code|pin|cvc|cvv/i.test(nameish));
     var label = '';
     try { label = (el.getAttribute('aria-label') || el.value || el.innerText || el.textContent || '').trim().slice(0, 120) } catch (err) {}
-    out.risk = userOnly ? { userOnly: true, label: label } : { label: label };
+    var risk = userOnly ? { userOnly: true, label: label } : { label: label };
+    // Уровень действия (фаза 4.0, ТЗ §2): навигация и поиск — 0, обычные
+    // изменения — 1; уровень 2 (пол) решает main по userOnly/словарю.
+    var kind = ${JSON.stringify(action.kind)};
+    if (kind === 'click') {
+      risk.level = (el.tagName === 'A' && el.getAttribute('href')) ? 0 : 1;
+    } else if (kind === 'type') {
+      var role = el.getAttribute('role') || '';
+      risk.level = (type === 'search' || role === 'searchbox' || /^(q|s|query|search|find|kw)$/i.test(nameish.trim())) ? 0 : 1;
+    } else if (kind === 'press') {
+      risk.level = 1;
+    }
+    out.risk = risk;
   }
   return JSON.stringify(out);
 })()`
@@ -259,7 +283,7 @@ export class BrowserHostInput {
     | {
         acted?: string
         point?: { x: number; y: number }
-        risk?: { label?: string; userOnly?: boolean }
+        risk?: { label?: string; level?: number; userOnly?: boolean }
         selector?: string
         success: boolean
         typable?: boolean
@@ -292,6 +316,53 @@ export class BrowserHostInput {
         reason: intent,
         acted: `prepared ${String(located.acted ?? 'the target').replace(/^looking at /, '')} for the user`,
         note: 'irreversible action: the agent prepares it, the user commits it — point the user at the highlighted button'
+      }
+    }
+
+    return undefined
+  }
+
+  /** Фаза 4.0, уровень 1 (ТЗ §2): обычное изменение в режиме «с
+   *  подтверждением» — спросить один раз на сайт за задачу. Очередь НЕ
+   *  держим: settle сразу, ответ учит модель спросить человека и повторить
+   *  с confirmed:true — вопрос уходит в канал самой сессии (origin_channel
+   *  решается тем, что спрашивает модель, а не шлюз). */
+  private confirmationGateFor(
+    action: CdpActAction,
+    located: { acted?: string; risk?: { level?: number }; url?: string }
+  ): CdpVerbOutcome | undefined {
+    const gate = this.deps.confirmGate
+
+    if (!gate || located.risk?.level !== 1) {
+      return undefined
+    }
+
+    let host = ''
+
+    try {
+      host = new URL(located.url ?? '').host
+    } catch {
+      return undefined
+    }
+
+    if (!host) {
+      return undefined
+    }
+
+    if (action.confirmed === true) {
+      gate.markConfirmed(host)
+
+      return undefined
+    }
+
+    if (gate.modeFor(host) === 'confirm' && !gate.isConfirmed(host)) {
+      return {
+        verdict: 'awaiting_confirmation',
+        reason: 'level-1 action on ' + host,
+        acted: String(located.acted ?? '').replace(/^looking at /, ''),
+        note:
+          `ask the user for permission to ${action.kind} on ${host} ` +
+          '(this site works in confirm mode); once the user agrees, resend this action with confirmed: true — it will not ask again this session'
       }
     }
 
@@ -377,6 +448,12 @@ export class BrowserHostInput {
       return handoff
     }
 
+    const needsConfirm = this.confirmationGateFor(action, located)
+
+    if (needsConfirm) {
+      return needsConfirm
+    }
+
     const target = String(located.acted ?? '').replace(/^looking at /, '')
     await this.glideTo(located.point)
     await this.cdpClick(located.point)
@@ -439,6 +516,12 @@ export class BrowserHostInput {
 
     if (handoff) {
       return handoff
+    }
+
+    const needsConfirm = this.confirmationGateFor(action, located)
+
+    if (needsConfirm) {
+      return needsConfirm
     }
 
     const target = String(located.acted ?? '').replace(/^looking at /, '')
@@ -520,6 +603,7 @@ export class BrowserHostInput {
 
         if (state && state.url !== located.url) {
           navigated = true
+
           break
         }
 
@@ -574,6 +658,12 @@ export class BrowserHostInput {
       return handoff
     }
 
+    const needsConfirm = this.confirmationGateFor(action, located)
+
+    if (needsConfirm) {
+      return needsConfirm
+    }
+
     const target = String(located.acted ?? '').replace(/^looking at /, '')
 
     await this.glideTo(located.point)
@@ -624,6 +714,7 @@ export class BrowserHostInput {
   private async runScroll(action: CdpActAction): Promise<CdpVerbOutcome> {
     // Скролл — колесо в точке, где стоит указатель; цель не обязательна.
     const amount = action.to === 'top' ? -1e7 : action.to === 'bottom' ? 1e7 : (action.amount ?? 600)
+
     const anchor = await this.evalInPage<{ w: number; h: number }>(
       `(function () { return JSON.stringify({ w: window.innerWidth, h: window.innerHeight }) })()`
     )

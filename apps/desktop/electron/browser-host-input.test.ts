@@ -5,17 +5,22 @@
 
 import { expect, test } from 'vitest'
 
-import { BrowserHostInput, type CdpActAction } from './browser-host-input'
+import { BrowserHostInput, type CdpActAction, type CdpVerbDeps } from './browser-host-input'
 
 interface Sent {
   method: string
   params: Record<string, unknown>
 }
 
-function makeInput(page: Record<string, unknown>, cdp: Record<string, unknown> = {}) {
+function makeInput(
+  page: Record<string, unknown>,
+  cdp: Record<string, unknown> = {},
+  deps: { confirmGate?: CdpVerbDeps['confirmGate'] } = {}
+) {
   const sent: Sent[] = []
 
   const verbs = new BrowserHostInput({
+    confirmGate: deps.confirmGate,
     // send: CDP-команды; Runtime.evaluate отвечает состоянием «страницы»,
     // прочие методы — по карте cdp (фаза 3: AX-снимок и парковка).
     send: async (method, params = {}) => {
@@ -400,4 +405,72 @@ test('floor (фаза 4.0): обычная кнопка — риск-проба 
 
   expect(out.verdict).toBe('done')
   expect(sent.some(s => s.params?.type === 'mousePressed')).toBe(true)
+})
+
+test('уровень 1 (фаза 4.0): 🛡 спрашивает — awaiting_confirmation без ввода', async () => {
+  const { sent, verbs } = makeInput(
+    {
+      __default: {},
+      '"kind":"locate"': {
+        acted: 'looking at button "В корзину"',
+        point: { x: 50, y: 30 },
+        risk: { label: 'В корзину', level: 1 },
+        success: true,
+        typable: false,
+        url: 'http://shop.test/cart'
+      }
+    },
+    {},
+    {
+      confirmGate: {
+        modeFor: () => 'confirm',
+        isConfirmed: () => false,
+        markConfirmed: () => {}
+      }
+    }
+  )
+
+  const out = await verbs.runVerb({ kind: 'click', selector: '#add' } as CdpActAction)
+
+  expect(out.verdict).toBe('awaiting_confirmation')
+  expect(String(out.note)).toContain('confirmed: true')
+  expect(sent.some(s => s.method === 'Input.dispatchMouseEvent')).toBe(false)
+})
+
+test('уровень 1: confirmed:true исполняет и запоминает сайт; ⚡ не спрашивает', async () => {
+  const confirmed: string[] = []
+  const gate = {
+    modeFor: (_host: string): 'confirm' => 'confirm',
+    isConfirmed: (host: string) => confirmed.includes(host),
+    markConfirmed: (host: string) => confirmed.push(host)
+  }
+  const page = {
+    __default: {},
+    '"kind":"locate"': {
+      acted: 'looking at button "В корзину"',
+      point: { x: 50, y: 30 },
+      risk: { label: 'В корзину', level: 1 },
+      success: true,
+      typable: false,
+      url: 'http://shop.test/cart'
+    },
+    '__hermesHitEl': { on: true, trusted: true },
+    'location.href': { url: 'http://t', title: 't' }
+  }
+
+  const retry = await makeInput(page, {}, { confirmGate: gate }).verbs.runVerb({
+    kind: 'click',
+    selector: '#add',
+    confirmed: true
+  } as CdpActAction)
+
+  expect(retry.verdict).toBe('done')
+  expect(confirmed).toEqual(['shop.test'])
+
+  // авто-режим — без вопроса и без пометки
+  const auto = await makeInput(page, {}, {
+    confirmGate: { modeFor: () => 'auto', isConfirmed: () => false, markConfirmed: () => {} }
+  }).verbs.runVerb({ kind: 'click', selector: '#add' } as CdpActAction)
+
+  expect(auto.verdict).toBe('done')
 })

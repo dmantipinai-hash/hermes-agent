@@ -45,6 +45,8 @@ export interface HermesE2EHook {
   guestReady(timeoutMs?: number): Promise<boolean>
   /** Resize the browser pane (the matrix's width axis). */
   setRailWidth(px: null | number): void
+  /** Фаза 4.0: режим подтверждений вкладки браузера (тот же IPC, что UI). */
+  setMode(mode: 'auto' | 'confirm', scope?: 'site' | 'task'): void
   /** The webview element's current rendered width, in host CSS px. */
   railWidth(): number
 }
@@ -123,6 +125,10 @@ export function installBrowserE2EHook(target: Window = window): void {
       }
 
       return false
+    },
+
+    setMode(mode, scope) {
+      void target.hermesDesktop?.browserHost?.setMode({ mode, scope, tabId: 'url:browser' })
     },
 
     setRailWidth(px) {
