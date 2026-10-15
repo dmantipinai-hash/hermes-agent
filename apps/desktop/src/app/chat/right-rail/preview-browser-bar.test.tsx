@@ -8,9 +8,11 @@ const baseProps = {
   canGoForward: false,
   consoleOpen: false,
   devToolsOpen: false,
+  guardMode: { mode: 'confirm', scope: 'default' } as const,
   loading: false,
   onBack: vi.fn(),
   onForward: vi.fn(),
+  onGuardMode: vi.fn(),
   onNavigate: vi.fn(),
   onOpenExternal: vi.fn(),
   onReload: vi.fn(),
@@ -90,6 +92,36 @@ describe('PreviewBrowserBar', () => {
     expect(rendered.getByRole('button', { name: 'Show preview console' })).toBeTruthy()
     expect(rendered.getByRole('button', { name: 'Open preview DevTools' })).toBeTruthy()
     expect(address(rendered)).toBeTruthy()
+  })
+
+  // Фаза 4.0: кнопка рулевого режима в адресной строке — глиф по режиму,
+  // меню переключает режим и scope (клик человека — единственный путь).
+  it('labels the guard glyph by the effective mode', () => {
+    const shield = render(<PreviewBrowserBar {...baseProps} />)
+
+    expect(shield.getByRole('button', { name: 'Shield: the agent asks before acting' })).toBeTruthy()
+
+    const bolt = render(<PreviewBrowserBar {...baseProps} guardMode={{ mode: 'auto', scope: 'site' }} />)
+
+    expect(bolt.getByRole('button', { name: 'Lightning: the agent acts without asking' })).toBeTruthy()
+  })
+
+  it('guard menu: a human click switches mode and scope', async () => {
+    const onGuardMode = vi.fn()
+    const rendered = render(<PreviewBrowserBar {...baseProps} onGuardMode={onGuardMode} />)
+
+    const trigger = rendered.getByRole('button', { name: 'Shield: the agent asks before acting' })
+
+    // Radix открывается по pointerdown — полная мышиная последовательность.
+    fireEvent.pointerDown(trigger, { button: 0, pointerType: 'mouse' })
+    fireEvent.pointerUp(trigger, { button: 0, pointerType: 'mouse' })
+    fireEvent.click(trigger)
+
+    const item = await screen.findByText('Act without asking (always on this site)')
+
+    fireEvent.click(item)
+
+    await waitFor(() => expect(onGuardMode).toHaveBeenCalledWith('auto', 'site'))
   })
 
   it('disables back and forward when there is no history', () => {

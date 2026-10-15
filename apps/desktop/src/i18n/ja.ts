@@ -2596,6 +2596,13 @@ export const ja = defineLocale({
       reload: 'ページを再読み込み',
       address: 'アドレス',
       addressPlaceholder: 'アドレスを入力',
+      guardMode: 'エージェントのブラウザモード',
+      guardAskTitle: 'シールド：操作前にエージェントが確認',
+      guardAutoTitle: 'ライトニング：確認なしでエージェントが操作',
+      guardAskTask: '操作前に確認（このタスク）',
+      guardAskSite: '操作前に確認（このサイトで常に）',
+      guardAutoTask: '確認なしで操作（このタスク）',
+      guardAutoSite: '確認なしで操作（このサイトで常に）',
       blankPageBody: '上のアドレス欄に入力するか、Hermes にページを開くよう頼んでください。',
       finishedRestarting: message =>
         `Hermes がプレビューサーバーの再起動を完了しました${message ? `: ${message}` : ''}`,

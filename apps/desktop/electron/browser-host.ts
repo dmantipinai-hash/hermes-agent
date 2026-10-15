@@ -326,6 +326,38 @@ export class BrowserHostCore {
     }))
   }
 
+  /** Фаза 4.0: эффективный режим вкладки для UI-кнопки 🛡/⚡ — та же
+   *  резолвция, что у confirmGate при исполнении: явное «на задачу» сильнее
+   *  карты сайтов; scope объясняет, откуда режим пришёл (для галочки в меню). */
+  getMode(tabId: string): { mode: SiteMode; scope: 'default' | 'site' | 'task' } | undefined {
+    const tab = this.tabs.get(tabId)
+
+    if (!tab) {
+      return undefined
+    }
+
+    if (tab.taskMode) {
+      return { mode: tab.taskMode, scope: 'task' }
+    }
+
+    const lastUrl = [...tab.events].reverse().find(e => e.url)?.url
+    let host = ''
+
+    try {
+      host = new URL(lastUrl ?? '').host
+    } catch {
+      host = ''
+    }
+
+    const siteModes = this.deps.loadSiteModes?.() ?? {}
+
+    if (host && siteModes[host] === 'auto') {
+      return { mode: 'auto', scope: 'site' }
+    }
+
+    return { mode: 'confirm', scope: 'default' }
+  }
+
   /**
    * Queue one action for a tab. Same actionId while in flight coalesces onto
    * the pending entry; a settled actionId replays its cached verdict — the

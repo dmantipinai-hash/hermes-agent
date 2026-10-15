@@ -2516,6 +2516,13 @@ export interface Translations {
       reload: string
       address: string
       addressPlaceholder: string
+      guardMode: string
+      guardAskTitle: string
+      guardAutoTitle: string
+      guardAskTask: string
+      guardAskSite: string
+      guardAutoTask: string
+      guardAutoSite: string
       blankPageBody: string
       finishedRestarting: (message?: string) => string
       failedRestarting: (message: string) => string
