@@ -789,6 +789,24 @@ async function driveAction(
   // `undefined` (rescan threw, or an older pane without the check) keeps the
   // historical answer rather than inventing a failure.
   if (action.kind === 'type' && (landed === false || landedExact === false)) {
+    // #live раунд 11 (зеркало CDP-пути): landedExact=false при landed=true —
+    // страница пересоздала поле между вводом и чтением, прицельный узел снят
+    // и читается пустым, а текст живёт в новом узле. Один повтор чтения
+    // свежим resolve (та же проба, что до submit); подтвердился — success без
+    // репара, только тогда репар.
+    if (landedExact === false && landed !== false) {
+      const reprobed = await runJson(run, buildTypedProbeScript(action, action.text ?? ''))
+
+      if (reprobed.kind === 'answered' && (reprobed.result as { landedExact?: boolean }).landedExact === true) {
+        return {
+          ...result,
+          acted,
+          note: 'The page rebuilt the field while typing; the text holds in the recreated node.',
+          success: true
+        }
+      }
+    }
+
     // Last resort (#live round 5): real keystrokes need the field FOCUSED,
     // which needs the aim — and on pages where the aim still misses, the
     // engine's in-page typing (prototype value setter + proper input events,

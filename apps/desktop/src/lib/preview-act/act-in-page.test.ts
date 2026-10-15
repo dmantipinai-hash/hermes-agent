@@ -262,6 +262,34 @@ describe('click', () => {
   })
 })
 
+describe('locate', () => {
+  it('answers with the identity selector when the node has one', () => {
+    const holder = page('<input id="searchInput" placeholder="Поиск">')
+
+    const result = actInPage(document, holder, { kind: 'locate', selector: '#searchInput' })
+
+    expect(result.success).toBe(true)
+    expect(result.selector).toBe('#searchInput')
+    expect(result.typable).toBe(true)
+  })
+
+  it('answers with a selector that resolves back to the same node', () => {
+    const holder = page('<div><input placeholder="Поиск"></div>')
+
+    const located = actInPage(document, holder, { kind: 'locate', selector: 'div > input' })
+
+    expect(located.success).toBe(true)
+    expect(located.selector).toBeTruthy()
+
+    // этим селектором CDP-путь пере-находит узел, пересозданный страницей
+    // посреди действия (#live раунд 11)
+    const again = actInPage(document, holder, { kind: 'locate', selector: located.selector! })
+
+    expect(again.success).toBe(true)
+    expect(again.acted).toBe(located.acted)
+  })
+})
+
 describe('stale refs', () => {
   it('names an unknown ref rather than clicking whatever sits at that index', () => {
     const holder = page('<button>Only</button>')

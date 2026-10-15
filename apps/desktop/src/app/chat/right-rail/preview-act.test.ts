@@ -451,6 +451,53 @@ describe('actOnActivePreview (drive_preview tool)', () => {
     expect(send.mock.calls.some(([event]) => event.keyCode === 'Enter')).toBe(true)
   })
 
+  // Раунд 11 (зеркало CDP-пути, Wikipedia #searchInput): страница ПЕРЕСОЗДАЛА
+  // поле между вводом и finish-чтением — прицельный узел снят и пуст
+  // (landedExact=false), но текст живёт в новом узле (landed=true). Свежий
+  // resolve подтверждает — success без репара; репар остаётся для настоящих
+  // полу-посадок.
+  it('keeps success when the page rebuilt the field and a fresh resolve confirms the text', async () => {
+    const tabId = openBrowserTab()
+    const send = vi.fn()
+    let scriptedRan = false
+
+    cleanups.push(
+      registerPreviewScriptRunner(tabId, async code => {
+        // Проба (wait(80)) различима с finish: проверяем первой — она несёт
+        // и вложенный locate, и landedExact одновременно.
+        if (code.includes('wait(80)')) {
+          return JSON.stringify({ landedExact: true })
+        }
+
+        if (code.includes('"kind":"locate"')) {
+          return JSON.stringify({ acted: 'looking at input "Поиск"', point: { x: 90, y: 30 }, success: true, typable: true })
+        }
+
+        if (code.includes('landedExact')) {
+          return JSON.stringify({
+            elements: [],
+            hit: { tag: 'INPUT', trusted: true },
+            landed: true,
+            landedExact: false,
+            success: true
+          })
+        }
+
+        // любой другой скрипт = scripted-репар — его быть не должно
+        scriptedRan = true
+
+        return JSON.stringify({ elements: [], success: true })
+      })
+    )
+    cleanups.push(registerPreviewInput(tabId, { focus: vi.fn(), send }))
+
+    const result = await actOnActivePreview({ kind: 'type', ref: '@e1', text: 'плов' })
+
+    expect(result.success).toBe(true)
+    expect(result.note).toContain('rebuilt')
+    expect(scriptedRan).toBe(false)
+  })
+
   it('activates a button with a real click when Enter is pressed on it (#live round 9)', async () => {
     const tabId = openBrowserTab()
     const send = vi.fn()

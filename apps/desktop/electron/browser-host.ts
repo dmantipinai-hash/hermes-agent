@@ -396,13 +396,16 @@ export class BrowserHostCore {
     // Today exactly one browser tab exists by design (store/preview.ts); the
     // first registered tab is it. §2.2's explicit tabId stays authoritative
     // when present. Псевдо-вкладки отправителя — не цель по умолчанию.
-    for (const tabId of this.tabs.keys()) {
-      if (!tabId.startsWith('sender:')) {
-        return tabId
-      }
-    }
+    // Но «первый ключ Map'ы» — не «браузерная вкладка»: html-файловые превью
+    // регистрируются как гости тоже (file:<path>), а пересоздание браузерной
+    // панели unregister'ит и вставляет url:browser в КОНЕЦ Map'ы — первым
+    // тогда становится файловый гость, и все действия по умолчанию уходят в
+    // него (#live раунд 11: elements показывал file://-полигон после
+    // open_preview(https)). Браузерная поверхность (url:-синглтон) — цель
+    // по умолчанию всегда; файловые гости — только когда браузера нет.
+    const keys = [...this.tabs.keys()]
 
-    return undefined
+    return keys.find(tabId => tabId.startsWith('url:')) ?? keys.find(tabId => !tabId.startsWith('sender:'))
   }
 
   private drain(tab: GuestTab): void {

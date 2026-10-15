@@ -202,7 +202,16 @@ export class BrowserHostInput {
   }
 
   private async locate(action: CdpActAction): Promise<
-    { acted?: string; point?: { x: number; y: number }; success: boolean; typable?: boolean; error?: string; url?: string } | undefined
+    | {
+        acted?: string
+        point?: { x: number; y: number }
+        selector?: string
+        success: boolean
+        typable?: boolean
+        error?: string
+        url?: string
+      }
+    | undefined
   > {
     return this.evalInPage(locateScript(action))
   }
@@ -356,23 +365,50 @@ export class BrowserHostInput {
     await this.deps.send('Input.insertText', { text })
     await this.deps.sleep(100)
 
-    const landed = await this.evalInPage<{ exact?: boolean; value?: string }>(landedExactScript(text))
+    let landed = await this.evalInPage<{ exact?: boolean; value?: string }>(landedExactScript(text))
 
     if (landed?.exact === false) {
-      // Полу-посадка (вставка у каретки и т.п.) — замена in-page, как в
-      // раундах 10–11 у legacy-пути: контракт type = замена.
-      const repaired = await this.engineAct({ kind: 'type', ref: action.ref, selector: action.selector, text })
+      // Страница могла ПЕРЕСОЗДАТЬ поле между вводом и чтением (поисковые
+      // виджеты пересобирают input на input-событие): прицельный узел снят и
+      // читается пустым, а текст живёт в новом узле. Один повтор чтения через
+      // свежий resolve (~150мс на пересборку) — до вердикта и репара (#live
+      // раунд 11: Wikipedia #searchInput, ложный негатив «got ""»).
+      await this.deps.sleep(150)
 
-      if (!repaired?.success) {
-        return {
-          verdict: 'failed',
-          acted: `typed into ${target}`,
-          error: `the keystrokes landed but the field does not hold exactly the text (got ${JSON.stringify(landed.value ?? '')})`,
-          result: repaired
+      // Ref указывает в снапшот(holder.nodes) и на заменённом узле не
+      // резолвится — пере-прицел по селектору: явному или только что
+      // полученному из locate.
+      const reselector = action.selector ?? located.selector
+      const reLocated = reselector ? await this.locate({ kind: 'locate', selector: reselector }) : undefined
+
+      if (reLocated?.success) {
+        const reLanded = await this.evalInPage<{ exact?: boolean; value?: string }>(landedExactScript(text))
+
+        if (reLanded?.exact !== false) {
+          landed = reLanded
+
+          if (reLanded?.exact === true) {
+            notes.push('the page rebuilt the field; the text holds in the recreated node')
+          }
         }
       }
 
-      notes.push('text landed at the caret; replaced through the in-page engine')
+      if (landed?.exact === false) {
+        // Полу-посадка (вставка у каретки и т.п.) — замена in-page, как в
+        // раундах 10–11 у legacy-пути: контракт type = замена.
+        const repaired = await this.engineAct({ kind: 'type', ref: action.ref, selector: reselector, text })
+
+        if (!repaired?.success) {
+          return {
+            verdict: 'failed',
+            acted: `typed into ${target}`,
+            error: `the keystrokes landed but the field does not hold exactly the text (got ${JSON.stringify(landed.value ?? '')})`,
+            result: repaired
+          }
+        }
+
+        notes.push('text landed at the caret; replaced through the in-page engine')
+      }
     }
 
     let navigated = false
