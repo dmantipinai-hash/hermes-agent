@@ -393,6 +393,47 @@ test('defaultTabId: браузерная поверхность (url:) — це�
   assertEq(attachLog, ['browser', 'browser'], 'после re-register цель по умолчанию — всё ещё браузер')
 })
 
+test('фаза 3: note инвентаря выживает в v2-ответе (непаркованные рефы видны)', async () => {
+  // Живой баг отладки фазы 3: wrapCdp безусловно писал note: undefined и
+  // затирал note инвентаря из result — парковка могла честно рапортовать о
+  // непаркованных рефах, а ответ молчал. Здесь: callFunctionOn «успешен»,
+  // но счёт из страницы — 0 (рефы не доехали до держателя).
+  const guest = fakeGuest(11, 7)
+
+  guest.debugger = {
+    ...fakeDebugger(),
+    sendCommand: (method: string, params?: Record<string, unknown>) => {
+      if (method === 'Accessibility.getFullAXTree') {
+        return Promise.resolve({ nodes: AX_ONE_BUTTON })
+      }
+
+      if (method === 'DOM.resolveNode') {
+        return Promise.resolve({ object: { objectId: 'obj-9' } })
+      }
+
+      if (method === 'Runtime.evaluate' && String(params?.expression ?? '').includes('for (var i')) {
+        return Promise.resolve({ result: { value: 0 } })
+      }
+
+      return Promise.resolve({})
+    }
+  }
+
+  const core = new BrowserHostCore(makeDeps({ webContentsFromId: id => (id === 11 ? guest : undefined) }))
+  core.register({ tabId: 'url:browser', webContentsId: 11 }, 7)
+
+  const out = await core.act({ payload: { kind: 'elements' } })
+
+  assertEq(out.path, 'cdp')
+  assertOk(String(out.note ?? '').includes('could not be parked'), 'note о непаркованных рефах доехал до ответа')
+})
+
+/** Минимальное AX-дерево для одной кнопки (фаза 3, тесты парковки). */
+const AX_ONE_BUTTON = [
+  { nodeId: 'root', role: { value: 'rootWebArea' }, childIds: ['btn'] },
+  { nodeId: 'btn', parentId: 'root', backendDOMNodeId: 9, role: { value: 'button' }, name: { value: 'Go' } }
+]
+
 function assertEq(actual: unknown, expected: unknown, message = ''): void {
   const a = JSON.stringify(actual)
   const b = JSON.stringify(expected)

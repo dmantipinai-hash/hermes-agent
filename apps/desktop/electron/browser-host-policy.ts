@@ -49,9 +49,15 @@ export function isPreviewPartitionSession(candidate: unknown, referencePartition
  * CDP methods the host itself sends while attaching (§2.3). The raw
  * `browser.cdp` pass-through arrives with phase 2 and gets its own whitelist
  * here — shared with tools/browser_cdp_tool.py via a single source (§5.3).
+ *
+ * Фаза 3: `Accessibility.enable` предписан планом §2.3 («включаем сразу —
+ * дёшево», в 1b не долетел) — AX-дерево для снимка; `DOM.enable` нужен
+ * `DOM.resolveNode` при парковке рефов снимка в держатель страницы.
  */
 export const BROWSER_HOST_CDP_ATTACH = [
   'Runtime.enable',
   'Page.enable',
-  'Page.setLifecycleEventsEnabled'
+  'Page.setLifecycleEventsEnabled',
+  'DOM.enable',
+  'Accessibility.enable'
 ] as const

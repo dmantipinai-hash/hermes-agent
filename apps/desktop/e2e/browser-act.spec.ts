@@ -179,6 +179,41 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
   async grid({ act, wit }) {
     const out: ActionOutcome[] = []
 
+    // ФАЗА 3: инвентарь = AX-снимок в формате headless browser_snapshot.
+    // Свидетель формата — строки «- button "N" [ref=eN]» на все 100 клеток;
+    // клик идёт по рефу ИЗ СНИМКА (гейт фазы: один и тот же промпт агента
+    // работает и headless, и в панели).
+    const inv = await act({ kind: 'elements' })
+    const snap = String(inv.snapshot ?? '')
+    const refLine = /^- button "42" \[ref=(e\d+)\]$/m.exec(snap)
+
+    out.push({
+      label: 'elements answers in the headless AX-snapshot format',
+      success: true,
+      witnessOk: Boolean(refLine) && (snap.match(/\[ref=e\d+\]/g) ?? []).length >= 100,
+      detail: `refs=${(snap.match(/\[ref=e\d+\]/g) ?? []).length} truncated=${String(inv.truncated ?? '?')} note=${String(inv.note ?? '-')} lines=${snap.split('\n').length} head: ${snap.split('\n').slice(0, 2).join(' | ').slice(0, 200)} tail: ${snap.split('\n').slice(-2).join(' | ').slice(0, 200)}`
+    })
+
+    if (refLine) {
+      // Зонд миров (фаза 3, отладка парковки): сколько рефов лежит в держателе
+      // ОСНОВНОГО мира — туда пишет RESET_HOLDER (Runtime.evaluate) и оттуда
+      // читает locate; если парковка через callFunctionOn ушла в другой мир,
+      // здесь будет 0.
+      const holderProbe = await wit<{ len: number; url: string }>(
+        `(function () { var h = window.__hermesActHolder || {}; return { len: (h.nodes || []).length, url: String(h.url || '') } })()`
+      )
+      const before = await wit<number>('window.__e2e.hits.length')
+      const verdict = await act({ kind: 'click', ref: `@${refLine[1]}` })
+      const hits = await wit<Array<{ n: number }>>(`window.__e2e.hits.slice(${before})`)
+
+      out.push({
+        label: 'click by AX ref from the snapshot',
+        success: Boolean(verdict.success),
+        witnessOk: hits.some(h => h.n === 42),
+        detail: `ref=@${refLine[1]} got=${JSON.stringify(hits)} path=${String(verdict.path ?? '')} holder=${JSON.stringify(holderProbe)} verdict=${JSON.stringify(verdict).slice(0, 200)}`
+      })
+    }
+
     for (const n of [7, 42, 93]) {
       const before = await wit<number>('window.__e2e.hits.length')
       const verdict = await act({ kind: 'click', selector: `[data-n="${n}"]` })

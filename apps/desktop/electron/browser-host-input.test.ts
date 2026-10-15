@@ -12,13 +12,20 @@ interface Sent {
   params: Record<string, unknown>
 }
 
-function makeInput(page: Record<string, unknown>) {
+function makeInput(page: Record<string, unknown>, cdp: Record<string, unknown> = {}) {
   const sent: Sent[] = []
 
   const verbs = new BrowserHostInput({
-    // send: CDP-команды; Runtime.evaluate отвечает состоянием «страницы»
+    // send: CDP-команды; Runtime.evaluate отвечает состоянием «страницы»,
+    // прочие методы — по карте cdp (фаза 3: AX-снимок и парковка).
     send: async (method, params = {}) => {
       sent.push({ method, params: params as Record<string, unknown> })
+
+      if (method in cdp) {
+        const answer = cdp[method]
+
+        return typeof answer === 'function' ? answer(params as Record<string, unknown>) : answer
+      }
 
       if (method === 'Runtime.evaluate') {
         const expression = String(params.expression ?? '')
@@ -219,6 +226,63 @@ test('type: exact=false и после свежего resolve → репар и �
     sent.some(s => s.method === 'Runtime.evaluate' && String(s.params.expression ?? '').includes('"kind":"type"'))
   ).toBe(true)
   expect(out.note).toContain('in-page')
+})
+
+test('elements: инвентарь = AX-снимок формата headless, рефы запаркованы', async () => {
+  // Фаза 3: elements отвечает snapshot-текстом в формате browser_snapshot,
+  // узлы рефов паркуются в holder (DOM.resolveNode → Runtime.callFunctionOn).
+  const parked: number[] = []
+  const parks: Array<Record<string, unknown>> = []
+  const { verbs } = makeInput(
+    { __default: {}, 'location.href': { title: 't', url: 'http://test/' } },
+    {
+      'Accessibility.getFullAXTree': {
+        nodes: [
+          { nodeId: 'root', role: { value: 'rootWebArea' }, childIds: ['btn'] },
+          {
+            nodeId: 'btn',
+            parentId: 'root',
+            backendDOMNodeId: 9,
+            role: { value: 'button' },
+            name: { value: 'Go' }
+          }
+        ]
+      },
+      'DOM.resolveNode': { object: { objectId: 'obj-9' } },
+      'Runtime.callFunctionOn': (params: Record<string, unknown>) => {
+        parks.push(params)
+        parked.push((params.arguments as Array<{ value: number }>)[0].value)
+
+        return {}
+      }
+    }
+  )
+
+  const out = await verbs.runVerb({ kind: 'elements' } as CdpActAction)
+
+  expect(out.verdict).toBe('done')
+  const result = (out.result ?? {}) as { elements?: Array<{ ref: string }>; snapshot?: string }
+  expect(result.snapshot).toBe('- button "Go" [ref=e1]')
+  expect(result.elements?.[0]?.ref).toBe('@e1')
+  expect(parked).toEqual([0])
+  // Обязательный параметр CDP — functionDeclaration: с «function» живой CDP
+  // отвечает Invalid parameters, и парковка молча умирала в catch (баг фазы 3).
+  expect(parks.every(p => typeof p.functionDeclaration === 'string' && !('function' in p))).toBe(true)
+})
+
+test('elements: AX молчит — честный fallback на DOM-обход движка', async () => {
+  const { sent, verbs } = makeInput({
+    ...LOCATE_OK
+  })
+
+  const out = await verbs.runVerb({ kind: 'elements' } as CdpActAction)
+
+  expect(out.verdict).toBe('done')
+  // AX-попытка была, но пустое дерево увело к engineAct — старый контракт жив
+  expect(sent.some(s => s.method === 'Accessibility.getFullAXTree')).toBe(true)
+  expect(
+    sent.some(s => s.method === 'Runtime.evaluate' && String(s.params.expression ?? '').includes('"kind":"elements"'))
+  ).toBe(true)
 })
 
 test('press: Enter на кнопке — CDP-клик; на поле — клавиша с vk 13 и text \\r', async () => {
