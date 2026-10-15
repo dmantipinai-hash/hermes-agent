@@ -398,6 +398,50 @@ describe('type', () => {
   })
 })
 
+describe('фаза 4.1: resolve живости узла (isConnected) и iframe-вердикт', () => {
+  it('живой узел в iframe — честный отказ про iframe, не «removed»', () => {
+    const holder = page('<iframe id="fr"></iframe>')
+    inventory(holder)
+    const frame = document.getElementById('fr') as HTMLIFrameElement
+    // jsdom: same-origin доступ к about:blank-фрейму
+    const fdoc = frame.contentDocument!
+    fdoc.body.innerHTML = '<button id="inner">Inside</button>'
+    holder.nodes = [fdoc.getElementById('inner')!]
+
+    const out = actInPage(document, holder, { kind: 'click', ref: '@e1' })
+
+    expect(out.success).toBe(false)
+    expect(out.error).toContain('inside an iframe')
+    expect(out.error).not.toContain('removed from the page')
+  })
+
+  it('удалённый узел — прежний «removed» вердикт', () => {
+    const holder = page('<button id="gone">Gone</button>')
+    inventory(holder)
+    const btn = document.getElementById('gone')!
+    holder.nodes = [btn]
+    btn.remove()
+
+    const out = actInPage(document, holder, { kind: 'click', ref: '@e1' })
+
+    expect(out.success).toBe(false)
+    expect(out.error).toContain('removed from the page')
+  })
+
+  it('живой узел в shadow DOM проходит (isConnected, не doc.contains)', () => {
+    const holder = page('<div id="host"></div>')
+    inventory(holder)
+    const host = document.getElementById('host')!
+    host.attachShadow({ mode: 'open' }).innerHTML = '<button id="sb">Shadow</button>'
+    const shadowBtn = host.shadowRoot!.getElementById('sb')!
+    holder.nodes = [shadowBtn]
+
+    const out = actInPage(document, holder, { kind: 'press', ref: '@e1', key: 'Enter' })
+
+    expect(out.success).toBe(true)
+  })
+})
+
 describe('press', () => {
   it('sends the key to the target', () => {
     const holder = page('<input id="q" placeholder="Search" />')

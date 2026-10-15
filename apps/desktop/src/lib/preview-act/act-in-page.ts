@@ -420,8 +420,18 @@ export function actInPage(doc: Document, holder: PreviewActHolder, action: Previ
         return { error: 'Unknown element ' + ref + '. Call elements to get current refs.' }
       }
 
-      if (!doc.contains(el)) {
+      // Фаза 4.1: isConnected вместо doc.contains — doc.contains ложно
+      // «удалял» живые узлы внутри iframe/shadow (другой документ/корень),
+      // isConnected честен для любого подключённого узла.
+      if (!el.isConnected) {
         return { error: ref + ' has been removed from the page since the last snapshot. Call elements again.' }
+      }
+
+      // Фаза 4.1: узел внутри IFRAME жив, но координаты CDP-прицела
+      // iframe-relative — клик уйдёт мимо. Честный отказ вместо промаха;
+      // same-origin координаты фреймов — фаза 6 (план слияния).
+      if (el.ownerDocument !== doc) {
+        return { error: ref + ' sits inside an iframe — acting inside iframes is not supported in the pane yet; act on the outer page or read the frame with read_preview.' }
       }
 
       // Пол (G1): пароль/код/карта — не цель агента ни через реф, ни через

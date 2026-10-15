@@ -329,6 +329,11 @@ export async function launchDesktop(
       DESKTOP_ROOT, // `electron .` — the `.` is the desktop package dir
       '--disable-gpu',
       '--no-sandbox',
+      // Фаза 4.1: разовый DPR-прогон (точка отсчёта, не must-pass):
+      // HERMES_DESKTOP_E2E_DPR=2 force-device-scale-factor=2.
+      ...(process.env.HERMES_DESKTOP_E2E_DPR
+        ? [`--force-device-scale-factor=${process.env.HERMES_DESKTOP_E2E_DPR}`]
+        : []),
     ],
     env,
     cwd: DESKTOP_ROOT,

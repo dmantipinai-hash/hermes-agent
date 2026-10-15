@@ -1,0 +1,27 @@
+<!doctype html>
+<!-- Фаза 4.1: shadow DOM. AX-дерево Chromium вскрывает shadow-корни —
+     кнопка ВНУТРИ компонента обязана попасть в снимок с рефом и кликаться
+     по нему (isConnected, не doc.contains — живой узел shadow-корня). -->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { font: 14px monospace; padding: 24px; }
+  button { font: 18px monospace; display: block; margin: 14px 0; }
+</style>
+</head>
+<body>
+<h3>shadow fixture</h3>
+<div id="host"></div>
+<div id="state">кликов нет</div>
+<script>
+  window.__e2e = { clicks: 0 };
+  var root = document.getElementById('host').attachShadow({ mode: 'open' });
+  root.innerHTML = '<p>внутренность компонента</p><button id="sb">Shadow Button</button>';
+  root.getElementById('sb').addEventListener('click', function () {
+    window.__e2e.clicks++;
+    document.getElementById('state').textContent = 'кликов: ' + window.__e2e.clicks;
+  });
+</script>
+</body>
+</html>
