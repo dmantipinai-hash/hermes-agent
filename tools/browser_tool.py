@@ -63,7 +63,7 @@ import tempfile
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Dict, Any, Optional, List, Tuple, Union
+from typing import Callable, Dict, Any, Optional, List, Tuple, Union
 from pathlib import Path
 from agent.redact import redact_cdp_url
 from hermes_constants import (
@@ -2150,13 +2150,22 @@ atexit.register(_stop_browser_cleanup_thread)
 BROWSER_TOOL_SCHEMAS = [
     {
         "name": "browser_navigate",
-        "description": "Navigate to a URL in the browser. Initializes the session and loads the page. Must be called before other browser tools. For simple information retrieval, prefer web_search or web_extract (faster, cheaper). For plain-text endpoints — URLs ending in .md, .txt, .json, .yaml, .yml, .csv, .xml, raw.githubusercontent.com, or any documented API endpoint — prefer curl via the terminal tool or web_extract; the browser stack is overkill and much slower for these. Use browser tools when you need to interact with a page (click, fill forms, dynamic content). Returns a compact page snapshot with interactive elements and ref IDs — no need to call browser_snapshot separately after navigating.",
+        "description": "Navigate to a URL in the browser. Initializes the session and loads the page. Must be called before other browser tools. In the Hermes desktop app the default backend is the in-app browser pane the user can watch; elsewhere it is a separate automated (headless) browser — same verbs, same ref-based flow either way. For simple information retrieval, prefer web_search or web_extract (faster, cheaper). For plain-text endpoints — URLs ending in .md, .txt, .json, .yaml, .yml, .csv, .xml, raw.githubusercontent.com, or any documented API endpoint — prefer curl via the terminal tool or web_extract; the browser stack is overkill and much slower for these. Use browser tools when you need to interact with a page (click, fill forms, dynamic content). Returns a compact page snapshot with interactive elements and ref IDs — no need to call browser_snapshot separately after navigating.",
         "parameters": {
             "type": "object",
             "properties": {
                 "url": {
                     "type": "string",
                     "description": "The URL to navigate to (e.g., 'https://example.com')"
+                },
+                "backend": {
+                    "type": "string",
+                    "enum": ["auto", "pane", "headless"],
+                    "description": "Where this task's browser runs. 'auto' (default): the Hermes desktop pane when this session has one (the user watches the same page), otherwise a separate automated browser. 'pane'/'headless' choose explicitly; the choice sticks for the whole task."
+                },
+                "confirmed": {
+                    "type": "boolean",
+                    "description": "Resend flag after the user approved a level-1 action this session asked about (desktop pane mode): the same call with confirmed=true executes and will not ask again for this site."
                 }
             },
             "required": ["url"]
@@ -2186,6 +2195,10 @@ BROWSER_TOOL_SCHEMAS = [
                 "ref": {
                     "type": "string",
                     "description": "The element reference from the snapshot (e.g., '@e5', '@e12')"
+                },
+                "confirmed": {
+                    "type": "boolean",
+                    "description": "Desktop pane mode: resend with confirmed=true after the user approved this level-1 action; it executes and will not ask again for this site."
                 }
             },
             "required": ["ref"]
@@ -2204,6 +2217,10 @@ BROWSER_TOOL_SCHEMAS = [
                 "text": {
                     "type": "string",
                     "description": "The text to type into the field"
+                },
+                "confirmed": {
+                    "type": "boolean",
+                    "description": "Desktop pane mode: resend with confirmed=true after the user approved this level-1 action; it executes and will not ask again for this site."
                 }
             },
             "required": ["ref", "text"]
@@ -2242,6 +2259,10 @@ BROWSER_TOOL_SCHEMAS = [
                 "key": {
                     "type": "string",
                     "description": "Key to press (e.g., 'Enter', 'Tab', 'Escape', 'ArrowDown')"
+                },
+                "confirmed": {
+                    "type": "boolean",
+                    "description": "Desktop pane mode: resend with confirmed=true after the user approved this level-1 action; it executes and will not ask again for this site."
                 }
             },
             "required": ["key"]
@@ -3304,7 +3325,7 @@ def evaluate_url_safety(url: str) -> Optional[dict]:
     return None
 
 
-def browser_navigate(url: str, task_id: Optional[str] = None) -> str:
+def browser_navigate(url: str, task_id: Optional[str] = None, backend: Optional[str] = None, pane_bridge: Optional[Callable] = None) -> str:
     """
     Navigate to a URL in the browser.
 
@@ -3337,6 +3358,29 @@ def browser_navigate(url: str, task_id: Optional[str] = None) -> str:
                      "Secrets must not be sent in URLs.",
         })
 
+    # Фаза 4.1 — слияние тулов: резолв backend'а до облачных гардов. Панель
+    # локальна (SSRF-гарды облаков её не касаются), но полы до неё — да:
+    # секре-экфильтрация выше, IMDS/политика ниже — безусловные.
+    from tools.browser_pane_backend import normalize_backend, pane_navigate, resolve_navigate_backend
+
+    effective_task_id = task_id or "default"
+    explicit_backend = normalize_backend(backend)
+
+    if explicit_backend == "pane" and pane_bridge is None:
+        return json.dumps({
+            "success": False,
+            "error": (
+                "backend 'pane' was requested, but this session has no desktop "
+                "pane bridge — run inside the Hermes desktop app or use "
+                "backend='auto'/'headless'."
+            ),
+        }, ensure_ascii=False)
+
+    pane_nav = (
+        pane_bridge is not None
+        and resolve_navigate_backend(effective_task_id, pane_bridge, backend) == "pane"
+    )
+
     # SSRF protection — block private/internal addresses before navigating.
     # Skipped for local backends (Camofox, headless Chromium without a cloud
     # provider) because the agent already has full local network access via
@@ -3345,12 +3389,11 @@ def browser_navigate(url: str, task_id: Optional[str] = None) -> str:
     # private URL + ``browser.auto_local_for_private_urls`` enabled) — the
     # cloud provider never sees the URL in that case.  Can also be opted
     # out globally via ``browser.allow_private_urls`` in config.
-    effective_task_id = task_id or "default"
     nav_session_key = _navigation_session_key(effective_task_id, url)
     auto_local_this_nav = _is_local_sidecar_key(nav_session_key)
 
     sensitive_query_key = _sensitive_query_param_name(url)
-    if sensitive_query_key and not _is_local_backend() and not auto_local_this_nav:
+    if sensitive_query_key and not _is_local_backend() and not auto_local_this_nav and not pane_nav:
         return json.dumps({
             "success": False,
             "error": (
@@ -3380,6 +3423,7 @@ def browser_navigate(url: str, task_id: Optional[str] = None) -> str:
         not _is_local_backend()
         and not auto_local_this_nav
         and not _allow_private_urls()
+        and not pane_nav
         and not _is_safe_url(url)
     ):
         return json.dumps({
@@ -3395,6 +3439,11 @@ def browser_navigate(url: str, task_id: Optional[str] = None) -> str:
             "error": blocked["message"],
             "blocked_by_policy": {"host": blocked["host"], "rule": blocked["rule"], "source": blocked["source"]},
         })
+
+    # Фаза 4.1: задача пошла в панель — тот же мост, что вёл drive_preview
+    # (транспорт v2: очередь, бюджет, вердикты, предохранители 4.0).
+    if pane_nav:
+        return pane_navigate(url, pane_bridge)
 
     # Camofox backend — delegate after safety checks pass
     if _is_camofox_mode():
@@ -3533,7 +3582,8 @@ def browser_navigate(url: str, task_id: Optional[str] = None) -> str:
 def browser_snapshot(
     full: bool = False,
     task_id: Optional[str] = None,
-    user_task: Optional[str] = None
+    user_task: Optional[str] = None,
+    pane_bridge: Optional[Callable] = None,
 ) -> str:
     """
     Get a text-based snapshot of the current page's accessibility tree.
@@ -3546,6 +3596,13 @@ def browser_snapshot(
     Returns:
         JSON string with page snapshot
     """
+    # Фаза 4.1: задача идёт в панель — инвентарь панельного AX-снимка (тот
+    # же формат browser_snapshot, что у headless — фаза 3).
+    from tools.browser_pane_backend import pane_selected, pane_snapshot
+
+    if pane_selected(task_id or "default", pane_bridge):
+        return pane_snapshot(pane_bridge, full=full)
+
     if _is_camofox_mode():
         from tools.browser_camofox import camofox_snapshot
         return camofox_snapshot(full, task_id, user_task)
@@ -3630,7 +3687,7 @@ def browser_snapshot(
         return json.dumps(_copy_fallback_warning(response, result), ensure_ascii=False)
 
 
-def browser_click(ref: str, task_id: Optional[str] = None) -> str:
+def browser_click(ref: str, task_id: Optional[str] = None, pane_bridge: Optional[Callable] = None, confirmed: Optional[bool] = None) -> str:
     """
     Click on an element.
 
@@ -3641,6 +3698,15 @@ def browser_click(ref: str, task_id: Optional[str] = None) -> str:
     Returns:
         JSON string with click result
     """
+    from tools.browser_pane_backend import pane_selected, pane_verb
+
+    if pane_selected(task_id or "default", pane_bridge):
+        if not ref.startswith("@"):
+            ref = f"@{ref}"
+        return pane_verb(
+            "click", pane_bridge, {"ref": ref, "confirmed": confirmed}, {"clicked": ref}
+        )
+
     if _is_camofox_mode():
         from tools.browser_camofox import camofox_click
         return camofox_click(ref, task_id)
@@ -3670,7 +3736,7 @@ def browser_click(ref: str, task_id: Optional[str] = None) -> str:
         return json.dumps(_copy_fallback_warning(response, result), ensure_ascii=False)
 
 
-def browser_type(ref: str, text: str, task_id: Optional[str] = None) -> str:
+def browser_type(ref: str, text: str, task_id: Optional[str] = None, pane_bridge: Optional[Callable] = None, confirmed: Optional[bool] = None) -> str:
     """
     Type text into an input field.
 
@@ -3682,6 +3748,27 @@ def browser_type(ref: str, text: str, task_id: Optional[str] = None) -> str:
     Returns:
         JSON string with type result
     """
+    from agent.display import (
+        redact_browser_typed_text_for_display,
+        redact_tool_args_for_display,
+    )
+
+    display_text = (redact_tool_args_for_display("browser_type", {"text": text}) or {})["text"]
+
+    from tools.browser_pane_backend import pane_selected, pane_verb
+
+    if pane_selected(task_id or "default", pane_bridge):
+        if not ref.startswith("@"):
+            ref = f"@{ref}"
+        # В панель текст уходит как есть (ввод уже за полов 4.0); в ответ —
+        # редактированный для отображения, как у CLI-пути.
+        return pane_verb(
+            "type",
+            pane_bridge,
+            {"ref": ref, "text": text, "confirmed": confirmed},
+            {"typed": display_text, "element": ref},
+        )
+
     if _is_camofox_mode():
         from tools.browser_camofox import camofox_type
         return camofox_type(ref, text, task_id)
@@ -3697,13 +3784,6 @@ def browser_type(ref: str, text: str, task_id: Optional[str] = None) -> str:
 
     # Use fill command (clears then types)
     result = _run_browser_command(effective_task_id, "fill", [ref, text])
-
-    from agent.display import (
-        redact_browser_typed_text_for_display,
-        redact_tool_args_for_display,
-    )
-
-    display_text = (redact_tool_args_for_display("browser_type", {"text": text}) or {})["text"]
 
     if result.get("success"):
         response = {
@@ -3728,7 +3808,7 @@ def browser_type(ref: str, text: str, task_id: Optional[str] = None) -> str:
         return json.dumps(response, ensure_ascii=False)
 
 
-def browser_scroll(direction: str, task_id: Optional[str] = None) -> str:
+def browser_scroll(direction: str, task_id: Optional[str] = None, pane_bridge: Optional[Callable] = None) -> str:
     """
     Scroll the page.
 
@@ -3750,6 +3830,12 @@ def browser_scroll(direction: str, task_id: Optional[str] = None) -> str:
     # agent-browser supports: agent-browser scroll down 500
     # ~500px is roughly half a viewport of travel.
     _SCROLL_PIXELS = 500
+
+    from tools.browser_pane_backend import pane_selected, pane_verb
+
+    if pane_selected(task_id or "default", pane_bridge):
+        amount = _SCROLL_PIXELS if direction == "down" else -_SCROLL_PIXELS
+        return pane_verb("scroll", pane_bridge, {"amount": amount})
 
     if _is_camofox_mode():
         from tools.browser_camofox import camofox_scroll
@@ -3777,7 +3863,7 @@ def browser_scroll(direction: str, task_id: Optional[str] = None) -> str:
     return json.dumps(_copy_fallback_warning(response, result), ensure_ascii=False)
 
 
-def browser_back(task_id: Optional[str] = None) -> str:
+def browser_back(task_id: Optional[str] = None, pane_bridge: Optional[Callable] = None) -> str:
     """
     Navigate back in browser history.
 
@@ -3787,6 +3873,11 @@ def browser_back(task_id: Optional[str] = None) -> str:
     Returns:
         JSON string with navigation result
     """
+    from tools.browser_pane_backend import pane_selected, pane_verb
+
+    if pane_selected(task_id or "default", pane_bridge):
+        return pane_verb("back", pane_bridge)
+
     if _is_camofox_mode():
         from tools.browser_camofox import camofox_back
         return camofox_back(task_id)
@@ -3828,7 +3919,7 @@ def browser_back(task_id: Optional[str] = None) -> str:
         return json.dumps(_copy_fallback_warning(response, result), ensure_ascii=False)
 
 
-def browser_press(key: str, task_id: Optional[str] = None) -> str:
+def browser_press(key: str, task_id: Optional[str] = None, pane_bridge: Optional[Callable] = None, confirmed: Optional[bool] = None) -> str:
     """
     Press a keyboard key.
 
@@ -3839,6 +3930,13 @@ def browser_press(key: str, task_id: Optional[str] = None) -> str:
     Returns:
         JSON string with key press result
     """
+    from tools.browser_pane_backend import pane_selected, pane_verb
+
+    if pane_selected(task_id or "default", pane_bridge):
+        # Клавиша без цели — контракту headless: фокусу страницы (activeElement,
+        # fallback body) — движок панели понимает press без ref с фазы 4.1.
+        return pane_verb("press", pane_bridge, {"key": key, "confirmed": confirmed}, {"pressed": key})
+
     if _is_camofox_mode():
         from tools.browser_camofox import camofox_press
         return camofox_press(key, task_id)

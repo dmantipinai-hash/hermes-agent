@@ -96,6 +96,10 @@ export type GatewayEventPayload = {
   tabId?: string
   /** preview.act.request (фаза 2): 'auto' | 'cdp' | 'legacy'. */
   engine?: string
+  /** preview.act.request (фаза 4.1): повтор уровня 1 после разрешения
+   *  человека — диалог ask→confirm шёл только из e2e, живой цикл моста
+   *  поле терял. */
+  confirmed?: boolean
   choices?: string[] | null
   multi_select?: boolean
   // clarify.request batch form: questions replaces question/choices, and

@@ -1206,6 +1206,7 @@ def handle_function_call(
     enabled_toolsets: Optional[List[str]] = None,
     disabled_toolsets: Optional[List[str]] = None,
     mailbox_principal=None,
+    pane_bridge=None,
 ) -> str:
     """
     Main function call dispatcher that routes calls to the tool registry.
@@ -1227,6 +1228,9 @@ def handle_function_call(
                        matching ``get_tool_definitions`` semantics.
         disabled_toolsets: The session's disabled toolsets, applied as a
                        subtraction when scoping the bridge catalog.
+        pane_bridge: Desktop-pane bridge callback (фаза 4.1). Forwarded to
+                       browser_* tools ONLY — in a desktop session their
+                       verbs resolve to the in-app pane through it.
 
     Returns:
         Function result as a JSON string.
@@ -1504,6 +1508,14 @@ def handle_function_call(
                         enabled_tools=sandbox_enabled,
                     )
             else:
+                # Фаза 4.1: мост панели — только browser_*-тулам (прочие
+                # хендлеры могут иметь строгие подписи без **kw).
+                pane_kwargs = (
+                    {"pane_bridge": pane_bridge}
+                    if pane_bridge is not None and function_name.startswith("browser_")
+                    else {}
+                )
+
                 def _dispatch(next_args: Dict[str, Any]) -> Any:
                     return registry.dispatch(
                         function_name, next_args,
@@ -1511,6 +1523,7 @@ def handle_function_call(
                         session_id=session_id,
                         user_task=user_task,
                         mailbox_principal=mailbox_principal,
+                        **pane_kwargs,
                     )
             if skip_tool_execution_middleware:
                 result = _dispatch(function_args)

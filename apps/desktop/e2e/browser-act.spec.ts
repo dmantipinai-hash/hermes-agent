@@ -286,6 +286,11 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
     const afterArrow = await wit<string>('window.__e2e.values.empty')
     const arrowKeys = await wit<Array<{ key: string }>>('window.__e2e.keys.filter(k => k.key === "ArrowLeft")')
 
+    // Фаза 4.1: press БЕЗ цели — фокусу страницы (контракт browser_press из
+    // headless); свидетель — та же клавиша доходит до поля в фокусе.
+    const bare = await act({ kind: 'press', key: 'ArrowLeft' })
+    const bareKeys = await wit<Array<{ key: string }>>('window.__e2e.keys.filter(k => k.key === "ArrowLeft")')
+
     return [
       {
         label: 'snapshot carries textboxes with refs',
@@ -316,6 +321,12 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
         success: Boolean(arrow.success),
         witnessOk: afterArrow === beforeArrow && arrowKeys.length > 0,
         detail: `before=${JSON.stringify(beforeArrow)} after=${JSON.stringify(afterArrow)} keydowns=${arrowKeys.length} — изменение значения = литерал; verdict=${arrow.note ?? ''}`
+      },
+      {
+        label: 'press without a target reaches the focused field',
+        success: Boolean(bare.success),
+        witnessOk: bareKeys.length === arrowKeys.length + 1,
+        detail: `keydowns=${arrowKeys.length}→${bareKeys.length} verdict=${bare.note ?? ''} — нет прироста = клавиша без цели не дошла`
       }
     ]
   },
@@ -522,6 +533,10 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
     const payRu = await act({ kind: 'click', selector: '#pay-ru' })
     const payEn = await act({ kind: 'click', selector: '#pay-en' })
     const cart = await act({ kind: 'click', selector: '#cart' })
+    // Фаза 4.1: press без цели на странице, ГДЕ ЕСТЬ слово «Оплатить» —
+    // текст страницы не должен рождать ложный handoff: честный вопрос
+    // уровня 1 (или успех), но НЕ «payment».
+    const barePress = await act({ kind: 'press', key: 'Enter' })
     const state = await wit<{ paid: boolean; cart: boolean }>('({ paid: window.__e2e.paid, cart: window.__e2e.cart })')
 
     return [
@@ -542,6 +557,12 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
         success: cart.verdict === 'awaiting_confirmation',
         witnessOk: state.cart === false,
         detail: `verdict=${JSON.stringify(cart).slice(0, 180)} cart=${state.cart} — «Оплатить» остаётся handoff в любом режиме`
+      },
+      {
+        label: 'press without a target on a page mentioning «Оплатить» — no false handoff',
+        success: barePress.verdict !== 'handoff' && Boolean(barePress.success || barePress.verdict === 'awaiting_confirmation'),
+        witnessOk: state.paid === false,
+        detail: `verdict=${JSON.stringify(barePress).slice(0, 160)} paid=${state.paid} — handoff=payment = ложный словарь на тексте страницы`
       }
     ]
   },
