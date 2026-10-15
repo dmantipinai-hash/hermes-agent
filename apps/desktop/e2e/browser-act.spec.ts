@@ -35,6 +35,8 @@ declare global {
       guestReady(timeoutMs?: number): Promise<boolean>
       setRailWidth(px: null | number): void
       setMode(mode: 'auto' | 'confirm', scope?: 'site' | 'task'): void
+      humanInput(event: { keyCode?: string; type: string }): boolean
+      handBack(): void
       railWidth(): number
     }
     hermesDesktop?: { zoom?: { setPercent?: (percent: number) => void } }
@@ -58,6 +60,7 @@ type FixtureName =
   | 'gov-form'
   | 'cart'
   | 'dialog'
+  | 'takeover'
 
 interface Cell {
   fixture: FixtureName
@@ -83,7 +86,8 @@ const ALL_FIXTURES: FixtureName[] = [
   'checkout',
   'gov-form',
   'cart',
-  'dialog'
+  'dialog',
+  'takeover'
 ]
 const ALL_ZOOMS = [80, 90, 100, 125]
 const ALL_WIDTHS = [360, 500, 1100]
@@ -149,7 +153,10 @@ const MUST_PASS = new Set<string>([
   'checkout@90%x500',
   'gov-form@90%x500',
   'cart@90%x500',
-  'dialog@90%x500'
+  'dialog@90%x500',
+  // Фаза 4.0 (D): ввод человека вне действия — вкладка у него, действия
+  // отказывают честно; handBack возвращает.
+  'takeover@90%x500'
 ])
 
 /** Пуст после фазы 2: дрейф-класс закрыт CDP-координатами. Оставлен как
@@ -189,6 +196,10 @@ type Scenario = (ctx: ScenarioContext) => Promise<ActionOutcome[]>
 interface ScenarioContext {
   act: (payload: Record<string, unknown>) => Promise<Record<string, unknown>>
   wit: <T = unknown>(expr: string) => Promise<T>
+  /** Фаза 4.0 (D): доверенный ввод человека (путь живого ввода, не CDP). */
+  humanInput: (event: { keyCode?: string; type: string }) => Promise<boolean>
+  /** Фаза 4.0 (D): вернуть руль агенту (тот же IPC, что кнопка «Вернуть»). */
+  handBack: () => void
 }
 
 const TYPE_TEXT = 'привет e2e 42'
@@ -617,6 +628,72 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
         detail: `retry=${JSON.stringify(retry).slice(0, 100)} afterRetry=${n1} afterSecond=${n2} — второй раз без вопроса`
       }
     ]
+  },
+
+  // ── фаза 4.0 (D): «Дима взял руль» ──────────────────────────────────────
+  // Зонд 15.10: sendInputEvent = путь живого ввода (input-event в main +
+  // isTrusted в странице), CDP-мышь агента — эхо только внутри действия.
+  async takeover({ act, wit, humanInput, handBack }) {
+    const out: ActionOutcome[] = []
+
+    // руль у агента — клик работает
+    const ok = await act({ kind: 'click', selector: '#b' })
+    const clicks0 = await wit<number>('window.__e2e.clicks')
+
+    out.push({
+      label: 'agent clicks while holding the wheel',
+      success: Boolean(ok.success),
+      witnessOk: clicks0 === 1,
+      detail: `clicks=${clicks0} verdict=${ok.note ?? ''}`
+    })
+
+    // человек нажал клавишу в госте (вне окна агентского ввода)
+    await humanInput({ type: 'keyDown', keyCode: 'x' })
+    await humanInput({ type: 'keyUp', keyCode: 'x' })
+
+    // свидетель: клавиша ДОСТАВЛЕНА как доверенный ввод (до вердикта)
+    let keys: Array<{ key: string; trusted: boolean }> = []
+    for (let i = 0; i < 20; i++) {
+      await new Promise(r => setTimeout(r, 100))
+      keys = await wit<Array<{ key: string; trusted: boolean }>>('window.__e2e.keys')
+      if (keys.some(k => k.key === 'x')) break
+    }
+
+    // дать main-слушателю догнать доставку (событие приходит тем же диспатчем)
+    await new Promise(r => setTimeout(r, 200))
+
+    // следующее действие агента — честный отказ, не исполнение
+    const blocked = await act({ kind: 'click', selector: '#b' })
+    const clicksBlocked = await wit<number>('window.__e2e.clicks')
+
+    out.push({
+      label: 'human keystroke lands as trusted input',
+      success: true,
+      witnessOk: keys.some(k => k.key === 'x' && k.trusted === true),
+      detail: `keys=${JSON.stringify(keys)} — нет x/trusted = ввод человека не доставлен, детект мимо`
+    })
+
+    out.push({
+      label: 'after takeover the agent honestly refuses',
+      success: blocked.verdict === 'failed' && String(blocked.error ?? '').includes('user took the wheel'),
+      witnessOk: clicksBlocked === clicks0 && ((blocked.events_since_last as Array<{ kind?: string }> | undefined) ?? []).some(e => e.kind === 'takeover'),
+      detail: `verdict=${JSON.stringify(blocked).slice(0, 200)} clicks=${clicksBlocked} (было ${clicks0})`
+    })
+
+    // «Вернуть» — руль обратно у агента, действия снова работают
+    handBack()
+    await new Promise(r => setTimeout(r, 100))
+    const resumed = await act({ kind: 'click', selector: '#b' })
+    const clicks2 = await wit<number>('window.__e2e.clicks')
+
+    out.push({
+      label: 'handBack returns the wheel to the agent',
+      success: Boolean(resumed.success),
+      witnessOk: clicks2 === clicks0 + 1,
+      detail: `verdict=${JSON.stringify(resumed).slice(0, 120)} clicks=${clicks2}`
+    })
+
+    return out
   }
 }
 
@@ -680,7 +757,9 @@ for (const cell of MATRIX) {
 
       const ctx: ScenarioContext = {
         act: payload => app.page.evaluate(p => window.__hermesE2E!.browserAct(p), payload),
-        wit: expr => app.page.evaluate(e => window.__hermesE2E!.guestEval(e), expr)
+        wit: expr => app.page.evaluate(e => window.__hermesE2E!.guestEval(e), expr),
+        humanInput: event => app.page.evaluate(ev => window.__hermesE2E!.humanInput(ev), event),
+        handBack: () => void app.page.evaluate(() => window.__hermesE2E!.handBack())
       }
 
       const outcomes = await SCENARIOS[cell.fixture](ctx)

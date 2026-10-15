@@ -585,3 +585,86 @@ test('crossHostWithLongQuery: чистая логика порога', async () 
   assertEq(crossHostWithLongQuery(tab, 'https://shop.test/c?q=' + 'a'.repeat(300)), false)
   assertEq(crossHostWithLongQuery({ events: [] }, 'https://evil.io/?q=' + 'a'.repeat(300)), false)
 })
+
+// ── фаза 4.0 (D): «Дима взял руль» ──────────────────────────────────────────
+// Зонд 15.10: CDP-мышь агента эхом проходит в input-event, CDP-клавиатура —
+// нет; живой ввод человека — виден. Детект = клик/клавиша ВНЕ работающего
+// действия.
+
+test('фаза 4.0 (D): клик человека вне действия — руль у него, действия отказывают', async () => {
+  const { core, guest } = harness()
+
+  // до вмешательства — действие работает
+  const ok = core.act({ actionId: 't0', payload: { kind: 'elements' } })
+  await tick()
+  core.actResult('t0', { success: true })
+  assertEq((await ok).verdict, 'done')
+
+  // человек кликнул в госте (вне окна агентского ввода)
+  guest.__fire('input-event', { type: 'mouseDown' })
+  assertEq(core.tabsSnapshot()[0]?.owner, 'user', 'вкладка перешла человеку')
+
+  // следующее действие — честный отказ с объяснением и событием takeover
+  const blocked = await core.act({ actionId: 't1', payload: { kind: 'elements' } })
+  assertEq(blocked.verdict, 'failed')
+  assertOk(String(blocked.error).includes('user took the wheel'), 'отказ называет причину')
+  assertEq(
+    (blocked.events_since_last as Array<{ kind?: string }>).some(e => e.kind === 'takeover'),
+    true,
+    'событие takeover доставлено ответом'
+  )
+
+  // клавиатура человека — тоже руль (сырой keyDown)
+  const { guest: g2, core: c2 } = harness()
+  g2.__fire('input-event', { type: 'rawKeyDown', key: 'x' })
+  const blocked2 = await c2.act({ actionId: 't2', payload: { kind: 'elements' } })
+  assertEq(blocked2.verdict, 'failed')
+  assertOk(String(blocked2.error).includes('user took the wheel'), 'клавиша тоже берёт руль')
+})
+
+test('фаза 4.0 (D): эхо CDP-мыши агента во время действия НЕ берёт руль', async () => {
+  const { core, guest } = harness()
+
+  // действие в полёте — mouseDown-эхо собственного диспатча агента глотается
+  const running = core.act({ actionId: 't10', payload: { kind: 'elements' } })
+  await tick()
+  guest.__fire('input-event', { type: 'mouseDown' })
+  core.actResult('t10', { success: true })
+  assertEq((await running).verdict, 'done')
+  assertEq(core.tabsSnapshot()[0]?.owner, 'agent', 'эхо внутри действия — не вмешательство')
+
+  // и после действия агент продолжает работать
+  const next = core.act({ actionId: 't11', payload: { kind: 'elements' } })
+  await tick()
+  core.actResult('t11', { success: true })
+  assertEq((await next).verdict, 'done')
+})
+
+test('фаза 4.0 (D): mouseMove и прокрутка — не руль', async () => {
+  const { core, guest } = harness()
+
+  guest.__fire('input-event', { type: 'mouseMove' })
+  guest.__fire('input-event', { type: 'mouseWheel' })
+  guest.__fire('input-event', { type: 'mouseUp' })
+  assertEq(core.tabsSnapshot()[0]?.owner, 'agent', 'наведение/скролл/отпускание — не вмешательство')
+
+  const fine = core.act({ actionId: 't20', payload: { kind: 'elements' } })
+  await tick()
+  core.actResult('t20', { success: true })
+  assertEq((await fine).verdict, 'done')
+})
+
+test('фаза 4.0 (D): setOwner(agent) возвращает руль агенту', async () => {
+  const { core, guest } = harness()
+
+  guest.__fire('input-event', { type: 'mouseDown' })
+  const blocked = await core.act({ actionId: 't30', payload: { kind: 'elements' } })
+  assertEq(blocked.verdict, 'failed')
+
+  // «Вернуть» (кнопка 5.2 / e2e-хук) — существующий механизм владельца
+  core.setOwner('url:browser', 'agent')
+  const resumed = core.act({ actionId: 't31', payload: { kind: 'elements' } })
+  await tick()
+  core.actResult('t31', { success: true })
+  assertEq((await resumed).verdict, 'done')
+})

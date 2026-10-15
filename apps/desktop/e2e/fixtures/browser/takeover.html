@@ -1,0 +1,30 @@
+<!doctype html>
+<!-- Фаза 4.0, D («Дима взял руль»): доверенный ввод человека вне окна
+     агентского ввода. Клавиша человека (sendInputEvent — путь живого ввода)
+     обязана: попасть в страницу как isTrusted-событие (свидетель keys) и
+     перевести вкладку человеку — следующее действие агента честно отказывает
+     «user took the wheel». handBack возвращает руль. -->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { font: 14px monospace; padding: 24px; }
+  button { font: 18px monospace; display: block; margin: 14px 0; }
+</style>
+</head>
+<body>
+<h3>takeover fixture</h3>
+<input id="f" style="font: 18px monospace">
+<button id="b" onclick="window.__e2e.clicks++">кнопка</button>
+<div id="state">кликов нет</div>
+<script>
+  window.__e2e = { keys: [], clicks: 0 };
+  document.addEventListener('keydown', function (e) {
+    window.__e2e.keys.push({ key: e.key, trusted: e.isTrusted === true });
+  }, true);
+  document.addEventListener('click', function () {
+    document.getElementById('state').textContent = 'кликов: ' + window.__e2e.clicks;
+  }, true);
+</script>
+</body>
+</html>
