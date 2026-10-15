@@ -14,11 +14,14 @@ import {
   type AxSnapshotDeps
 } from './browser-host-snapshot'
 
-/** Живой сэмпл agent-browser (file:///tmp/ax-demo.html) — эталон формата. */
+/** Живой сэмпл agent-browser (file:///tmp/ax-demo.html) — эталон формата.
+ *  Роли — СТРОЧНЫЕ строки, как их даёт getFullAXTree на Electron 40
+ *  (зонд 15.10: textbox/searchbox/combobox/checkbox; RootWebArea — с
+ *  заглавной). camelCase-алиасы картятся тоже — тест ниже. */
 const LIVE_TREE: AxNode[] = [
   {
     nodeId: 'root',
-    role: { value: 'rootWebArea' },
+    role: { value: 'RootWebArea' },
     name: { value: 'Demo' },
     childIds: ['h', 'inp', 'btn', 'lnk', 'sel', 'lbl']
   },
@@ -34,7 +37,7 @@ const LIVE_TREE: AxNode[] = [
     nodeId: 'inp',
     parentId: 'root',
     backendDOMNodeId: 102,
-    role: { value: 'textField' },
+    role: { value: 'textbox' },
     name: { value: 'Search' }
   },
   {
@@ -55,7 +58,7 @@ const LIVE_TREE: AxNode[] = [
     nodeId: 'sel',
     parentId: 'root',
     backendDOMNodeId: 105,
-    role: { value: 'comboBox' },
+    role: { value: 'combobox' },
     value: { value: 'a' },
     properties: [{ name: 'expanded', value: { value: false } }],
     childIds: ['popup']
@@ -63,7 +66,7 @@ const LIVE_TREE: AxNode[] = [
   {
     nodeId: 'popup',
     parentId: 'sel',
-    role: { value: 'menuListPopup' },
+    role: { value: 'MenuListPopup' },
     childIds: ['opt']
   },
   {
@@ -78,7 +81,7 @@ const LIVE_TREE: AxNode[] = [
     nodeId: 'lbl',
     parentId: 'root',
     backendDOMNodeId: 107,
-    role: { value: 'checkBox' },
+    role: { value: 'checkbox' },
     name: { value: 'Check me' },
     properties: [{ name: 'checked', value: { value: false } }]
   }
@@ -125,8 +128,35 @@ test('planAxSnapshot: дословный формат живого сэмпла 
   expect(plan.truncated).toBe(0)
 })
 
-test('planAxSnapshot: пустые поддеревья вырезаны, интересное оставлено с гнездом', () => {
+test('planAxSnapshot: поля ввода получают рефы — живые строчные роли Electron 40', () => {
+  // Блокер приёмки Локи фазы 3: карта ролей была camelCase, а реальный
+  // getFullAXTree даёт строчные (textbox/searchbox/combobox/checkbox/
+  // radio/menuitem/spinbutton — зонд 15.10) → ВСЕ поля ввода вырезались
+  // из снимка, ввод по рефу был невыполним. Пиним оба написания.
   const tree: AxNode[] = [
+    { nodeId: 'root', role: { value: 'RootWebArea' }, childIds: ['a', 'b', 'c', 'd'] },
+    { nodeId: 'a', parentId: 'root', backendDOMNodeId: 1, role: { value: 'textbox' }, name: { value: 'Q' } },
+    { nodeId: 'b', parentId: 'root', backendDOMNodeId: 2, role: { value: 'searchbox' } },
+    { nodeId: 'c', parentId: 'root', backendDOMNodeId: 3, role: { value: 'checkbox' } },
+    { nodeId: 'd', parentId: 'root', backendDOMNodeId: 4, role: { value: 'radio' } }
+  ]
+
+  const plan = planAxSnapshot(tree)
+
+  expect(plan.snapshot).toBe(
+    ['- textbox "Q" [ref=e1]', '- searchbox [ref=e2]', '- checkbox [ref=e3]', '- radio [ref=e4]'].join('\n')
+  )
+
+  // camelCase-алиасы (другая сериализация Chromium) картятся в те же ARIA-имена
+  const camel: AxNode[] = [
+    { nodeId: 'root', role: { value: 'rootWebArea' }, childIds: ['a'] },
+    { nodeId: 'a', parentId: 'root', backendDOMNodeId: 1, role: { value: 'textField' }, name: { value: 'Q' } }
+  ]
+
+  expect(planAxSnapshot(camel).snapshot).toBe('- textbox "Q" [ref=e1]')
+})
+
+test('planAxSnapshot: пустые поддеревья вырезаны, интересное оставлено с гнездом', () => {  const tree: AxNode[] = [
     { nodeId: 'root', role: { value: 'rootWebArea' }, childIds: ['noise', 'docs'] },
     { nodeId: 'noise', parentId: 'root', role: { value: 'genericContainer' }, childIds: ['txt'] },
     { nodeId: 'txt', parentId: 'noise', role: { value: 'staticText' }, name: { value: 'декор' } },
