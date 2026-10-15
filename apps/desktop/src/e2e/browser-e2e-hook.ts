@@ -26,6 +26,11 @@ const BROWSER_PANE_ID = 'preview-tile:url:browser'
 /** Minimal shape of the <webview> element this hook touches. */
 interface WebviewLike extends HTMLElement {
   executeJavaScript(code: string): Promise<unknown>
+  /** Зонд 15.10 (ax-takeover-probe): sendInputEvent идёт тем же путём, что
+   *  живой ввод человека, — main видит его в input-event, страница — как
+   *  isTrusted-событие. В отличие от CDP-мыши агента (которая эхом тоже
+   *  проходит в input-event) — это и есть канал «Дима взял руль». */
+  sendInputEvent(event: Record<string, unknown>): boolean
 }
 
 /** The payload shape preview-act accepts (verb + target + modifiers). */
@@ -47,6 +52,11 @@ export interface HermesE2EHook {
   setRailWidth(px: null | number): void
   /** Фаза 4.0: режим подтверждений вкладки браузера (тот же IPC, что UI). */
   setMode(mode: 'auto' | 'confirm', scope?: 'site' | 'task'): void
+  /** Фаза 4.0 (D): доверенный ввод человека в гостя — клик/клавиша тем же
+   *  путём, что живой ввод (не CDP агента). */
+  humanInput(event: { keyCode?: string; type: string }): boolean
+  /** Фаза 4.0 (D): вернуть руль агенту — тот же IPC, что кнопка «Вернуть». */
+  handBack(): void
   /** The webview element's current rendered width, in host CSS px. */
   railWidth(): number
 }
@@ -129,6 +139,20 @@ export function installBrowserE2EHook(target: Window = window): void {
 
     setMode(mode, scope) {
       void target.hermesDesktop?.browserHost?.setMode({ mode, scope, tabId: 'url:browser' })
+    },
+
+    humanInput(event) {
+      const wv = activeWebview()
+
+      if (!wv) {
+        return false
+      }
+
+      return wv.sendInputEvent(event)
+    },
+
+    handBack() {
+      void target.hermesDesktop?.browserHost?.setOwner({ owner: 'agent', tabId: 'url:browser' })
     },
 
     setRailWidth(px) {

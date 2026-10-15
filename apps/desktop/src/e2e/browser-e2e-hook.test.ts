@@ -26,7 +26,7 @@ describe('browser-e2e-hook', () => {
 
     expect(window.__hermesE2E).toBe(first)
 
-    for (const verb of ['openUrl', 'browserAct', 'guestEval', 'guestReady', 'setRailWidth', 'railWidth']) {
+    for (const verb of ['openUrl', 'browserAct', 'guestEval', 'guestReady', 'setMode', 'humanInput', 'handBack', 'setRailWidth', 'railWidth']) {
       expect(typeof (window.__hermesE2E as unknown as Record<string, unknown>)[verb], verb).toBe('function')
     }
   })

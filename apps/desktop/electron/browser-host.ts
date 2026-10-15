@@ -27,7 +27,7 @@ import { type SiteMode } from './browser-host-site-modes'
 /** One normalized browser event (§2.6), as actions and future listeners see it. */
 export interface BrowserHostEvent {
   seq: number
-  kind: 'crash' | 'detach' | 'dialog' | 'nav' | 'popup'
+  kind: 'crash' | 'detach' | 'dialog' | 'nav' | 'popup' | 'takeover'
   at: number
   /** Для dialog — текст сообщения; для nav/popup — URL. */
   message?: string
@@ -145,6 +145,16 @@ interface GuestTab {
 type EmitEvents = (tab: GuestTab, kind: BrowserHostEvent['kind'], url?: string) => void
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+
+/** Фаза 4.0 (D, «Дима взял руль»): типы input-event, означающие осознанный
+ *  ввод человека — клик или нажатие клавиши. Зонд 15.10 (ax-takeover-probe):
+ *  CDP-МЫШЬ агента проходит в wc.on('input-event') тем же типом mouseDown,
+ *  CDP-клавиатура (dispatchKeyEvent/insertText) — не видна вовсе; живой ввод
+ *  человека и webview.sendInputEvent — видны. Отсюда детект: событие ВНЕ
+ *  работающего действия (tab.running === null) человеком и является — свой
+ *  ввод main знает точно, он его и диспатчит. mouseMove/mouseUp/mouseWheel
+ *  НЕ считаются: наведение и прокрутка при чтении — не руль. */
+const TAKEOVER_INPUT_TYPES = new Set(['mouseDown', 'rawKeyDown', 'keyDown', 'char'])
 
 export class BrowserHostCore {
   private readonly tabs = new Map<string, GuestTab>()
@@ -389,7 +399,12 @@ export class BrowserHostCore {
     if (tab.owner !== 'agent') {
       return this.wrapLegacy(this.collectEvents(tab), actionId, tab, {
         verdict: 'failed',
-        error: 'paused by user'
+        // Фаза 4.0 (D): takeover-отказ обязан объяснять, ЧТО случилось —
+        // событие 'takeover' в events_since_last приходит этим же ответом.
+        error:
+          tab.owner === 'user'
+            ? 'user took the wheel — the user is driving this tab; stop acting in it and tell them how to hand it back'
+            : 'paused by user'
       })
     }
 
@@ -803,6 +818,42 @@ export class BrowserHostCore {
     tab.wc.on('did-navigate', onNav)
     tab.wc.on('render-process-gone', onCrash)
     tab.wc.on('destroyed', onDestroyed)
+
+    // Фаза 4.0 (D): доверенный ввод человека вне окна агентского ввода.
+    // Клик/клавиша в госте, когда НИ ОДНО действие агента не работает —
+    // человек взял руль: вкладка переходит ему, следующее действие агента
+    // получает честный отказ «user took the wheel» + событие takeover.
+    // Свою CDP-мышь не путаем с человеком: её эхо приходит только пока
+    // tab.running (см. TAKEOVER_INPUT_TYPES выше).
+    tab.wc.on('input-event', (...args: unknown[]) => {
+      const input = args[1] as { type?: unknown } | undefined
+
+      if (!input || !TAKEOVER_INPUT_TYPES.has(String(input.type))) {
+        return
+      }
+
+      // Окно агентского ввода: любое действие в полёте — ввод может быть
+      // эхом нашего же CDP-диспатча. Человек в этот момент неотличим — и это
+      // честно: кликать одновременно с агентом и есть двоевластие.
+      if (tab.running) {
+        return
+      }
+
+      if (tab.owner !== 'user') {
+        tab.owner = 'user'
+        tab.eventSeq += 1
+        tab.events.push({
+          seq: tab.eventSeq,
+          kind: 'takeover',
+          at: this.deps.now(),
+          message: 'trusted user input outside an agent action — the user is driving this tab'
+        })
+
+        if (tab.events.length > EVENT_RING) {
+          tab.events.splice(0, tab.events.length - EVENT_RING)
+        }
+      }
+    })
 
     // §2.6, одна вкладка: window.open / target=_blank не должны теряться
     // молча — webview их блокирует без обработчика, и карточки товаров
