@@ -16,20 +16,35 @@
 
 import { useState } from 'react'
 
+import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { CopyButton } from '@/components/ui/copy-button'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger
+} from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
 import { PaneStripGlyph } from '@/components/ui/pane-tab'
 import { useI18n } from '@/i18n'
+
+import { type BrowserGuardMode } from './browser-guard-mode'
 
 interface PreviewBrowserBarProps {
   canGoBack: boolean
   canGoForward: boolean
   consoleOpen: boolean
   devToolsOpen: boolean
+  /** Фаза 4.0: эффективный режим 🛡/⚡ (зеркало main); null — вкладки нет. */
+  guardMode: BrowserGuardMode | null
   loading: boolean
   onBack: () => void
   onForward: () => void
+  onGuardMode: (mode: 'auto' | 'confirm', scope: 'site' | 'task') => void
   onNavigate: (url: string) => void
   onOpenExternal: () => void
   onReload: () => void
@@ -90,9 +105,11 @@ export function PreviewBrowserBar({
   canGoForward,
   consoleOpen,
   devToolsOpen,
+  guardMode,
   loading,
   onBack,
   onForward,
+  onGuardMode,
   onNavigate,
   onOpenExternal,
   onReload,
@@ -180,6 +197,10 @@ export function PreviewBrowserBar({
           text={url}
         />
       </div>
+      {/* Фаза 4.0: рулевой режим агента на этой вкладке. Меняет только
+          человек — агенту метод недоступен (main); галочка показывает, откуда
+          режим пришёл («на задачу» / «всегда для сайта» / дефолт = 🛡). */}
+      <GuardModeButton guardMode={guardMode} onGuardMode={onGuardMode} />
       <PaneStripGlyph
         icon={<Codicon name="link-external" size="0.8125rem" />}
         label={t.preview.openInBrowser}
@@ -198,5 +219,61 @@ export function PreviewBrowserBar({
         onSelect={onToggleDevTools}
       />
     </div>
+  )
+}
+
+interface GuardModeButtonProps {
+  guardMode: BrowserGuardMode | null
+  onGuardMode: (mode: 'auto' | 'confirm', scope: 'site' | 'task') => void
+}
+
+/** Кнопка 🛡/⚡ адресной строки: рулевой режим агента на вкладке браузера.
+ *  Дефолт (scope 'default', записи нет) неотличим по поведению от «🛡 на
+ *  задачу» — поэтому и галочка у него там; запись сайта видна отдельно. */
+function GuardModeButton({ guardMode, onGuardMode }: GuardModeButtonProps) {
+  const { t } = useI18n()
+  const copy = t.preview.web
+  const auto = guardMode?.mode === 'auto'
+  // 'default' → 'confirm:task': записи сайта нет, поведение идентично.
+  const active =
+    guardMode === null ? 'confirm:task' : `${guardMode.mode}:${guardMode.scope === 'default' ? 'task' : guardMode.scope}`
+
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        {/* Без Tip: asChild-цепочка Radix требует прямой DOM-элемент, тултип
+            внутри триггера глушит события (прецедент — kebab session-actions).
+            Режим читается глифом, полное имя — aria-label. */}
+        <Button
+          aria-label={auto ? copy.guardAutoTitle : copy.guardAskTitle}
+          className={
+            auto ? 'self-center bg-transparent opacity-100' : 'self-center bg-transparent opacity-60 hover:opacity-100'
+          }
+          size="icon-xs"
+          type="button"
+          variant="ghost"
+        >
+          <span className="text-[0.8125rem] leading-none">{auto ? '⚡' : '🛡'}</span>
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end">
+        <DropdownMenuLabel>{copy.guardMode}</DropdownMenuLabel>
+        <DropdownMenuRadioGroup value={active}>
+          <DropdownMenuRadioItem onSelect={() => onGuardMode('confirm', 'task')} value="confirm:task">
+            {copy.guardAskTask}
+          </DropdownMenuRadioItem>
+          <DropdownMenuRadioItem onSelect={() => onGuardMode('confirm', 'site')} value="confirm:site">
+            {copy.guardAskSite}
+          </DropdownMenuRadioItem>
+          <DropdownMenuSeparator />
+          <DropdownMenuRadioItem onSelect={() => onGuardMode('auto', 'task')} value="auto:task">
+            {copy.guardAutoTask}
+          </DropdownMenuRadioItem>
+          <DropdownMenuRadioItem onSelect={() => onGuardMode('auto', 'site')} value="auto:site">
+            {copy.guardAutoSite}
+          </DropdownMenuRadioItem>
+        </DropdownMenuRadioGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
   )
 }

@@ -15,6 +15,7 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
     actResult: payload => ipcRenderer.invoke('hermes:browser-host:act-result', payload),
     setOwner: payload => ipcRenderer.invoke('hermes:browser-host:set-owner', payload),
     setMode: payload => ipcRenderer.invoke('hermes:browser-host:set-mode', payload),
+    getMode: tabId => ipcRenderer.invoke('hermes:browser-host:get-mode', tabId),
     onExecute: callback => {
       const listener = (_event, request) => callback(request)
       ipcRenderer.on('hermes:browser-host:execute', listener)

@@ -29,6 +29,7 @@ declare global {
         actResult: (payload: { actionId: string; error?: string; result?: Record<string, unknown> | null }) => Promise<{ ok: boolean }>
         setOwner: (payload: { owner: 'agent' | 'paused' | 'user'; tabId: string }) => Promise<{ ok: boolean }>
         setMode: (payload: { mode: 'auto' | 'confirm'; scope?: 'site' | 'task'; tabId: string }) => Promise<{ error?: string; ok: boolean }>
+        getMode: (tabId: string) => Promise<{ mode: 'auto' | 'confirm'; scope: 'default' | 'site' | 'task' } | undefined>
         onExecute: (
           callback: (request: { actionId: string; payload: Record<string, unknown> }) => void
         ) => () => void

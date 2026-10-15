@@ -161,5 +161,14 @@ export function registerBrowserHostIpc(): BrowserHostCore {
     }
   )
 
+  // Фаза 4.0: чтение эффективного режима для кнопки 🛡/⚡ (галочка меню).
+  ipcMain.handle('hermes:browser-host:get-mode', (_event, tabId: unknown) => {
+    if (typeof tabId !== 'string') {
+      return undefined
+    }
+
+    return core.getMode(tabId)
+  })
+
   return core
 }

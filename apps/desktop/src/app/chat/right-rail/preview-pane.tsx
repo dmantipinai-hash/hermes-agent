@@ -22,6 +22,7 @@ import { $previewServerRestart, failPreviewServerRestart, type PreviewTarget } f
 
 import { ArtifactPreview } from './preview-artifact'
 import { PreviewBrowserBar } from './preview-browser-bar'
+import { $browserGuardMode, refreshBrowserGuardMode, setBrowserGuardMode } from './browser-guard-mode'
 import {
   clampConsoleHeight,
   compactUrl,
@@ -210,6 +211,7 @@ export function PreviewPane({ embedded = false, onRestartServer, reloadRequest =
   const previewContentRef = useRef<HTMLDivElement | null>(null)
   const webviewRef = useRef<PreviewWebview | null>(null)
   const previewServerRestart = useStore($previewServerRestart)
+  const guardMode = useStore($browserGuardMode)
   const consoleHeight = useStore(consoleState.$height)
   const consoleOpen = useStore(consoleState.$open)
   const [currentUrl, setCurrentUrl] = useState(target.url)
@@ -234,6 +236,15 @@ export function PreviewPane({ embedded = false, onRestartServer, reloadRequest =
     () => (isRemoteHtml ? remoteHtmlPreviewDocument(target.dataUrl!) : null),
     [isRemoteHtml, target.dataUrl]
   )
+
+  // Фаза 4.0: зеркало рулевого режима 🛡/⚡ вкладки браузера. Перечитываем на
+  // подъёме панели и на смене адреса — режим сайта привязан к хосту, и навигация
+  // меняет эффективный ответ. Режим переключает только человек (кнопка в баре).
+  useEffect(() => {
+    if (isWebPreview && !isRemoteHtml) {
+      void refreshBrowserGuardMode()
+    }
+  }, [isWebPreview, isRemoteHtml, currentUrl])
 
   const currentLabel = compactUrl(currentUrl)
 
@@ -1007,9 +1018,11 @@ export function PreviewPane({ embedded = false, onRestartServer, reloadRequest =
             canGoForward={history.forward}
             consoleOpen={consoleOpen}
             devToolsOpen={devtoolsOpen}
+            guardMode={guardMode}
             loading={loading}
             onBack={goBack}
             onForward={goForward}
+            onGuardMode={(mode, scope) => void setBrowserGuardMode(mode, scope)}
             onNavigate={navigateTo}
             onOpenExternal={() => void window.hermesDesktop?.openExternal(currentUrl)}
             onReload={reloadPreview}
@@ -1020,7 +1033,12 @@ export function PreviewPane({ embedded = false, onRestartServer, reloadRequest =
         )}
 
         <div
-          className="pointer-events-auto relative min-h-0 flex-1 overflow-hidden bg-transparent"
+          className={cn(
+            'pointer-events-auto relative min-h-0 flex-1 overflow-hidden bg-transparent',
+            // Фаза 4.0: в ⚡ рамка вкладки подсвечена — режим, в котором агент
+            // действует без вопросов, должен быть виден краем глаза (ТЗ §3).
+            guardMode?.mode === 'auto' && 'ring-1 ring-amber-500/60 ring-inset'
+          )}
           ref={previewContentRef}
         >
           <div

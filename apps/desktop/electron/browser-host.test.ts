@@ -654,6 +654,39 @@ test('фаза 4.0 (D): mouseMove и прокрутка — не руль', asyn
   assertEq((await fine).verdict, 'done')
 })
 
+test('фаза 4.0: getMode — эффективный режим для кнопки 🛡/⚡', async () => {
+  const siteModes: Record<string, 'auto' | 'confirm'> = {}
+  const guest = fakeGuest(11, 7)
+  const core = new BrowserHostCore(
+    makeDeps({
+      webContentsFromId: id => (id === 11 ? guest : undefined),
+      loadSiteModes: () => siteModes,
+      saveSiteMode: (host, mode) => {
+        siteModes[host] = mode
+      }
+    })
+  )
+  core.register({ tabId: 'url:browser', webContentsId: 11 }, 7)
+  guest.__fire('did-navigate', 'https://shop.test/cart')
+
+  // дефолт: 🛡, ни задачи, ни записи сайта
+  assertEq(core.getMode('url:browser'), { mode: 'confirm', scope: 'default' })
+
+  // «всегда для сайта» — живёт в карте, видна в scope
+  core.setMode('url:browser', 'auto', 'site')
+  assertEq(core.getMode('url:browser'), { mode: 'auto', scope: 'site' })
+
+  // явное «на задачу» сильнее карты сайтов
+  core.setMode('url:browser', 'auto', 'task')
+  assertEq(core.getMode('url:browser'), { mode: 'auto', scope: 'task' })
+
+  // confirm/task — СБРОС явного режима (семантика A2): снова карта сайта
+  core.setMode('url:browser', 'confirm', 'task')
+  assertEq(core.getMode('url:browser'), { mode: 'auto', scope: 'site' })
+
+  assertEq(core.getMode('no-such-tab'), undefined)
+})
+
 test('фаза 4.0 (D): setOwner(agent) возвращает руль агенту', async () => {
   const { core, guest } = harness()
 
