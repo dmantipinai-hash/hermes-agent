@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""desktop-pane backend for the browser_* verbs (фаза 4.1 — слияние тулов).
+
+Один браузер у агента (план v1, проблема №9): в desktop-сессии, где живёт
+мост к панели (``preview.act.request`` — тот же транспорт v2 BrowserHost,
+что был у ``drive_preview``), глаголы ``browser_*`` исполняются в панели
+приложения; вне десктопа — прежние backend'ы (agent-browser CLI / облака)
+без изменений. Этот модуль — резолвер backend'а и адаптер контрактов:
+v2-ответ (verdict/path/events_since_last) переводится в форму browser_*,
+не теряя вердиктов 4.0 (handoff / awaiting_confirmation приходят модели
+как есть — success=False + reason/note).
+
+Правила резолва (ТЗ «коррекция курса» 15.10 + план слияния):
+
+- мост есть → navigate идёт в панель (auto); моста нет → headless. Кроны
+  и чужие профили моста не имеют по построению — их агенты собираются без
+  desktop-колбэков (``cron/scheduler.py`` строит AIAgent напрямую), так
+  что отдельной проверки не нужно.
+- ``backend='pane'|'headless'`` на browser_navigate залипает на задачу:
+  явное слово агента/человека сильнее авто-детекта. Явный 'pane' без
+  моста — честный отказ, НЕ тихий headless-фолбэк: молчаливое раздвоение
+  браузера — тот самый баг, который фаза чинит.
+- глаголы после navigate следуют липкому выбору задачи: пока задача не
+  navigated в панель, click/snapshot идут прежним путём (совместимость).
+
+Мост — блокирующий колбэк (45 c budget в tui_gateway), как у
+drive_preview: тот же контракт, тот же actionId-паттерн идемпотентности.
+"""
+
+import json
+import logging
+import time
+import uuid
+from typing import Any, Callable, Dict, Optional
+
+from tools import desktop_ui
+
+logger = logging.getLogger(__name__)
+
+# Липкий выбор backend'а на задачу: task_id -> 'pane' | 'headless'.
+# Ставит browser_navigate (явный параметр или авто-детект моста).
+_BACKEND_BY_TASK: Dict[str, str] = {}
+
+VALID_BACKENDS = ("auto", "pane", "headless")
+
+# Сколько ждать, что панель поднимет страницу (e2e ждёт guestReady до 20 c;
+# запас на холодный старт вебвью). Поллинг инвентарём — тем же мостом.
+NAV_PANE_TIMEOUT_S = 30.0
+NAV_POLL_INTERVAL_S = 1.2
+
+# Ответы, означающие «панель ещё едет» (регистрация гостя / холодный старт) —
+# навигация поллит до таймаута; всё остальное (handoff, takeover, диалог)
+# терминально и возвращается сразу.
+_RETRYABLE_PANE_ERRORS = ("no preview tab", "preview tab is not open", "timed out")
+
+
+def _pane_answer_retryable(answer: Dict[str, Any]) -> bool:
+    verdict = answer.get("verdict")
+    if verdict in ("done", "handoff", "awaiting_confirmation"):
+        return False
+    error = str(answer.get("error") or "")
+    if verdict == "failed" and not any(marker in error for marker in _RETRYABLE_PANE_ERRORS):
+        return False
+    return True
+
+
+def normalize_backend(value: Optional[str]) -> Optional[str]:
+    """'pane'/'headless'/'auto' → каноничное значение; мусор → None."""
+    if not isinstance(value, str):
+        return None
+    backed = value.strip().lower()
+    return backed if backed in VALID_BACKENDS else None
+
+
+def resolve_navigate_backend(
+    task_id: str, bridge: Optional[Callable], override: Optional[str] = None
+) -> str:
+    """Выбор backend'а для browser_navigate + залипание на задачу.
+
+    Порядок силы: явный override > липкий выбор задачи > авто (мост жив →
+    pane). Возвращает 'pane' | 'headless' и ЗАПОМИНАЕТ выбор — остальные
+    глаголы задачи следуют ему.
+    """
+    effective_override = normalize_backend(override)
+
+    if effective_override == "pane":
+        backend = "pane"
+    elif effective_override == "headless":
+        backend = "headless"
+    else:
+        backend = _BACKEND_BY_TASK.get(task_id) or ("pane" if bridge else "headless")
+
+    _BACKEND_BY_TASK[task_id] = backend
+    return backend
+
+
+def pane_selected(task_id: str, bridge: Optional[Callable]) -> bool:
+    """Идёт ли задача в панель СЕЙЧАС (для глаголов после navigate).
+
+    Липкий выбор должен ещё и иметь живой мост: мост исчез (окно закрыли)
+    — честный отказ ниже, а не молчаливый уход в CLI.
+    """
+    return bool(bridge) and _BACKEND_BY_TASK.get(task_id) == "pane"
+
+
+def _pane_error(message: str, **extra: Any) -> str:
+    return json.dumps({"success": False, "backend": "desktop-pane", "error": message, **extra}, ensure_ascii=False)
+
+
+def pane_act(action: str, bridge: Callable, **fields: Any) -> Dict[str, Any]:
+    """Один глагол в панель через мост; ответ v2 — dict'ом.
+
+    Бюджет и очередь — в main (BrowserHost); здесь только payload. Ключи
+    поля — контракт рендерерного реле (gateway-event.ts): action/ref/
+    selector/text/key/submit/to/amount/max/confirmed/engine.
+    """
+    payload: Dict[str, Any] = {"actionId": f"pane_{uuid.uuid4().hex[:12]}", "action": action}
+    payload.update({k: v for k, v in fields.items() if v is not None})
+
+    try:
+        raw = bridge(payload)
+    except Exception as exc:  # мост кинул — значит окно отвечать не может
+        logger.debug("pane_act: bridge threw for %s: %s", action, exc)
+        return {"success": False, "backend": "desktop-pane", "error": f"desktop bridge failed: {exc}"}
+
+    if not raw:
+        return {
+            "success": False,
+            "backend": "desktop-pane",
+            "error": "The desktop pane did not answer in time — the window may be busy or closed.",
+        }
+
+    if isinstance(raw, dict):
+        return raw
+
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return {"success": False, "backend": "desktop-pane", "error": f"unexpected pane answer: {str(raw)[:200]}"}
+
+    return parsed if isinstance(parsed, dict) else {"success": False, "backend": "desktop-pane", "error": str(parsed)[:200]}
+
+
+def pane_navigate(url: str, bridge: Callable, label: str = "") -> str:
+    """browser_navigate на desktop-бэкенде: открыть страницу в панели.
+
+    Панель открывает ``preview.open`` (тот же механизм, что open_preview —
+    единый реестр вкладок), затем инвентарь опрашивает до готовности:
+    ответ содержит url/title/snapshot в контракте browser_navigate.
+    """
+    if not desktop_ui.available():
+        return _pane_error(
+            "backend 'pane' was chosen, but this session has no desktop pane "
+            "(open the Hermes desktop app or use backend='headless')."
+        )
+
+    try:
+        emitted = desktop_ui.emit("preview.open", {"url": url, "label": label})
+    except Exception as exc:
+        return _pane_error(f"failed to open the preview pane: {exc}")
+
+    if not emitted:
+        return _pane_error("the desktop pane did not accept the page.")
+
+    deadline = time.monotonic() + NAV_PANE_TIMEOUT_S
+    last: Dict[str, Any] = {}
+    terminal: Optional[Dict[str, Any]] = None
+
+    while time.monotonic() < deadline:
+        answer = pane_act("elements", bridge)
+        last = answer
+
+        if answer.get("success") or answer.get("verdict") == "done":
+            return json.dumps(_adapt_snapshot_like(answer), ensure_ascii=False)
+
+        if not _pane_answer_retryable(answer):
+            # handoff / takeover / диалог — приговор 4.0, ждать смысла нет.
+            terminal = answer
+            break
+
+        time.sleep(NAV_POLL_INTERVAL_S)
+
+    if terminal is not None:
+        adapted = _adapt_action(terminal)
+        adapted.setdefault("url", url)
+        return json.dumps(adapted, ensure_ascii=False)
+
+    return _pane_error(
+        "the pane did not finish loading the page in time",
+        detail=str(last.get("error") or last.get("note") or "")[:200],
+    )
+
+
+def _snapshot_payload(answer: Dict[str, Any]) -> Dict[str, Any]:
+    result = answer.get("result") if isinstance(answer.get("result"), dict) else {}
+    return result
+
+
+def _adapt_snapshot_like(answer: Dict[str, Any]) -> Dict[str, Any]:
+    """elements-ответ v2 → форма browser_navigate / browser_snapshot."""
+    result = _snapshot_payload(answer)
+    snapshot = result.get("snapshot") or answer.get("snapshot") or ""
+    elements = result.get("elements") or []
+    response: Dict[str, Any] = {
+        "success": True,
+        "backend": "desktop-pane",
+        "url": result.get("url") or answer.get("url"),
+        "title": result.get("title") or answer.get("title"),
+        "snapshot": snapshot,
+        "element_count": len(elements) if isinstance(elements, list) else 0,
+    }
+
+    if result.get("note") or answer.get("note"):
+        response["note"] = result.get("note") or answer.get("note")
+    if result.get("truncated"):
+        response["truncated"] = result["truncated"]
+
+    return response
+
+
+def _adapt_action(answer: Dict[str, Any]) -> Dict[str, Any]:
+    """Глагольный ответ v2 → форма browser_* (dict; звонящий серализует).
+
+    Вердикты 4.0 едут без потерь: handoff/awaiting_confirmation —
+    success=False + verdict/reason/note (модель читает их и действует по
+    ТЗ); uncertain — success=False с тем же вердиктом.
+    """
+    verdict = answer.get("verdict", "failed")
+    response: Dict[str, Any] = {
+        "success": verdict == "done",
+        "backend": "desktop-pane",
+        "verdict": verdict,
+    }
+
+    for key in ("url", "title", "snapshot", "truncated", "element_count"):
+        if answer.get(key) is not None:
+            response[key] = answer[key]
+
+    result = _snapshot_payload(answer)
+
+    for key in ("url", "title", "snapshot", "truncated", "note"):
+        if result.get(key) is not None and key not in response:
+            response[key] = result[key]
+
+    if result.get("elements") is not None:
+        response["element_count"] = len(result["elements"])
+
+    for key in ("acted", "note", "reason", "error"):
+        if answer.get(key) is not None:
+            response[key] = answer[key]
+
+    events = answer.get("events_since_last")
+
+    if events:
+        response["events"] = events
+
+    return response
+
+
+def pane_snapshot(bridge: Callable, full: bool = False) -> str:
+    """browser_snapshot → инвентарь панели (AX-снимок в том же формате)."""
+    # full=True: без урезания (дефолтный кап движка — для compact-вида).
+    fields: Dict[str, Any] = {"max": 1000} if full else {}
+    answer = pane_act("elements", bridge, **fields)
+    verdict = answer.get("verdict")
+
+    if verdict in ("handoff", "awaiting_confirmation") or not (
+        answer.get("success") or verdict == "done"
+    ):
+        return json.dumps(_adapt_action(answer), ensure_ascii=False)
+
+    return json.dumps(_adapt_snapshot_like(answer), ensure_ascii=False)
+
+
+def pane_verb(
+    action: str,
+    bridge: Callable,
+    extra_keys: Optional[Dict[str, Any]] = None,
+    ok_fields: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Клик/тайп/press/scroll/history → мост, ответ — формой browser_*.
+
+    ``ok_fields`` — verb-специфичные ключи успеха (clicked/typed/…),
+    вписываются только при done-вердикте, как у CLI-глаголов.
+    """
+    answer = pane_act(action, bridge, **(extra_keys or {}))
+    adapted = _adapt_action(answer)
+
+    if ok_fields and adapted["success"]:
+        adapted.update({k: v for k, v in ok_fields.items() if k not in adapted})
+
+    return json.dumps(adapted, ensure_ascii=False)

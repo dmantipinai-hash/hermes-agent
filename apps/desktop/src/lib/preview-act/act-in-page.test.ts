@@ -416,6 +416,19 @@ describe('press', () => {
 
     expect(actInPage(document, holder, { kind: 'press', ref: '@e1' }).error).toContain('key')
   })
+
+  it('фаза 4.1: press без ref/selector идёт фокусу страницы (контракт browser_press)', () => {
+    const holder = page('<input id="q" placeholder="Search" />')
+    const out = actInPage(document, holder, { key: 'Enter', kind: 'press' })
+
+    expect(out.success).toBe(true)
+    expect(holder.aimed).toBe(document.activeElement || document.body)
+
+    // и подсуществом locate — CDP-путь зондирует цель именно так
+    const locate = actInPage(document, holder, { kind: 'locate' })
+
+    expect(locate.success).toBe(true)
+  })
 })
 
 describe('scroll', () => {

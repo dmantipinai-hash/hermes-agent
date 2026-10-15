@@ -98,7 +98,8 @@ const NAV_WAIT_MS = 1500
  *  у pointerdown-наблюдателя в рендерере — здесь так же). После резолва
  *  читается риск цели (фаза 4.0): атрибуты пола и label для словаря
  *  намерений — сам словарь живёт в main (чистая функция, юнит-тесты). */
-function locateScript(action: CdpActAction): string {
+/** Экспорт для тестов: чистый строитель in-page скрипта (jsdom-проверки risk-блока). */
+export function locateScript(action: CdpActAction): string {
   return `(function () {
   var w = window;
   w.__hermesActHolder = w.__hermesActHolder || {};
@@ -119,12 +120,20 @@ function locateScript(action: CdpActAction): string {
     var ac = isField ? (el.getAttribute('autocomplete') || '').toLowerCase() : '';
     var nameish = isField ? ((el.getAttribute('name') || '') + ' ' + (el.id || '')) : '';
     var im = isField ? (el.getAttribute('inputmode') || '').toLowerCase() : '';
-    var userOnly = type === 'password' ||
+    // Фаза 4.1: press-без-цели даёт body/documentElement как «цель» — их
+    // текст это текст ВСЕЙ страницы: словарь намерений на нём рождал бы
+    // ложный handoff («на странице есть слово оплатить»). Хост-элемент
+    // риска-меток не несёт.
+    var isHostEl = el === document.body || el === document.documentElement;
+    var userOnly = !isHostEl && (
+      type === 'password' ||
       /(^|\\s)(current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp)(\\s|$)/.test(ac) ||
-      (im === 'numeric' && /otp|code|pin|cvc|cvv/i.test(nameish));
+      (im === 'numeric' && /otp|code|pin|cvc|cvv/i.test(nameish)));
     var label = '';
-    try { label = (el.getAttribute('aria-label') || el.value || el.innerText || el.textContent || '').trim().slice(0, 120) } catch (err) {}
-    var risk = userOnly ? { userOnly: true, label: label } : { label: label };
+    if (!isHostEl) {
+      try { label = (el.getAttribute('aria-label') || el.value || el.innerText || el.textContent || '').trim().slice(0, 120) } catch (err) {}
+    }
+    var risk = userOnly ? { userOnly: true, label: label } : (isHostEl ? {} : { label: label });
     // Уровень действия (фаза 4.0, ТЗ §2): навигация и поиск — 0, обычные
     // изменения — 1; уровень 2 (пол) решает main по userOnly/словарю.
     var kind = ${JSON.stringify(action.kind)};

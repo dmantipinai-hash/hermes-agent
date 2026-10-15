@@ -2448,6 +2448,8 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                                 else None
                             ),
                             skip_pre_tool_call_hook=True,
+                            # Фаза 4.1: мост панели для browser_* (desktop-сессия).
+                            pane_bridge=getattr(agent, "drive_preview_callback", None),
                             skip_tool_request_middleware=True,
                             skip_tool_execution_middleware=True,
                             tool_request_middleware_trace=list(middleware_trace),
@@ -2531,6 +2533,8 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                                 else None
                             ),
                             skip_pre_tool_call_hook=True,
+                            # Фаза 4.1: мост панели для browser_* (desktop-сессия).
+                            pane_bridge=getattr(agent, "drive_preview_callback", None),
                             skip_tool_request_middleware=True,
                             skip_tool_execution_middleware=True,
                             tool_request_middleware_trace=list(middleware_trace),

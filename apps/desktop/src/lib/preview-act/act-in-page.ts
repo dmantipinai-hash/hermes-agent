@@ -501,7 +501,15 @@ export function actInPage(doc: Document, holder: PreviewActHolder, action: Previ
     return answer({ acted: scroller ? 'scrolled ' + describe(scroller) : 'scrolled the page', success: true })
   }
 
-  const target = resolve()
+  // Фаза 4.1: press без ref/selector — контракту browser_press (клавиша
+  // идёт фокусу страницы, не конкретному элементу). CDP dispatchKeyEvent
+  // игнорирует координаты; цель здесь — для свидетеля и риска 4.0. Условие
+  // включает и 'locate': CDP-путь зондирует цель подсуществом locate,
+  // наследующим «без цели» от родительского press.
+  const target =
+    (action.kind === 'press' || action.kind === 'locate') && !action.ref && !action.selector
+      ? { el: (doc.activeElement as Element | null) ?? doc.body }
+      : resolve()
 
   if (target.error || !target.el) {
     return fail(target.error || 'No target.')
