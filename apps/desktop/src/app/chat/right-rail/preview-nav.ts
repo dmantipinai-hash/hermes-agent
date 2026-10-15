@@ -46,7 +46,7 @@ export function commandFocusedPreview(command: keyof PreviewNavHandle): boolean 
 }
 
 /** The ACTIVE preview tab's commands, for callers with no focus to key off —
- *  the agent's drive_preview, which runs while focus is in the composer. */
+ *  the agent's browser verbs, which run while focus is in the composer. */
 export function activePreviewNav(): PreviewNavHandle | null {
   const tabs = $previewTabs.get()
   const tab = tabs.find(t => t.id === $rightRailActiveTabId.get()) ?? tabs[0]

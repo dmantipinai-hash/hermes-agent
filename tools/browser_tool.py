@@ -3440,7 +3440,7 @@ def browser_navigate(url: str, task_id: Optional[str] = None, backend: Optional[
             "blocked_by_policy": {"host": blocked["host"], "rule": blocked["rule"], "source": blocked["source"]},
         })
 
-    # Фаза 4.1: задача пошла в панель — тот же мост, что вёл drive_preview
+    # Фаза 4.1: задача пошла в панель — мост browser_pane_callback
     # (транспорт v2: очередь, бюджет, вердикты, предохранители 4.0).
     if pane_nav:
         return pane_navigate(url, pane_bridge)

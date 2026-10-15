@@ -5,7 +5,7 @@
  * lives in electron/preload.ts; see the plan «BrowserHost на CDP, фазы 1–2»
  * §6.1). Playwright drives the REAL preview-act engine through
  * `window.__hermesE2E.browserAct()` — the same code path the agent's
- * drive_preview tool reaches, minus the gateway round-trip, which the mock-LLM
+ * pane bridge (browser_* verbs) reaches, minus the gateway round-trip, which the mock-LLM
  * full-chain specs cover separately.
  *
  * The hook is deliberately thin: every verb forwards to the production module

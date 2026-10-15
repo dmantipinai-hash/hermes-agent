@@ -13,7 +13,7 @@ function urlTarget(url: string): PreviewTarget {
   return { kind: 'url', label: 'Browser', source: url, url }
 }
 
-describe('actOnActivePreview (drive_preview tool)', () => {
+describe('actOnActivePreview (pane bridge)', () => {
   // URL targets share the singleton Browser tab id, so anything a test
   // registers would answer the next one.
   let cleanups: Array<() => void> = []

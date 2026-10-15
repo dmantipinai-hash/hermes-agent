@@ -29,7 +29,7 @@ const en: BrowserMessages = {
   closeTab: (label: string) => `Close ${label}`,
   emptyTitle: 'No pages open',
   emptyBody:
-    'Open a URL, or ask the agent — pages it opens with open_preview show up here too, and drive_preview acts on the page this page is showing.',
+    'Open a URL, or ask the agent — pages it opens with open_preview show up here too, and its browser tools act on the page you are both looking at.',
   emptyButton: 'New tab'
 }
 
@@ -42,7 +42,7 @@ const ru: BrowserMessages = {
   closeTab: (label: string) => `Закрыть ${label}`,
   emptyTitle: 'Страниц не открыто',
   emptyBody:
-    'Откройте URL или попросите агента — страницы, открытые через open_preview, появляются и здесь, а drive_preview действует на страницу, которую видите вы.',
+    'Откройте URL или попросите агента — страницы, открытые через open_preview, появляются и здесь, а его браузерные инструменты действуют на страницу, которую видите вы.',
   emptyButton: 'Новая вкладка'
 }
 

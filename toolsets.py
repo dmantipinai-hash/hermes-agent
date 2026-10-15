@@ -282,7 +282,7 @@ TOOLSETS = {
         "tools": [
             "read_terminal", "close_terminal",
             "open_preview", "read_preview",
-            "drive_preview", "annotate_preview",
+            "annotate_preview",
             "read_window_below",
             "focus_pane", "react_to_message",
             "setup_mcp", "tour",

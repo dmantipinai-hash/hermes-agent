@@ -1,6 +1,6 @@
 /**
  * PREVIEW ACT — performs the agent's interactions inside the preview pane's
- * guest page, so `drive_preview` drives whatever web app is open in the in-app
+ * guest page, so the pane bridge (browser_* verbs) drives whatever web app is open in the in-app
  * browser.
  *
  * The guest page is out-of-process; nothing here can touch its DOM directly.
