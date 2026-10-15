@@ -6301,15 +6301,12 @@ def _agent_cbs(sid: str) -> dict:
             {k: v for k, v in (("start", start), ("count", count)) if v is not None},
             timeout=45,
         ),
-        # drive_preview tool (desktop GUI): the renderer injects the interaction
-        # engine into the preview pane's webview (or drives the pane's history)
-        # and answers preview.act.respond with the outcome plus a refreshed
-        # element inventory. Same budget as the preview read, which it ends
-        # with — a click on a slow page pays for the settle and the re-scan.
-        # annotate_preview rides this same callback: it resolves a target
-        # through the same engine and differs only in the verb it sends, so it
-        # needs a tool of its own but not a channel of its own.
-        "drive_preview_callback": lambda payload: _block(
+        # Мост панели (фаза 4.1): browser_*-глаголы в desktop-сессии и
+        # annotate_preview уходят в BrowserHost (main: очередь, бюджет,
+        # вердикты v2) через preview.act.respond — рендерер только
+        # ретранслирует. Same budget as the preview read, which a click ends
+        # with — it pays for the settle and the re-scan.
+        "browser_pane_callback": lambda payload: _block(
             "preview.act.request",
             sid,
             dict(payload),

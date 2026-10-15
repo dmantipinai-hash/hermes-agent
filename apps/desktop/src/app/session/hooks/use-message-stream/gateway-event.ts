@@ -1458,7 +1458,7 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
           })
         }
       } else if (event.type === 'preview.act.request') {
-        // drive_preview tool: click/type/scroll/press inside the guest page, or
+        // Pane bridge (browser_* verbs in desktop sessions): click/type/scroll/press inside the guest page, or
         // drive the pane's history. Dynamic import keeps the injected engine off
         // the boot path. Active session only: a background turn must never reach
         // into the page the user is working in (desktop AGENTS.md: offer, don't

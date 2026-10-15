@@ -749,7 +749,7 @@ export {
 /** THE in-app browser/preview surface, for full-page browser plugins (Р12 of
  *  the Jarvis plan): `PreviewTilePane` renders one `$previewTabs` entry —
  *  webview + address bar + console/DevTools/annotate, and registers the
- *  script-runner/nav handle the drive_preview bridge resolves, so the agent
+ *  script-runner/nav handle the pane bridge resolves, so the agent
  *  acts on the page wherever it is mounted. The page owns only chrome (tab
  *  strip, new-tab, empty state); there is exactly one live webview per tab
  *  because the chat's zone tiles unmount while a full page is showing.

@@ -474,7 +474,7 @@ export function PreviewPane({ embedded = false, onRestartServer, reloadRequest =
 
   // Publish the SCRIPT runner for this tab: the one channel into the guest
   // page, shared by the tour tool (injected driver.js walkthroughs) and the
-  // drive_preview tool (clicking, typing, scrolling the page the user sees).
+  // pane bridge — browser_* verbs (clicking, typing, scrolling the page the user sees).
   useEffect(() => {
     if (!isWebPreview || !tabId) {
       return

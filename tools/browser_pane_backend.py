@@ -3,7 +3,7 @@
 
 Один браузер у агента (план v1, проблема №9): в desktop-сессии, где живёт
 мост к панели (``preview.act.request`` — тот же транспорт v2 BrowserHost,
-что был у ``drive_preview``), глаголы ``browser_*`` исполняются в панели
+тот же, что у annotate_preview), глаголы ``browser_*`` исполняются в панели
 приложения; вне десктопа — прежние backend'ы (agent-browser CLI / облака)
 без изменений. Этот модуль — резолвер backend'а и адаптер контрактов:
 v2-ответ (verdict/path/events_since_last) переводится в форму browser_*,
@@ -24,7 +24,7 @@ v2-ответ (verdict/path/events_since_last) переводится в фор�
   navigated в панель, click/snapshot идут прежним путём (совместимость).
 
 Мост — блокирующий колбэк (45 c budget в tui_gateway), как у
-drive_preview: тот же контракт, тот же actionId-паттерн идемпотентности.
+панельный мост annotate_preview: тот же контракт, тот же actionId-паттерн идемпотентности.
 """
 
 import json

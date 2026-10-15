@@ -104,7 +104,7 @@ def _ra():
 
 
 AGENT_RUNTIME_POST_HOOK_TOOL_NAMES = frozenset(
-    {"todo", "session_search", "memory", "clarify", "read_terminal", "read_preview", "drive_preview", "annotate_preview", "read_window_below", "setup_mcp", "tour", "delegate_task"}
+    {"todo", "session_search", "memory", "clarify", "read_terminal", "read_preview", "annotate_preview", "read_window_below", "setup_mcp", "tour", "delegate_task"}
 )
 
 
@@ -3255,24 +3255,6 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
                 ),
                 next_args,
             )
-    elif function_name == "drive_preview":
-        def _execute(next_args: dict) -> Any:
-            from tools.drive_preview_tool import drive_preview_tool as _drive_preview_tool
-            return _finish_agent_tool(
-                _drive_preview_tool(
-                    action=next_args.get("action", ""),
-                    ref=next_args.get("ref"),
-                    selector=next_args.get("selector"),
-                    text=next_args.get("text"),
-                    key=next_args.get("key"),
-                    submit=next_args.get("submit"),
-                    amount=next_args.get("amount"),
-                    to=next_args.get("to"),
-                    limit=next_args.get("max"),
-                    callback=getattr(agent, "drive_preview_callback", None),
-                ),
-                next_args,
-            )
     elif function_name == "annotate_preview":
         def _execute(next_args: dict) -> Any:
             from tools.annotate_preview_tool import annotate_preview_tool as _annotate_preview_tool
@@ -3282,7 +3264,7 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
                     ref=next_args.get("ref"),
                     selector=next_args.get("selector"),
                     label=next_args.get("label"),
-                    callback=getattr(agent, "drive_preview_callback", None),
+                    callback=getattr(agent, "browser_pane_callback", None),
                 ),
                 next_args,
             )
@@ -3341,7 +3323,7 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
                 disabled_toolsets=getattr(agent, "disabled_toolsets", None),
                 mailbox_principal=getattr(agent, "mailbox_principal", None),
                 # Фаза 4.1: мост панели для browser_* (desktop-сессия).
-                pane_bridge=getattr(agent, "drive_preview_callback", None),
+                pane_bridge=getattr(agent, "browser_pane_callback", None),
                 tool_request_middleware_trace=list(_tool_middleware_trace),
             )
             if skip_tool_execution_middleware:

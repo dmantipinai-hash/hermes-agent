@@ -90,7 +90,7 @@ export type GatewayEventPayload = {
   request_id?: string
   question?: string
   // preview.act.request — BrowserHost (фаза 1b): идемпотентный идентификатор
-  // действия (генерирует drive_preview, кэширует вердикт main) и явная вкладка
+  // действия (генерирует мост панели, кэширует вердикт main) и явная вкладка
   // (по умолчанию — единственная браузерная).
   actionId?: string
   tabId?: string
@@ -137,7 +137,7 @@ export type GatewayEventPayload = {
   side?: string
   steps?: unknown
   step_index?: number
-  // preview.act.request (drive_preview tool — agent clicking/typing/scrolling in
+  // preview.act.request (pane bridge — agent clicking/typing/scrolling in
   // the in-app browser). `action` names the verb and `selector` is shared with
   // tour above; `ref` addresses an element from the last inventory.
   ref?: string
