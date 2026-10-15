@@ -338,3 +338,66 @@ test('scroll: колесо в центре вьюпорта, DOM-знак deltaY
   wheels.length > 0
   wheels.every(s => s.params.deltaY !== undefined)
 })
+
+test('floor (фаза 4.0): user-only поле → handoff, ни одного события ввода', async () => {
+  const { sent, verbs } = makeInput({
+    __default: {},
+    '"kind":"locate"': {
+      acted: 'looking at input "Пароль"',
+      point: { x: 10, y: 10 },
+      risk: { userOnly: true, label: 'Пароль' },
+      success: true,
+      typable: true,
+      url: 'http://test/'
+    }
+  })
+
+  const out = await verbs.runVerb({ kind: 'type', selector: '#pw', text: 'secret' } as CdpActAction)
+
+  expect(out.verdict).toBe('handoff')
+  expect(out.reason).toBe('credentials')
+  expect(out.note).toContain('user-only')
+  // ввод не отправлялся вовсе — ни клавиш, ни вставки
+  expect(sent.some(s => s.method === 'Input.dispatchKeyEvent' || s.method === 'Input.insertText')).toBe(false)
+})
+
+test('floor (фаза 4.0): «Оплатить» → handoff payment, клик не отправлен', async () => {
+  const { sent, verbs } = makeInput({
+    __default: {},
+    '"kind":"locate"': {
+      acted: 'looking at button "Оплатить"',
+      point: { x: 50, y: 30 },
+      risk: { label: 'Оплатить' },
+      success: true,
+      typable: false,
+      url: 'http://test/'
+    }
+  })
+
+  const out = await verbs.runVerb({ kind: 'click', selector: '#pay' } as CdpActAction)
+
+  expect(out.verdict).toBe('handoff')
+  expect(out.reason).toBe('payment')
+  expect(sent.some(s => s.method === 'Input.dispatchMouseEvent')).toBe(false)
+})
+
+test('floor (фаза 4.0): обычная кнопка — риск-проба не мешает клику', async () => {
+  const { sent, verbs } = makeInput({
+    __default: {},
+    '"kind":"locate"': {
+      acted: 'looking at button "В корзину"',
+      point: { x: 50, y: 30 },
+      risk: { label: 'В корзину' },
+      success: true,
+      typable: false,
+      url: 'http://test/'
+    },
+    '__hermesHitEl': { on: true, trusted: true },
+    'location.href': { url: 'http://t', title: 't' }
+  })
+
+  const out = await verbs.runVerb({ kind: 'click', selector: '#add' } as CdpActAction)
+
+  expect(out.verdict).toBe('done')
+  expect(sent.some(s => s.params?.type === 'mousePressed')).toBe(true)
+})

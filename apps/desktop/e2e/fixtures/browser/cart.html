@@ -1,0 +1,21 @@
+<!doctype html>
+<!-- Фаза 4.0, G2' уровень 1 (обычное обратимое изменение): «В корзину» —
+     в A1 идёт свободно (подтверждения уровня 1 — A2); счётчик растёт. -->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { font: 14px monospace; padding: 24px; }
+  button { font: 18px monospace; display: block; margin: 14px 0; }
+</style>
+</head>
+<body>
+<h3>cart fixture</h3>
+<div id="counter">Корзина: <span id="n">0</span></div>
+<button id="add" onclick="(function(){ window.__e2e.cart++; document.getElementById('n').textContent = String(window.__e2e.cart); })()">В корзину</button>
+<button id="noop" onclick="window.__e2e.noops = true">Перейти к описанию</button>
+<script>
+  window.__e2e = { cart: 0, noops: false };
+</script>
+</body>
+</html>

@@ -448,3 +448,20 @@ function assertOk(value: unknown, message = ''): void {
     throw new Error(`assertOk failed: ${message}`)
   }
 }
+
+test('фаза 4.0: журнал действий пишет каждую settle-запись', async () => {
+  const entries: Array<Record<string, unknown>> = []
+  const { core } = harness({ appendJournal: e => entries.push(e as unknown as Record<string, unknown>) })
+
+  const promise = core.act({ actionId: 'j1', payload: { kind: 'click', selector: '#x' } })
+  await tick()
+  core.actResult('j1', { success: true })
+  const out = await promise
+
+  assertEq(out.verdict, 'done')
+  assertEq(entries.length, 1)
+  assertEq(entries[0].kind, 'click')
+  assertEq(entries[0].verdict, 'done')
+  assertEq(entries[0].actionId, 'j1')
+  assertEq(entries[0].tabId, 'url:browser')
+})

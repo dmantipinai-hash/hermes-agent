@@ -20,6 +20,7 @@ import {
   guestRegistrationError,
   isPreviewPartitionSession
 } from './browser-host-policy'
+import { type BrowserActionLogEntry } from './browser-host-journal'
 import { BrowserHostInput, type CdpVerbOutcome } from './browser-host-input'
 
 /** One normalized browser event (§2.6), as actions and future listeners see it. */
@@ -30,7 +31,7 @@ export interface BrowserHostEvent {
   url?: string
 }
 
-export type BrowserHostVerdict = 'done' | 'failed' | 'navigated' | 'uncertain'
+export type BrowserHostVerdict = 'done' | 'failed' | 'handoff' | 'navigated' | 'uncertain'
 
 /** The v2 answer every action resolves with (§3.3). Engine fields ride along. */
 export interface BrowserHostActResult extends Record<string, unknown> {
@@ -74,6 +75,10 @@ export interface BrowserHostDeps {
   webContentsFromId(id: number): BrowserHostGuestWebContents | undefined
   /** Таймеры сна для CDP-глаголов; в тестах — мгновенные. */
   sleep?(ms: number): Promise<void>
+  /** Фаза 4.0: журнал действий (он же аудит) — каждая запись о settle'd
+   *  действии. Задел недельной сводки качества (шаг 6 по коррекции курса).
+   *  Сбои журнала НЕ ломают действия. */
+  appendJournal?(entry: BrowserActionLogEntry): void
   /** Resolves the preview-partition session for identity comparison. Lazy:
    *  session.fromPartition is illegal before app 'ready', and register only
    *  ever happens on a live guest, i.e. long after it. Electron caches the
@@ -542,13 +547,37 @@ export class BrowserHostCore {
         ? this.wrapCdp(this.collectEvents(tab), entry.actionId, tab, outcome.cdp)
         : this.wrapLegacy(this.collectEvents(tab), entry.actionId, tab, outcome)
     this.results.set(entry.actionId, wrapped)
+
+    // Журнал действий (фаза 4.0): все действия, не только guarded — из него
+    // растёт и аудит, и сводка качества. Хост вкладки мог уже уйти — берём
+    // последний известный URL из кольца событий.
+    if (this.deps.appendJournal) {
+      try {
+        this.deps.appendJournal({
+          at: this.deps.now(),
+          actionId: entry.actionId,
+          tabId: tab.tabId,
+          kind: String(entry.payload.kind ?? ''),
+          verdict: wrapped.verdict,
+          path: wrapped.path,
+          reason: typeof wrapped.reason === 'string' ? wrapped.reason : undefined,
+          url: [...tab.events].reverse().find(e => e.url)?.url,
+          error: typeof wrapped.error === 'string' ? wrapped.error : undefined
+        })
+      } catch {
+        // Журнал не должен ломать действие.
+      }
+    }
+
     entry.resolve(wrapped)
     this.drain(tab)
   }
 
   /** v2-ответ CDP-глагола (§3.3): path 'cdp', success из verdict. Поля
    *  глагола пишутся только когда определены — инвентарь в result несёт
-   *  собственный note (непаркованные рефы), безусловный undefined затирал бы его. */
+   *  собственный note (непаркованные рефы), безусловный undefined затирал бы его.
+   *  handoff (фаза 4.0) — не успех и не ошибка: подготовлено, человек
+   *  фиксирует; reason обязателен. */
   private wrapCdp(
     events: BrowserHostEvent[],
     actionId: string,
@@ -564,6 +593,7 @@ export class BrowserHostCore {
       success: outcome.verdict === 'done',
       ...(outcome.acted !== undefined ? { acted: outcome.acted } : {}),
       ...(outcome.note !== undefined ? { note: outcome.note } : {}),
+      ...(outcome.reason !== undefined ? { reason: outcome.reason } : {}),
       ...(outcome.error !== undefined ? { error: outcome.error } : {}),
       events_since_last: events
     }

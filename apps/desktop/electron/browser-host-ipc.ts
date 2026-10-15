@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto'
 import { ipcMain, session, webContents } from 'electron'
 
 import { BrowserHostCore, type BrowserHostGuestWebContents } from './browser-host'
+import { appendBrowserActionEntry } from './browser-host-journal'
 import { BROWSER_GUEST_PARTITION } from './browser-host-policy'
 
 interface RegisterPayload {
@@ -47,6 +48,15 @@ export function registerBrowserHostIpc(): BrowserHostCore {
     },
     newActionId: () => 'a_' + randomUUID().replace(/-/g, '').slice(0, 10),
     now: () => Date.now(),
+    // Журнал действий (фаза 4.0): сбои записи не ломают действия — глотаем
+    // здесь, чтобы ядро осталось чистым.
+    appendJournal: entry => {
+      try {
+        appendBrowserActionEntry(entry)
+      } catch {
+        /* диск/права — действие важнее журнала */
+      }
+    },
     setTimeout: (fn, ms) => setTimeout(fn, ms),
     clearTimeout: handle => clearTimeout(handle as Parameters<typeof clearTimeout>[0])
   })

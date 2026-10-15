@@ -26,6 +26,8 @@ export interface PreviewElement {
   role: string
   /** CSS selector that resolves back to this node, for re-finding it later. */
   selector: string
+  /** Only the user may act on this control (password / OTP / card floor). */
+  userOnly?: boolean
   /** Current value of a form control, truncated. */
   value?: string
 }
@@ -306,6 +308,26 @@ export function actInPage(doc: Document, holder: PreviewActHolder, action: Previ
     return ''
   }
 
+  /** Фаза 4.0 (G1, ТЗ Астерикса): пол — поля пароля/кода/карты. Вводит туда
+   *  только человек; агент доводит до поля и просит. Признаки — по самому
+   *  полю, без списка сайтов (домен ничего не блокирует, только усиливает). */
+  const floorField = (el: Element): boolean => {
+    if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') {
+      return false
+    }
+
+    const type = (el.getAttribute('type') || '').toLowerCase()
+    const autocomplete = (el.getAttribute('autocomplete') || '').toLowerCase()
+    const nameish = (el.getAttribute('name') || '') + ' ' + (el.id || '')
+    const inputmode = (el.getAttribute('inputmode') || '').toLowerCase()
+
+    return (
+      type === 'password' ||
+      /(^|\s)(current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp)(\s|$)/.test(autocomplete) ||
+      (inputmode === 'numeric' && /otp|code|pin|cvc|cvv/i.test(nameish))
+    )
+  }
+
   const collect = (max: number): PreviewElement[] => {
     const nodes: Element[] = []
     const field: Element[] = []
@@ -357,11 +379,17 @@ export function actInPage(doc: Document, holder: PreviewActHolder, action: Previ
         selector: selectorFor(el)
       }
 
+      // Пол (G1): значение поля пароля/кода не читаем и в инвентарь не
+      // отдаём — только пометку, чтобы модель даже не целилась.
+      if (floorField(el)) {
+        entry.userOnly = true
+      }
+
       if ((el as HTMLInputElement).disabled) {
         entry.disabled = true
       }
 
-      if (value) {
+      if (value && !entry.userOnly) {
         entry.value = value
       }
 
@@ -394,6 +422,12 @@ export function actInPage(doc: Document, holder: PreviewActHolder, action: Previ
 
       if (!doc.contains(el)) {
         return { error: ref + ' has been removed from the page since the last snapshot. Call elements again.' }
+      }
+
+      // Пол (G1): пароль/код/карта — не цель агента ни через реф, ни через
+      // селектор. Одна точка резолва закрывает все глаголы обоих путей.
+      if (floorField(el)) {
+        return { error: 'user-only field: this is a password / one-time-code / card field — only the user can type there. Ask the user to enter it themselves.' }
       }
 
       return { el }
