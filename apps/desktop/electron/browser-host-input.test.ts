@@ -3,7 +3,7 @@
  * последовательности, свидетель-логика и маппинг клавиш — без Electron.
  */
 
-import { test } from 'vitest'
+import { expect, test } from 'vitest'
 
 import { BrowserHostInput, type CdpActAction } from './browser-host-input'
 
@@ -25,7 +25,11 @@ function makeInput(page: Record<string, unknown>) {
 
         for (const [marker, value] of Object.entries(page)) {
           if (expression.includes(marker)) {
-            return { result: { value: JSON.stringify(value) } }
+            // Функция в карте — последовательные ответы одного маркера
+            // (первое/повторное чтение одного и того же свидетеля).
+            const answer = typeof value === 'function' ? value(expression) : value
+
+            return { result: { value: JSON.stringify(answer) } }
           }
         }
 
@@ -146,6 +150,75 @@ test('type: полу-посадка → замена через движок и 
   sent.some(s => s.method === 'Runtime.evaluate' && String(s.params.expression ?? '').includes('"kind":"type"'))
   out.verdict === 'done'
   String(out.note ?? '').includes('in-page')
+})
+
+test('type: exact=false на снятом узле → свежий resolve подтверждает текст — done без репара', async () => {
+  // #live раунд 11 (Wikipedia #searchInput): клавиши дошли, страница
+  // ПЕРЕСОЗДАЛА input, прицельный узел снят и читается пустым («got ""»).
+  // Повтор чтения после свежего resolve по селектору из locate видит новый
+  // узел с текстом — репар не нужен, вердикт done.
+  // Дискриминатор `{ exact:` — только landedExactScript; движковые выражения
+  // встраивают исходник actInPage и тоже содержат isContentEditable.
+  let landedReads = 0
+  const { sent, verbs } = makeInput({
+    ...LOCATE_OK,
+    '"kind":"locate"': {
+      acted: 'looking at input "Search"',
+      point: { x: 90, y: 30 },
+      selector: '#searchInput',
+      success: true,
+      typable: true,
+      url: 'http://test/'
+    },
+    isContentEditable: (expression: string) =>
+      !expression.includes('{ exact:')
+        ? { success: true, elements: [] }
+        : ++landedReads === 1
+          ? { exact: false, value: '' }
+          : { exact: true, value: 'плов' }
+  })
+
+  const out = await verbs.runVerb({ kind: 'type', ref: '@e1', text: 'плов' } as CdpActAction)
+
+  expect(out.verdict).toBe('done')
+  expect(landedReads).toBe(2)
+  expect(out.note).toContain('rebuilt')
+  // движковой замены не было — репар не отправлялся
+  expect(
+    sent.some(s => s.method === 'Runtime.evaluate' && String(s.params.expression ?? '').includes('"kind":"type"'))
+  ).toBe(false)
+})
+
+test('type: exact=false и после свежего resolve → репар и прежняя семантика', async () => {
+  // Пересоздания не было (или новый узел тоже не ровный) — повтор не спасает,
+  // работает прежний путь: движковая замена in-page с честной пометкой.
+  let landedReads = 0
+  const { sent, verbs } = makeInput({
+    ...LOCATE_OK,
+    '"kind":"locate"': {
+      acted: 'looking at input "Search"',
+      point: { x: 90, y: 30 },
+      selector: '#searchInput',
+      success: true,
+      typable: true,
+      url: 'http://test/'
+    },
+    isContentEditable: (expression: string) =>
+      !expression.includes('{ exact:')
+        ? { success: true, elements: [] }
+        : ++landedReads <= 2
+          ? { exact: false, value: 'староеплов' }
+          : { success: true, elements: [] }
+  })
+
+  const out = await verbs.runVerb({ kind: 'type', ref: '@e1', text: 'плов' } as CdpActAction)
+
+  expect(out.verdict).toBe('done')
+  expect(landedReads).toBe(2)
+  expect(
+    sent.some(s => s.method === 'Runtime.evaluate' && String(s.params.expression ?? '').includes('"kind":"type"'))
+  ).toBe(true)
+  expect(out.note).toContain('in-page')
 })
 
 test('press: Enter на кнопке — CDP-клик; на поле — клавиша с vk 13 и text \\r', async () => {

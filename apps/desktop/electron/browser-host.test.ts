@@ -340,6 +340,59 @@ test('act: без зарегистрированных вкладок — вня
   assertOk(String(out.error).includes('no preview tab'))
 })
 
+test('defaultTabId: браузерная поверхность (url:) — цель по умолчанию, даже если file:-превью зарегистрировано раньше', async () => {
+  // #live раунд 11: после file://-превью open_preview(https) отвечал success,
+  // но elements стабильно читал файловый полигон. Html-превью — тоже гость
+  // реестра (file:<path>), а re-register браузерной панели вставляет url:browser
+  // в КОНЕЦ Map'ы: первый ключ становился файловым, и все действия без явного
+  // tabId уходили в него. Наблюдаемое — attach отладчика выбранной вкладки.
+  const attachLog: string[] = []
+  const spyDebugger = (label: string): BrowserHostDebugger => ({
+    attach() {
+      attachLog.push(label)
+    },
+    detach() {},
+    on() {},
+    sendCommand: () => Promise.resolve({})
+  })
+  const withSpy = (id: number, label: string) => {
+    const guest = fakeGuest(id, 7)
+
+    guest.debugger = spyDebugger(label)
+
+    return guest
+  }
+  const fileGuest = withSpy(21, 'file')
+  const browserGuest = withSpy(22, 'browser')
+  const core = new BrowserHostCore(
+    makeDeps({
+      webContentsFromId: id => (id === 21 ? fileGuest : id === 22 ? browserGuest : id === 23 ? withSpy(23, 'browser') : undefined),
+      deliverExecute: () => {}
+    })
+  )
+
+  assertOk(core.register({ tabId: 'file:/tmp/hermes-type-test.html', webContentsId: 21 }, 7).ok)
+  assertOk(core.register({ tabId: 'url:browser', webContentsId: 22 }, 7).ok)
+
+  const first = core.act({ actionId: 'r1', payload: { kind: 'elements' } })
+  await tick()
+  core.actResult('r1', { success: true })
+  await first
+
+  assertEq(attachLog, ['browser'], 'действие без tabId ушло в браузерную вкладку, не в файловую')
+
+  // Пересоздание браузерной панели (open_preview https): гость другой —
+  // register гасит вкладку и вставляет url:browser в конец Map'ы.
+  assertOk(core.register({ tabId: 'url:browser', webContentsId: 23 }, 7).ok)
+
+  const second = core.act({ actionId: 'r2', payload: { kind: 'elements' } })
+  await tick()
+  core.actResult('r2', { success: true })
+  await second
+
+  assertEq(attachLog, ['browser', 'browser'], 'после re-register цель по умолчанию — всё ещё браузер')
+})
+
 function assertEq(actual: unknown, expected: unknown, message = ''): void {
   const a = JSON.stringify(actual)
   const b = JSON.stringify(expected)

@@ -77,6 +77,9 @@ export interface PreviewActResult {
   typable?: boolean
   /** Live document URL after the action — a change means it navigated. */
   url?: string
+  /** locate: identity selector of the target, for re-finding it after the
+   * page rebuilds the node mid-action (search widgets swap inputs on input). */
+  selector?: string
 }
 
 /** Where the surface keeps the last snapshot between actions (a window global
@@ -495,6 +498,7 @@ export function actInPage(doc: Document, holder: PreviewActHolder, action: Previ
     return answer({
       acted: 'looking at ' + describe(el),
       point: { x: spot.clientX, y: spot.clientY },
+      selector: selectorFor(el),
       success: true,
       // Real typing starts with a triple-click to clear the field. On anything
       // that is not a field that gesture selects the paragraph under it
