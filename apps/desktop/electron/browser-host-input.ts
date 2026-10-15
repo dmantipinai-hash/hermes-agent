@@ -166,13 +166,19 @@ function engineActScript(action: Record<string, unknown>): string {
 })()`
 }
 
-/** Свидетель клика: получатель ∈ цель? undefined = свидетель не ответил. */
+/** Свидетель клика: получатель ∈ цель? undefined = свидетель не ответил.
+ *  Shadow DOM (фаза 4.1): document-уровневый слушатель видит e.target
+ *  ретаргетенным в HOST — получатель-хост тени, где живёт цель, это тоже
+ *  попадание (инкапсуляция границы, не промах). */
 const HIT_ON_TARGET_SCRIPT = `(function () {
   var w = window;
   var h = w.__hermesActHolder || {};
   var tgt = h.aimed, hitEl = w.__hermesHitEl;
   var on = !tgt || !hitEl ? undefined :
-    tgt === hitEl || (tgt.contains && tgt.contains(hitEl)) || (hitEl.contains && hitEl.contains(tgt));
+    tgt === hitEl ||
+    (tgt.contains && tgt.contains(hitEl)) ||
+    (hitEl.contains && hitEl.contains(tgt)) ||
+    (hitEl.shadowRoot && hitEl.shadowRoot.contains && hitEl.shadowRoot.contains(tgt));
   return JSON.stringify({ on: on, trusted: w.__hermesHit ? w.__hermesHit.trusted : undefined });
 })()`
 

@@ -61,6 +61,7 @@ type FixtureName =
   | 'cart'
   | 'dialog'
   | 'takeover'
+  | 'shadow'
 
 interface Cell {
   fixture: FixtureName
@@ -87,7 +88,8 @@ const ALL_FIXTURES: FixtureName[] = [
   'gov-form',
   'cart',
   'dialog',
-  'takeover'
+  'takeover',
+  'shadow'
 ]
 const ALL_ZOOMS = [80, 90, 100, 125]
 const ALL_WIDTHS = [360, 500, 1100]
@@ -156,7 +158,10 @@ const MUST_PASS = new Set<string>([
   'dialog@90%x500',
   // Фаза 4.0 (D): ввод человека вне действия — вкладка у него, действия
   // отказывают честно; handBack возвращает.
-  'takeover@90%x500'
+  'takeover@90%x500',
+  // Фаза 4.1: shadow DOM — кнопка компонента в AX-снимке с рефом, клик
+  // по рефу доходит (isConnected-резолв).
+  'shadow@90%x500'
 ])
 
 /** Пуст после фазы 2: дрейф-класс закрыт CDP-координатами. Оставлен как
@@ -648,6 +653,37 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
         witnessOk: n1 === 1 && n2 === 2,
         detail: `retry=${JSON.stringify(retry).slice(0, 100)} afterRetry=${n1} afterSecond=${n2} — второй раз без вопроса`
       }
+    ]
+  },
+
+  // ── фаза 4.1: shadow DOM (isConnected-резолв живых узлов shadow-корня) ──
+
+  async shadow({ act, wit }) {
+    const inv = await act({ kind: 'elements' })
+    const snap = String(inv.snapshot ?? '')
+    const refLine = /^- button "Shadow Button" \[ref=(e\d+)\]$/m.exec(snap)
+
+    return [
+      {
+        label: 'shadow-DOM button carries a ref in the AX snapshot',
+        success: true,
+        witnessOk: Boolean(refLine),
+        detail: `line=${String(refLine)} head: ${snap.split('\n').slice(0, 3).join(' | ').slice(0, 160)}`
+      },
+      ...(refLine
+        ? [
+            await (async () => {
+              const verdict = await act({ kind: 'click', ref: `@${refLine[1]}` })
+              const clicks = await wit<number>('window.__e2e.clicks')
+              return {
+                label: 'click by ref reaches inside the shadow root',
+                success: Boolean(verdict.success),
+                witnessOk: clicks === 1,
+                detail: `clicks=${clicks} verdict=${JSON.stringify(verdict).slice(0, 120)}`
+              }
+            })()
+          ]
+        : [])
     ]
   },
 
