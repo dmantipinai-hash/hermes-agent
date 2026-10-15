@@ -15,6 +15,7 @@
  */
 
 import { actInPage } from '../src/lib/preview-act/act-in-page'
+import { buildAxSnapshot } from './browser-host-snapshot'
 
 export interface CdpActAction {
   kind: string
@@ -162,10 +163,10 @@ export class BrowserHostInput {
     const kind = action.kind
 
     if (kind === 'elements') {
-      const out = await this.engineAct({ kind: 'elements', max: action.max })
+      const out = await this.inventory(action.max)
 
       return out
-        ? { verdict: 'done', result: out as Record<string, unknown> }
+        ? { verdict: 'done', result: out }
         : { verdict: 'uncertain', error: 'the page did not answer the inventory read' }
     }
 
@@ -199,6 +200,39 @@ export class BrowserHostInput {
 
   private async engineAct(action: Record<string, unknown>): Promise<Record<string, unknown> | undefined> {
     return this.evalInPage<Record<string, unknown>>(evalScript(engineActScript(action)))
+  }
+
+  /**
+   * Инвентарь — ФАЗА 3: AX-снимок в формате headless browser_snapshot; рефы
+   * buildAxSnapshot уже запарковал в holder страницы (тот же резолвер, что у
+   * глаголов). AX недоступен/пуст (страница молчит, домен не поднялся) —
+   * честный fallback на DOM-обход движка, refspace тогда его собственный.
+   */
+  private async inventory(max?: number): Promise<Record<string, unknown> | undefined> {
+    try {
+      const ax = await buildAxSnapshot({ send: (method, params) => this.deps.send(method, params) }, { max })
+
+      if (ax) {
+        const state = await this.evalInPage<{ url: string; title: string }>(URL_SCRIPT)
+        const unparked = ax.refNodes.length - ax.parked
+
+        return {
+          success: true,
+          snapshot: ax.snapshot,
+          elements: ax.elements,
+          url: state?.url,
+          title: state?.title,
+          ...(unparked > 0
+            ? { note: `${unparked} ref(s) could not be parked — call elements again before using refs` }
+            : {}),
+          ...(ax.truncated > 0 ? { truncated: ax.truncated } : {})
+        }
+      }
+    } catch {
+      // Вниз, к DOM-обходу движка — инвентарь обязан ответить.
+    }
+
+    return this.engineAct({ kind: 'elements', max })
   }
 
   private async locate(action: CdpActAction): Promise<
@@ -308,7 +342,7 @@ export class BrowserHostInput {
       }
     }
 
-    const elements = await this.engineAct({ kind: 'elements' })
+    const elements = await this.inventory()
 
     if (witness?.on === false) {
       return {
@@ -447,7 +481,7 @@ export class BrowserHostInput {
       }
     }
 
-    const elements = navigated ? undefined : await this.engineAct({ kind: 'elements' })
+    const elements = navigated ? undefined : await this.inventory()
 
     return {
       verdict: 'done',
@@ -482,7 +516,7 @@ export class BrowserHostInput {
     }
 
     await this.deps.sleep(80)
-    const elements = await this.engineAct({ kind: 'elements' })
+    const elements = await this.inventory()
 
     return { verdict: 'done', acted: `pressed ${key} on ${target}`, result: elements as Record<string, unknown> | undefined }
   }
@@ -503,7 +537,7 @@ export class BrowserHostInput {
     await this.deps.sleep(HOVER_DWELL_MS)
 
     const held = await this.evalInPage<{ held?: boolean }>(HOVER_HELD_SCRIPT)
-    const elements = await this.engineAct({ kind: 'elements' })
+    const elements = await this.inventory()
 
     return {
       verdict: 'done',
@@ -542,7 +576,7 @@ export class BrowserHostInput {
       await this.deps.sleep(40)
     }
 
-    const elements = await this.engineAct({ kind: 'elements' })
+    const elements = await this.inventory()
 
     return { verdict: 'done', acted: 'scrolled the page', result: elements as Record<string, unknown> | undefined }
   }

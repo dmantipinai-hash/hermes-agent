@@ -546,7 +546,9 @@ export class BrowserHostCore {
     this.drain(tab)
   }
 
-  /** v2-ответ CDP-глагола (§3.3): path 'cdp', success из verdict. */
+  /** v2-ответ CDP-глагола (§3.3): path 'cdp', success из verdict. Поля
+   *  глагола пишутся только когда определены — инвентарь в result несёт
+   *  собственный note (непаркованные рефы), безусловный undefined затирал бы его. */
   private wrapCdp(
     events: BrowserHostEvent[],
     actionId: string,
@@ -560,9 +562,9 @@ export class BrowserHostCore {
       verdict: outcome.verdict,
       path: 'cdp',
       success: outcome.verdict === 'done',
-      acted: outcome.acted,
-      note: outcome.note,
-      error: outcome.error,
+      ...(outcome.acted !== undefined ? { acted: outcome.acted } : {}),
+      ...(outcome.note !== undefined ? { note: outcome.note } : {}),
+      ...(outcome.error !== undefined ? { error: outcome.error } : {}),
       events_since_last: events
     }
   }
