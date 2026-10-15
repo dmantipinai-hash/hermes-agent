@@ -810,6 +810,16 @@ export class BrowserHostCore {
     // сообщаем событием popup — агент узнаёт о редиректе из факта.
     tab.wc.setWindowOpenHandler(({ url }) => {
       if (/^https?:/i.test(url)) {
+        // Фаза 4.0 (G4, ТЗ §2.1-4): запрет утечки через URL. Переход на
+        // ЧУЖОЙ домен с длинным query (данные в адресе — основной канал
+        // эксфильтрации со страницы) не исполняем: событие popup агент
+        // получает, навигация — нет. Тот же хост — легальная навигация.
+        if (crossHostWithLongQuery(tab, url)) {
+          this.emit(tab, 'popup', url)
+
+          return { action: 'deny' }
+        }
+
         this.emit(tab, 'popup', url)
         void tab.wc?.loadURL(url).catch(() => {
           // Навигация могла проиграть гонку с закрытием вкладки — событие
@@ -823,6 +833,28 @@ export class BrowserHostCore {
       /* Electron WebContents#removeListener нет в минимальном интерфейсе —
          записи короткоживущие (гость умирает вместе с панелью), утечек нет. */
     })
+  }
+}
+
+/** Фаза 4.0 (G4): цель перехода — другой домен, и в query данные
+ *  (> URL_EXFIL_QUERY_LIMIT символов)? Тогда это канал утечки: страница
+ *  пытается унести прочитанное в чужой домен. Чистая — юнит-тестируется. */
+export const URL_EXFIL_QUERY_LIMIT = 200
+
+export function crossHostWithLongQuery(tab: { events: BrowserHostEvent[] }, targetUrl: string): boolean {
+  const lastUrl = [...tab.events].reverse().find(e => e.url)?.url
+
+  if (!lastUrl) {
+    return false
+  }
+
+  try {
+    const from = new URL(lastUrl)
+    const to = new URL(targetUrl)
+
+    return from.host !== to.host && to.search.length > URL_EXFIL_QUERY_LIMIT
+  } catch {
+    return false
   }
 }
 

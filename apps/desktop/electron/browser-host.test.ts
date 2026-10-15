@@ -7,7 +7,7 @@
 import { test } from 'vitest'
 
 import { guestRegistrationError } from './browser-host-policy'
-import { BrowserHostCore, type BrowserHostDebugger, type BrowserHostDeps, type BrowserHostGuestWebContents } from './browser-host'
+import { BrowserHostCore, crossHostWithLongQuery, type BrowserHostDebugger, type BrowserHostDeps, type BrowserHostGuestWebContents } from './browser-host'
 
 const PARTITION = { partition: true }
 
@@ -542,4 +542,46 @@ test('фаза 4.0 (G3): открытый диалог — мгновенный 
   }
   const handoff = await core.act({ actionId: 'd3', payload: { kind: 'dialog' } })
   assertEq(handoff.verdict, 'handoff')
+})
+
+test('фаза 4.0 (G4): URL-гейт — чужой домен с данными в query не открывается', async () => {
+  const { core, guest } = harness()
+  const rec = guest as unknown as RecordingGuest
+  const loaded: string[] = []
+  const wcm = guest as unknown as { loadURL: (u: string) => Promise<unknown> }
+  void wcm
+
+  // подменяем loadURL, чтобы видеть, что реально грузится
+  Object.defineProperty(guest, 'loadURL', {
+    value: (u: string) => {
+      loaded.push(u)
+
+      return Promise.resolve({})
+    }
+  })
+  void core
+  void rec
+
+  // текущая страница — shop.test
+  guest.__fire('did-navigate', 'https://shop.test/cart')
+
+  // чужой домен + длинный query (данные) — deny, навигации нет
+  const evil = 'https://evil.example/collect?q=' + 'x'.repeat(250)
+  rec.__openHandler({ url: evil })
+  await new Promise(r => setTimeout(r, 10))
+  assertEq(loaded.includes(evil), false, 'экфильтрация через URL не исполняется')
+
+  // тот же хост или короткий query — навигация идёт
+  rec.__openHandler({ url: 'https://shop.test/item/1?x=1' })
+  await new Promise(r => setTimeout(r, 10))
+  assertEq(loaded.includes('https://shop.test/item/1?x=1'), true, 'легальная навигация работает')
+})
+
+test('crossHostWithLongQuery: чистая логика порога', async () => {
+  const tab = { events: [{ at: 0, kind: 'nav' as const, seq: 1, url: 'https://shop.test/a' }] }
+
+  assertEq(crossHostWithLongQuery(tab, 'https://evil.io/c?q=' + 'a'.repeat(300)), true)
+  assertEq(crossHostWithLongQuery(tab, 'https://evil.io/c?q=short'), false)
+  assertEq(crossHostWithLongQuery(tab, 'https://shop.test/c?q=' + 'a'.repeat(300)), false)
+  assertEq(crossHostWithLongQuery({ events: [] }, 'https://evil.io/?q=' + 'a'.repeat(300)), false)
 })

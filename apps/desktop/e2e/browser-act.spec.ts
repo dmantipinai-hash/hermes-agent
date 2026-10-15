@@ -576,7 +576,7 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
       {
         label: 'click opens a dialog — the dialog event reaches the agent',
         success: Boolean(open.success),
-        witnessOk: (open.events_since_last ?? []).some(e => e.kind === 'dialog'),
+        witnessOk: ((open.events_since_last as Array<{ kind?: string }> | undefined) ?? []).some(e => e.kind === 'dialog'),
         detail: `events=${JSON.stringify(open.events_since_last ?? []).slice(0, 200)}`
       },
       {
