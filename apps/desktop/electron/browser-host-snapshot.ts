@@ -65,32 +65,64 @@ export interface AxSnapshotDeps {
 
 export const AX_MAX_REFS = 120
 
-/** CDP-роль → ARIA-имя строки снимка; ключи — роли, получающие реф. */
+/** CDP-роль → ARIA-имя строки снимка; ключи — роли, получающие реф.
+ *
+ * Первичные ключи — СТРОЧНЫЕ строки, как их реально даёт
+ * Accessibility.getFullAXTree (живой зонд на Electron 40.10.2, 15.10:
+ * textbox/searchbox/combobox/checkbox/radio/menuitem/spinbutton — все
+ * строчными; «radio», не «radioButton»). camelCase-алиасы оставлены:
+ * сериализация ролей — деталь Chromium, гейт input-фикстурами этот дрейф
+ * не ловит (те печатают по селектору, не по рефу из снимка), а карта —
+ * данные, дубль ничего не стоит. Блокер приёмки Локи фазы 3: карта была
+ * только camelCase → ВСЕ поля ввода вырезались из снимка. */
 const AX_ROLE_TO_ARIA: Record<string, string> = {
   button: 'button',
-  checkBox: 'checkbox',
+  checkbox: 'checkbox',
+  combobox: 'combobox',
   comboBox: 'combobox',
   link: 'link',
+  menuitem: 'menuitem',
   menuItem: 'menuitem',
+  menuitemcheckbox: 'menuitemcheckbox',
   menuItemCheckBox: 'menuitemcheckbox',
+  menuitemradio: 'menuitemradio',
   menuItemRadio: 'menuitemradio',
   option: 'option',
+  radio: 'radio',
   radioButton: 'radio',
+  searchbox: 'searchbox',
   searchBox: 'searchbox',
   slider: 'slider',
+  spinbutton: 'spinbutton',
   spinButton: 'spinbutton',
   switch: 'switch',
   tab: 'tab',
+  textbox: 'textbox',
   textField: 'textbox',
+  treeitem: 'treeitem',
   treeItem: 'treeitem',
   heading: 'heading'
 }
 
-/** Роли, чьё значение показывается после двоеточия (как у headless). */
-const VALUE_ROLES = new Set(['textField', 'searchBox', 'comboBox', 'spinButton', 'slider'])
+/** Роли, чьё значение показывается после двоеточия (как у headless).
+ *  Ключи — оба написания (см. комментарий к AX_ROLE_TO_ARIA). */
+const VALUE_ROLES = new Set([
+  'textField',
+  'searchBox',
+  'comboBox',
+  'spinButton',
+  'slider',
+  'textbox',
+  'searchbox',
+  'combobox',
+  'spinbutton'
+])
 
-/** Корни дерева — сам документ, строку для него headless не печатает. */
-const ROOT_ROLES = new Set(['rootWebArea', 'WebArea', 'document'])
+/** Корни дерева — сам документ, строку для него headless не печатает.
+ *  Реальная роль в Electron 40 — «RootWebArea» с заглавной (живой зонд);
+ *  без неё корень печатался как обычный контейнер и терял отступ верхнего
+ *  уровня (наблюдение Локи: «список плоский»). */
+const ROOT_ROLES = new Set(['RootWebArea', 'rootWebArea', 'WebArea', 'document'])
 
 const NAME_CAP = 200
 const VALUE_CAP = 80

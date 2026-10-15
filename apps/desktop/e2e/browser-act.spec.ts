@@ -233,6 +233,13 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
   },
 
   async input({ act, wit }) {
+    // Фаза 3 (блокер приёмки Локи): поля ввода обязаны попадать в AX-снимок
+    // с рефом — карту ролей гейт обязан сторожить: сами фикстуры действуют
+    // по селекторам и дрейф ролей (поля вырезаны) без этого свидетеля не
+    // ловят (карта была camelCase, реальный CDP даёт строчные textbox).
+    const inv = await act({ kind: 'elements' })
+    const snap = String(inv.snapshot ?? '')
+
     const empty = await act({ kind: 'type', selector: '#empty', text: TYPE_TEXT })
     const emptyValue = await wit<string>('window.__e2e.values.empty')
 
@@ -251,6 +258,12 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
     const arrowKeys = await wit<Array<{ key: string }>>('window.__e2e.keys.filter(k => k.key === "ArrowLeft")')
 
     return [
+      {
+        label: 'snapshot carries textboxes with refs',
+        success: true,
+        witnessOk: /^- textbox .*\[ref=e\d+\]$/m.test(snap),
+        detail: `textboxLines=${(snap.match(/^- textbox .*$/gm) ?? []).length} head: ${snap.split('\n').slice(0, 3).join(' | ').slice(0, 200)}`
+      },
       {
         label: 'type into empty',
         success: Boolean(empty.success),
