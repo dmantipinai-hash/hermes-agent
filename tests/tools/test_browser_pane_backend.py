@@ -182,6 +182,26 @@ def test_pane_navigate_polls_until_ready(monkeypatch):
     assert bridge.payloads[0]["action"] == "elements"
 
 
+def test_pane_navigate_tab_closed_is_retryable(monkeypatch):
+    """Баг Локи 17.10: панель пересоздала вкладку — navigate гасло 'tab closed'
+    при живой вкладке. Ретрай ждёт re-register (или честный таймаут)."""
+    monkeypatch.setattr(pane.desktop_ui, "available", lambda: True)
+    monkeypatch.setattr(pane.desktop_ui, "emit", lambda e, p: True)
+    monkeypatch.setattr(pane.time, "sleep", lambda s: None)
+    bridge = FakeBridge(
+        [
+            v2("failed", error="tab closed"),  # вкладка пересоздаётся
+            v2("done", result={"snapshot": "- button \"Cart\" [ref=e1]", "url": "https://shop.test/cart", "title": "Cart"}),
+        ]
+    )
+
+    out = json.loads(pane.pane_navigate("https://shop.test/cart", bridge))
+
+    assert out["success"] is True
+    assert out["url"] == "https://shop.test/cart"
+    assert len(bridge.payloads) == 2
+
+
 def test_pane_navigate_takeover_is_terminal(monkeypatch):
     _fake = None
     monkeypatch.setattr(pane.desktop_ui, "available", lambda: True)
