@@ -15,7 +15,7 @@
  */
 
 import { BrowserHostInput, type CdpVerbOutcome } from './browser-host-input'
-import { type BrowserActionLogEntry } from './browser-host-journal'
+import { type BrowserActionLogEntry, type BrowserJournalActor, type BrowserJournalEvent } from './browser-host-journal'
 import {
   BROWSER_GUEST_PARTITION,
   BROWSER_HOST_CDP_ATTACH,
@@ -272,7 +272,9 @@ export class BrowserHostCore {
     const tab = this.tabs.get(tabId)
 
     if (tab) {
+      const from = tab.owner
       tab.owner = owner
+      this.journal(tab, { actor: 'system', event: 'owner', from, to: owner })
     }
   }
 
@@ -287,8 +289,18 @@ export class BrowserHostCore {
       return { ok: false, error: 'no such tab' }
     }
 
+    const before = tab.taskMode
+
     if (scope === 'task') {
       tab.taskMode = mode === 'confirm' ? null : mode
+      this.journal(tab, {
+        actor: 'user',
+        event: 'mode',
+        mode,
+        scope,
+        from: before ?? 'default',
+        to: mode
+      })
 
       return { ok: true }
     }
@@ -313,6 +325,7 @@ export class BrowserHostCore {
 
     this.deps.saveSiteMode(host, mode)
     tab.taskMode = null
+    this.journal(tab, { actor: 'user', event: 'mode', mode, scope, host })
 
     return { ok: true }
   }
@@ -675,8 +688,11 @@ export class BrowserHostCore {
           if (tab.events.length > EVENT_RING) {
             tab.events.splice(0, tab.events.length - EVENT_RING)
           }
+
+          this.journal(tab, { actor: 'page', event: 'dialog_open', message: tab.dialogOpen.message })
         } else if (method === 'Page.javascriptDialogClosed') {
           tab.dialogOpen = null
+          this.journal(tab, { actor: 'page', event: 'dialog_close' })
         }
       })
       dbg.attach('1.3')
@@ -691,6 +707,23 @@ export class BrowserHostCore {
       tab.attached = true
     } catch (err) {
       tab.attachFailed = String((err as Error)?.message ?? err)
+    }
+  }
+
+  /** Одна запись двустороннего журнала (фаза 4.1-D): агент/человек/система/
+   *  страница на общей шкале. Сбой журнала НЕ ломает действие. */
+  private journal(
+    tab: GuestTab,
+    entry: Omit<BrowserActionLogEntry, 'at' | 'tabId'> & { actor: BrowserJournalActor }
+  ): void {
+    if (!this.deps.appendJournal) {
+      return
+    }
+
+    try {
+      this.deps.appendJournal({ at: this.deps.now(), tabId: tab.tabId, ...entry })
+    } catch {
+      // Журнал не должен ломать действие.
     }
   }
 
@@ -720,26 +753,18 @@ export class BrowserHostCore {
 
     this.results.set(entry.actionId, wrapped)
 
-    // Журнал действий (фаза 4.0): все действия, не только guarded — из него
-    // растёт и аудит, и сводка качества. Хост вкладки мог уже уйти — берём
-    // последний известный URL из кольца событий.
-    if (this.deps.appendJournal) {
-      try {
-        this.deps.appendJournal({
-          at: this.deps.now(),
-          actionId: entry.actionId,
-          tabId: tab.tabId,
-          kind: String(entry.payload.kind ?? ''),
-          verdict: wrapped.verdict,
-          path: wrapped.path,
-          reason: typeof wrapped.reason === 'string' ? wrapped.reason : undefined,
-          url: [...tab.events].reverse().find(e => e.url)?.url,
-          error: typeof wrapped.error === 'string' ? wrapped.error : undefined
-        })
-      } catch {
-        // Журнал не должен ломать действие.
-      }
-    }
+    // Журнал (фаза 4.0): все действия агента, не только guarded — из него
+    // растёт и аудит, и сводка качества.
+    this.journal(tab, {
+      actor: 'agent',
+      actionId: entry.actionId,
+      kind: String(entry.payload.kind ?? ''),
+      verdict: wrapped.verdict,
+      path: wrapped.path,
+      reason: typeof wrapped.reason === 'string' ? wrapped.reason : undefined,
+      url: [...tab.events].reverse().find(e => e.url)?.url,
+      error: typeof wrapped.error === 'string' ? wrapped.error : undefined
+    })
 
     entry.resolve(wrapped)
     this.drain(tab)
@@ -833,6 +858,17 @@ export class BrowserHostCore {
     if (tab.events.length > EVENT_RING) {
       tab.events.splice(0, tab.events.length - EVENT_RING)
     }
+
+    // Журнал (4.1-D): навигации/попапы — актёр «страница» (кто инициировал
+    // — человек кликом или агент действием — видно по соседним записям
+    // агента на той же шкале).
+    if (kind === 'nav' || kind === 'popup' || kind === 'crash' || kind === 'detach') {
+      this.journal(tab, {
+        actor: kind === 'crash' || kind === 'detach' ? 'system' : 'page',
+        event: kind as BrowserJournalEvent,
+        url
+      })
+    }
   }
 
   private wireGuestEvents(tab: GuestTab): void {
@@ -884,6 +920,14 @@ export class BrowserHostCore {
         if (tab.events.length > EVENT_RING) {
           tab.events.splice(0, tab.events.length - EVENT_RING)
         }
+
+        // Журнал (4.1-D): человек взял руль — какая клавиша/клик, где.
+        this.journal(tab, {
+          actor: 'user',
+          event: 'takeover',
+          input: String(input.type ?? ''),
+          url: [...tab.events].reverse().find(e => e.url)?.url
+        })
       }
     })
 
