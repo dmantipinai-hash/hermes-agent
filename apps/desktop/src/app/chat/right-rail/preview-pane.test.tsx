@@ -115,6 +115,35 @@ describe('PreviewPane console state', () => {
 
   // The bar is chrome for a LIVE page. A file peek, an artifact, and remote
   // HTML in a sandboxed iframe have no webview to navigate.
+  // Фаза 4.1-D (баг Локи «tab closed»): preview.open с новым адресом на ТОЙ ЖЕ
+  // вкладке — навигация живого гостя. Пересоздание убивало webContents и
+  // гасило действие агента в полёте («tab closed» при живой вкладке).
+  it('navigates the live webview in place instead of recreating it', async () => {
+    const tabId = 'url:browser'
+    const targetA = { kind: 'url', label: 'A', source: 'https://shop.test/product', url: 'https://shop.test/product' } as const
+
+    let rendered!: ReturnType<typeof render>
+
+    await act(async () => {
+      rendered = render(<PreviewPane tabId={tabId} target={targetA} />)
+    })
+
+    const webview = rendered.container.querySelector('webview') as HTMLElement & Record<string, unknown>
+    const loadURL = vi.fn(async () => undefined)
+
+    Object.assign(webview, { getURL: () => 'https://shop.test/product', loadURL })
+
+    await act(async () => {
+      rendered.rerender(
+        <PreviewPane tabId={tabId} target={{ ...targetA, label: 'Cart', source: 'https://shop.test/cart', url: 'https://shop.test/cart' }} />
+      )
+    })
+
+    expect(loadURL).toHaveBeenCalledWith('https://shop.test/cart')
+    expect(rendered.container.querySelector('webview')).toBe(webview)
+
+  })
+
   it('shows the browser bar only for a live webview preview', async () => {
     let rendered!: ReturnType<typeof render>
     await act(async () => {

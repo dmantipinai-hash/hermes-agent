@@ -51,7 +51,11 @@ NAV_POLL_INTERVAL_S = 1.2
 # Ответы, означающие «панель ещё едет» (регистрация гостя / холодный старт) —
 # навигация поллит до таймаута; всё остальное (handoff, takeover, диалог)
 # терминально и возвращается сразу.
-_RETRYABLE_PANE_ERRORS = ("no preview tab", "preview tab is not open", "timed out")
+# «tab closed» — панель пересоздаёт вкладку (ре-регистрация по dom-ready):
+# честно подождать нового гостя, а не рапортовать о смерти вкладки (баг
+# Локи 17.10 — реальная навигация больше вкладку не убивает, но другие
+# пути пересоздания остались).
+_RETRYABLE_PANE_ERRORS = ("no preview tab", "preview tab is not open", "tab closed", "timed out")
 
 
 def _pane_answer_retryable(answer: Dict[str, Any]) -> bool:

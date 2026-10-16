@@ -210,6 +210,11 @@ export function PreviewPane({ embedded = false, onRestartServer, reloadRequest =
   const lastRestartEventRef = useRef('')
   const previewContentRef = useRef<HTMLDivElement | null>(null)
   const webviewRef = useRef<PreviewWebview | null>(null)
+  /** Фаза 4.1-D: вкладка, под которую создан текущий webview — чтобы смена
+   *  адреса на ТОЙ ЖЕ вкладке была навигацией гостя, а не пересозданием. */
+  const webviewTabRef = useRef<null | string>(null)
+  const targetUrlRef = useRef(target.url)
+  targetUrlRef.current = target.url
   const previewServerRestart = useStore($previewServerRestart)
   const guardMode = useStore($browserGuardMode)
   const consoleHeight = useStore(consoleState.$height)
@@ -716,7 +721,8 @@ export function PreviewPane({ embedded = false, onRestartServer, reloadRequest =
 
     host.replaceChildren()
     webviewRef.current = null
-    setCurrentUrl(target.url)
+    webviewTabRef.current = tabId ?? null
+    setCurrentUrl(targetUrlRef.current)
     setDevtoolsOpen(false)
     setHistory({ back: false, forward: false })
     setLoadError(null)
@@ -737,7 +743,7 @@ export function PreviewPane({ embedded = false, onRestartServer, reloadRequest =
     // попап-фикс раунда 10 не доходит до панели. Само окно deny'ится в хендлере,
     // так что атрибут лишь открывает хендлеру дорогу, а не сайтам — окна.
     webview.setAttribute('allowpopups', '')
-    webview.setAttribute('src', target.url)
+    webview.setAttribute('src', targetUrlRef.current)
     webview.setAttribute('webpreferences', 'contextIsolation=yes,nodeIntegration=no,sandbox=yes')
 
     const onConsole = (event: Event) => {
@@ -964,7 +970,52 @@ export function PreviewPane({ embedded = false, onRestartServer, reloadRequest =
       webview.removeEventListener('did-stop-loading', onStop)
       webview.remove()
     }
-  }, [appendConsoleEntry, consoleState, copy, isRemoteHtml, isWebPreview, tabId, target.url])
+    // Фаза 4.1-D: target.url НЕ в зависимостях — смена адреса той же вкладки
+    // навигирует живой гость (эффект ниже), а пересоздание здесь убивало
+    // webContents + регистрацию в BrowserHost: «tab closed» при живой
+    // вкладке гасил действие агента в полёте (баг Локи 17.10, Маркет).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [appendConsoleEntry, consoleState, copy, isRemoteHtml, isWebPreview, tabId])
+
+  // Фаза 4.1-D: навигация на месте — preview.open с новым адресом на ТОЙ ЖЕ
+  // браузерной вкладке зовёт loadURL живого гостя. Гость и его регистрация в
+  // main переживают смену адреса; действия агента в полёте не гаснут.
+  useEffect(() => {
+    const webview = webviewRef.current
+
+    if (!webview || webviewTabRef.current !== tabId || !isWebPreview || isRemoteHtml || target.kind !== 'url') {
+      return
+    }
+
+    // getURL/loadURL на неприкреплённом госте БРОСАЮТ синхронно («must be
+    // attached … dom-ready») — эффект падал и error-boundary гасил панель
+    // (гейт 4.1-D поймал на всех клетках). Пустой URL = первый груз ведёт src.
+    let current = ''
+
+    try {
+      current = webview.getURL?.() ?? ''
+    } catch {
+      current = ''
+    }
+
+    if (!current || current === target.url) {
+      return
+    }
+
+    setCurrentUrl(target.url)
+    setHistory({ back: false, forward: false })
+    setLoadError(null)
+    setLoading(true)
+
+    try {
+      void Promise.resolve(webview.loadURL?.(target.url)).catch(() => {
+        // Гонка с закрытием вкладки — did-fail-load скажет своё, реестр в main
+        // останется честным: гость жив.
+      })
+    } catch {
+      // Синхронный бросок неприкреплённого гостя — src уже ведёт куда надо.
+    }
+  }, [isRemoteHtml, isWebPreview, tabId, target.kind, target.url])
 
   return (
     <aside
