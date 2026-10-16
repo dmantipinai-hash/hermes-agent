@@ -654,6 +654,89 @@ test('фаза 4.0 (D): mouseMove и прокрутка — не руль', asyn
   assertEq((await fine).verdict, 'done')
 })
 
+// ── фаза 4.1-D: двусторонний журнал (агент/человек/система/страница) ──────
+
+function journalHarness() {
+  const entries: Array<Record<string, unknown>> = []
+  const guest = fakeGuest(11, 7)
+  const core = new BrowserHostCore(
+    makeDeps({
+      webContentsFromId: id => (id === 11 ? guest : undefined),
+      appendJournal: entry => {
+        entries.push(entry as unknown as Record<string, unknown>)
+      }
+    })
+  )
+  const registered = core.register({ tabId: 'url:browser', webContentsId: 11 }, 7)
+
+  if (!registered.ok) {
+    throw new Error('register failed: ' + registered.error)
+  }
+
+  return { core, entries, guest }
+}
+
+test('журнал 4.1-D: действие агента — actor agent с вердиктом', async () => {
+  const { core, entries } = journalHarness()
+
+  const act = core.act({ actionId: 'j1', payload: { kind: 'elements' } })
+  await tick()
+  core.actResult('j1', { success: true, acted: 'read' })
+  await act
+
+  const agentEntry = entries.find(e => e.actor === 'agent')
+
+  assertOk(agentEntry, 'агентская запись есть')
+  assertEq(agentEntry!.actionId, 'j1')
+  assertEq(agentEntry!.kind, 'elements')
+  assertOk(Boolean(agentEntry!.at && agentEntry!.tabId), 'шкала времени и вкладка на месте')
+})
+
+test('журнал 4.1-D: перехват руля — actor user с типом ввода', async () => {
+  const { core, entries, guest } = journalHarness()
+
+  guest.__fire('did-navigate', 'https://shop.test/cart')
+  guest.__fire('input-event', { type: 'mouseDown' })
+
+  const takeover = entries.find(e => e.event === 'takeover')
+
+  assertOk(takeover, 'запись перехвата есть')
+  assertEq(takeover!.actor, 'user')
+  assertEq(takeover!.input, 'mouseDown')
+  assertEq(takeover!.url, 'https://shop.test/cart')
+})
+
+test('журнал 4.1-D: режим и владелец — человек и система', async () => {
+  const { core, entries } = journalHarness()
+
+  core.setMode('url:browser', 'auto', 'task')
+  const mode = entries.find(e => e.event === 'mode')
+
+  assertEq(mode!.actor, 'user')
+  assertEq(mode!.mode, 'auto')
+  assertEq(mode!.scope, 'task')
+
+  core.setOwner('url:browser', 'agent')
+  const owner = entries.find(e => e.event === 'owner')
+
+  assertEq(owner!.actor, 'system')
+  assertEq(owner!.from, 'agent')
+  assertEq(owner!.to, 'agent')
+})
+
+test('журнал 4.1-D: навигация страницы — actor page, одна на смену URL', async () => {
+  const { core, entries, guest } = journalHarness()
+
+  guest.__fire('did-navigate', 'https://a.test/1')
+  guest.__fire('did-navigate', 'https://a.test/1') // дубль в 100мс — глотается
+  guest.__fire('did-navigate', 'https://b.test/2')
+
+  const navs = entries.filter(e => e.event === 'nav')
+
+  assertEq(navs.length, 2, 'дедуп работает, две навигации — две записи')
+  assertEq(navs.every(e => e.actor === 'page'), true)
+})
+
 test('фаза 4.0: getMode — эффективный режим для кнопки 🛡/⚡', async () => {
   const siteModes: Record<string, 'auto' | 'confirm'> = {}
   const guest = fakeGuest(11, 7)

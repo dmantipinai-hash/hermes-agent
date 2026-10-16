@@ -3,22 +3,60 @@
  * браузера — каждая запись о settle'd действии, не только guarded. Из него
  * растут и аудит (§5.7 старой спеки), и недельная сводка качества (доля
  * done/failed по глаголам и доменам — шаг 6). jsonl с ротацией по размеру.
+ *
+ * Фаза 4.1-D (предложение Дмитрия): журнал ДВУСТОРОННИЙ — помимо действий
+ * агента пишутся действия человека (перехват руля, смена режима), системы
+ * (смена владельца) и страницы (навигации, попапы, диалоги, сбои) на той
+ * же шкале времени. Разбор инцидента «агент против человека» читается как
+ * хроника: не всегда агент виноват — для продуктовых решений о интерфейсе
+ * нужно видеть обе стороны. Файл: ~/.hermes/logs/browser-actions.jsonl.
  */
 
 import { appendFileSync, mkdirSync, renameSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
+export type BrowserJournalActor = 'agent' | 'user' | 'system' | 'page'
+
+/** События не-агентных записей (фаза 4.1-D): кто двигал браузер помимо
+ *  агента — человек (руль/режим/перехват), система, сама страница. */
+export type BrowserJournalEvent =
+  | 'takeover'
+  | 'owner'
+  | 'mode'
+  | 'nav'
+  | 'popup'
+  | 'dialog_open'
+  | 'dialog_close'
+  | 'crash'
+  | 'detach'
+
 export interface BrowserActionLogEntry {
   at: number
-  actionId: string
   tabId: string
-  kind: string
-  verdict: string
+  /** Кто действовал. Одна шкала времени для агента и человека — чтобы
+   *  разбор «кто виноват» читался как хроника, а не сопоставление двух
+   *  логов (фаза 4.1-D, предложение Дмитрия). */
+  actor: BrowserJournalActor
+  // ── действия агента (actor === 'agent') ──
+  actionId?: string
+  kind?: string
+  verdict?: string
   path?: string
   reason?: string
   url?: string
   error?: string
+  // ── события остальных актёров ──
+  event?: BrowserJournalEvent
+  /** owner: from → to. dialog: текст. */
+  from?: string
+  to?: string
+  mode?: string
+  scope?: string
+  host?: string
+  /** takeover: тип ввода человека (mouseDown/keyDown…). */
+  input?: string
+  message?: string
 }
 
 /** Зеркалит resolveHermesHome из main.ts (env → ~/.hermes): журнал лежит
