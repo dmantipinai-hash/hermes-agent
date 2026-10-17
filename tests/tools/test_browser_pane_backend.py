@@ -271,6 +271,26 @@ def test_pane_navigate_without_desktop_is_honest(monkeypatch):
 
 # ── маршрутизация глаголов browser_* ──────────────────────────────────────
 
+def test_registry_lambdas_carry_pane_bridge():
+    """Дыра 4.1-A (живой факт Локи 17.10): функции глаголов патчили pane_bridge,
+    а РЕГИСТРАЦИОННЫЕ лямбды — нет: e2e гоняет через renderer-хук (мимо
+    реестра), прямые юниты зовут функции (мимо лямбд) — слой проводки не
+    видел ни один тест, и desktop-сессии тихо уходили в headless. Этот тест
+    диспетчерит через registry.dispatch — ровно тот слой."""
+    from tools.registry import registry
+
+    bridge = FakeBridge([v2("done", acted="went back")])
+    pane.resolve_navigate_backend("rt-lam", bridge)  # задача залипла в pane
+
+    out = json.loads(registry.dispatch("browser_back", {}, task_id="rt-lam", pane_bridge=bridge))
+
+    assert out["backend"] == "desktop-pane", "лямбда не передала pane_bridge — проводка потеряна"
+    assert out["success"] is True
+    assert bridge.payloads[0]["action"] == "back"
+
+
+
+
 def _fake_desktop(monkeypatch):
     monkeypatch.setattr(pane.desktop_ui, "available", lambda: True)
     monkeypatch.setattr(pane.desktop_ui, "emit", lambda e, p: True)
