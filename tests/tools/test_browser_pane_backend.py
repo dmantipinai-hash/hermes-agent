@@ -23,15 +23,19 @@ def v2(verdict="done", **fields):
 
 
 class FakeBridge:
-    """Последовательные ответы; после исчерпания — v2 done."""
+    """Последовательные ответы; после исчерпания — повтор последнего
+    (установившаяся страница отвечает одинаково)."""
 
     def __init__(self, answers):
         self.answers = list(answers)
+        self.last_answer = v2()
         self.payloads = []
 
     def __call__(self, payload):
         self.payloads.append(payload)
-        return self.answers.pop(0) if self.answers else v2()
+        if self.answers:
+            self.last_answer = self.answers.pop(0)
+        return self.last_answer
 
 
 @pytest.fixture(autouse=True)
@@ -169,6 +173,7 @@ def test_pane_navigate_polls_until_ready(monkeypatch):
             v2("uncertain", error="the page did not answer the inventory read"),  # страница грузится
             v2("failed", error="preview tab is not open"),  # регистрация ещё едет
             v2("done", result={"snapshot": "- button \"Go\" [ref=e1]", "url": "https://x.test/", "title": "X"}),
+            # второе подтверждение того же url — оседание (свежесть 4.1-E2)
         ]
     )
     monkeypatch.setattr(pane.time, "sleep", lambda s: None)
@@ -199,7 +204,48 @@ def test_pane_navigate_tab_closed_is_retryable(monkeypatch):
 
     assert out["success"] is True
     assert out["url"] == "https://shop.test/cart"
+    # ретрай + подтверждение оседания url
+    assert len(bridge.payloads) == 3
+
+
+def test_pane_navigate_waits_for_fresh_ax(monkeypatch):
+    """Хвост D1 (Локи 17.10): первый ответ после смены адреса СМЕШАННЫЙ —
+    url новой страницы, AX-тело старой. navigate обязан вернуть второе,
+    свежее чтение, а не первое."""
+    monkeypatch.setattr(pane.desktop_ui, "available", lambda: True)
+    monkeypatch.setattr(pane.desktop_ui, "emit", lambda e, p: True)
+    monkeypatch.setattr(pane.time, "sleep", lambda s: None)
+    bridge = FakeBridge(
+        [
+            v2("done", result={"snapshot": "СТАРЫЙ Wikipedia", "url": "https://ddg.test/?q=x", "title": "DDG"}),
+            v2("done", result={"snapshot": "- button \"Fresh\" [ref=e1]", "url": "https://ddg.test/?q=x", "title": "DDG"}),
+        ]
+    )
+
+    out = json.loads(pane.pane_navigate("https://ddg.test/?q=x", bridge))
+
+    assert out["success"] is True
+    assert "Fresh" in out["snapshot"], "вернулся первый (устаревший) снимок"
     assert len(bridge.payloads) == 2
+
+
+def test_pane_navigate_waits_redirect_chain_to_settle(monkeypatch):
+    """/cart → /my/cart: снимать, когда url осел, а не на первом скачке."""
+    monkeypatch.setattr(pane.desktop_ui, "available", lambda: True)
+    monkeypatch.setattr(pane.desktop_ui, "emit", lambda e, p: True)
+    monkeypatch.setattr(pane.time, "sleep", lambda s: None)
+    bridge = FakeBridge(
+        [
+            v2("done", result={"snapshot": "транзит", "url": "https://shop.test/cart", "title": "t"}),
+            v2("done", result={"snapshot": "корзина", "url": "https://shop.test/my/cart", "title": "Cart"}),
+            v2("done", result={"snapshot": "- button \"Оформить\" [ref=e1]", "url": "https://shop.test/my/cart", "title": "Cart"}),
+        ]
+    )
+
+    out = json.loads(pane.pane_navigate("https://shop.test/cart", bridge))
+
+    assert out["url"] == "https://shop.test/my/cart"
+    assert "Оформить" in out["snapshot"]
 
 
 def test_pane_navigate_takeover_is_terminal(monkeypatch):

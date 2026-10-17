@@ -169,15 +169,33 @@ def pane_navigate(url: str, bridge: Callable, label: str = "") -> str:
     deadline = time.monotonic() + NAV_PANE_TIMEOUT_S
     last: Dict[str, Any] = {}
     terminal: Optional[Dict[str, Any]] = None
+    # Свежесть снимка (хвост D1, Локи 17.10): сразу после смены адреса
+    # location.href уже новый, а AX-дерево ещё старое — ответ приходит
+    # СМЕШАННЫЙ (url новой страницы + тело прежней), и клик по таким рефам
+    # ушёл бы в прошлое. Ждём ДВА успешных инвентаря подряд с одним url:
+    # редирект-цепочки (/cart → /my/cart) тоже досматриваются до оседания.
+    last_success: Optional[Dict[str, Any]] = None
+    stable_url: Optional[str] = None
+    stable_count = 0
 
     while time.monotonic() < deadline:
         answer = pane_act("elements", bridge)
         last = answer
 
         if answer.get("success") or answer.get("verdict") == "done":
-            return json.dumps(_adapt_snapshot_like(answer), ensure_ascii=False)
+            result = _snapshot_payload(answer)
+            answer_url = str(result.get("url") or answer.get("url") or "")
 
-        if not _pane_answer_retryable(answer):
+            if answer_url and answer_url == stable_url:
+                stable_count += 1
+            else:
+                stable_url = answer_url or None
+                stable_count = 1
+            last_success = answer
+
+            if stable_count >= 2:
+                return json.dumps(_adapt_snapshot_like(answer), ensure_ascii=False)
+        elif not _pane_answer_retryable(answer):
             # handoff / takeover / диалог — приговор 4.0, ждать смысла нет.
             terminal = answer
             break
@@ -187,6 +205,16 @@ def pane_navigate(url: str, bridge: Callable, label: str = "") -> str:
     if terminal is not None:
         adapted = _adapt_action(terminal)
         adapted.setdefault("url", url)
+        return json.dumps(adapted, ensure_ascii=False)
+
+    if last_success is not None:
+        # Не осел за бюджет (тяжёлая страница/долгий редирект) — честный
+        # поздний снимок с пометкой лучше молчаливого таймаута.
+        adapted = _adapt_snapshot_like(last_success)
+        adapted["note"] = (
+            "the page kept navigating past the settle budget — the snapshot is the latest stable read; "
+            "call browser_snapshot again before acting on refs"
+        )
         return json.dumps(adapted, ensure_ascii=False)
 
     return _pane_error(
