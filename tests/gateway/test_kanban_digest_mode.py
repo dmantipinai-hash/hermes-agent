@@ -1,10 +1,11 @@
-"""Дайджест-режим доставки канбан-уведомлений (задание Локи 10.10, вечер).
+"""Дайджест-режим доставки канбан-уведомлений (ТЗ 10.10 + v1.1 от 19.10).
 
-delivery_mode='digest': небыстрые wake-события копятся в персистентный
-буфер (kanban_digest_queue) и раз в окно digest_window приходят ОДНОЙ
-побудкой-сводкой; срочные виды (blocked/gave_up/crashed/block_loop_detected/
-blocker_triage_done) будят мгновенно как раньше. Откат — digest_window: 0
-или режим notify+wake в подписке.
+v1.1 (живой кейс 19.10): completed/timed_out переведены в срочные —
+«работник закончил/умер» будит мгновенно (это ключевой сигнал оркестратора:
+приёмка, переприёмка, следующие карточки); буферизация на них стоила 59–62
+мин слепоты и перекладывала опрос «что там?» на владельца. Механизм буфера
+(персистентная очередь + часовая сводка) остаётся в коде для несрочных
+wake-видов — покрыт посевом очереди напрямую.
 """
 
 from __future__ import annotations
@@ -88,6 +89,15 @@ def _complete(tid):
         conn.close()
 
 
+def _emit_event(tid, kind):
+    conn = kb.connect()
+    try:
+        with kb.write_txn(conn):
+            kb._append_event(conn, tid, kind, {})
+    finally:
+        conn.close()
+
+
 def _buffer_rows():
     conn = kb.connect()
     try:
@@ -96,6 +106,19 @@ def _buffer_rows():
                 "SELECT * FROM kanban_digest_queue ORDER BY id"
             ).fetchall()
         ]
+    finally:
+        conn.close()
+
+
+def _seed_buffer(task_id="t_seed", kind="completed"):
+    conn = kb.connect()
+    try:
+        kb.digest_enqueue(
+            conn, board=None, task_id=task_id, event_id=1, kind=kind,
+            title="посеянное", platform="telegram", chat_id="chat-1",
+            thread_id=None, notifier_profile="", chat_type="dm",
+            user_id=None, user_id_alt=None,
+        )
     finally:
         conn.close()
 
@@ -126,11 +149,11 @@ def _kanban_home(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Буферизация и мгновенная срочность
+# v1.1 (19.10): «сдал/умер» — срочные, мгновенная побудка
 # ---------------------------------------------------------------------------
 
 
-def test_digest_buffers_completed_and_skips_wake(monkeypatch):
+def test_completed_wakes_immediately_in_digest(monkeypatch):
     adapter = RecordingAdapter()
     runner = _make_runner(adapter)
     tid = _digest_task("digest")
@@ -138,14 +161,39 @@ def test_digest_buffers_completed_and_skips_wake(monkeypatch):
 
     _run_one_notifier_tick(monkeypatch, runner)
 
-    rows = _buffer_rows()
-    assert len(rows) == 1, "completed в digest-режиме буферизуется"
-    assert rows[0]["task_id"] == tid and rows[0]["kind"] == "completed"
-    assert adapter.handled == [], "побудки в этом тике быть не должно"
-    assert adapter.sent == [], "текстовый пинг для wake-вида подавлен (дедуп 02.10)"
+    assert adapter.handled, "completed — срочный: побудка мгновенная, без окна"
+    assert _buffer_rows() == [], "completed больше не буферизуется"
 
 
-def test_digest_urgent_blocked_wakes_immediately(monkeypatch):
+def test_timed_out_wakes_immediately_in_digest(monkeypatch):
+    adapter = RecordingAdapter()
+    runner = _make_runner(adapter)
+    tid = _digest_task("digest")
+    _emit_event(tid, "timed_out")
+
+    _run_one_notifier_tick(monkeypatch, runner)
+
+    assert adapter.handled, "timed_out — срочный: побудка мгновенная"
+    assert _buffer_rows() == []
+
+
+def test_no_duplicate_digest_after_urgent_wake(monkeypatch):
+    """Событие, разбудившее срочно, не повторяется следующим дайджестом."""
+    adapter = RecordingAdapter()
+    runner = _make_runner(adapter)
+    tid = _digest_task("digest")
+    _complete(tid)
+
+    _run_one_notifier_tick(monkeypatch, runner)
+    _age_buffer(7200)  # даже если бы что-то осело в буфер — окно давно истекло
+    runner._running = True
+    _run_one_notifier_tick(monkeypatch, runner)
+
+    assert adapter.handled, "первая (срочная) побудка была"
+    assert _buffer_rows() == [], "в буфере ничего не осело, дублей нет"
+
+
+def test_blocked_still_urgent(monkeypatch):
     adapter = RecordingAdapter()
     runner = _make_runner(adapter)
     tid = _digest_task("digest")
@@ -158,8 +206,13 @@ def test_digest_urgent_blocked_wakes_immediately(monkeypatch):
 
     _run_one_notifier_tick(monkeypatch, runner)
 
-    assert adapter.handled, "blocked — срочный вид, побудка мгновенная"
-    assert _buffer_rows() == [], "срочное событие не буферизуется"
+    assert adapter.handled, "blocked — срочный, побудка мгновенная"
+    assert _buffer_rows() == []
+
+
+# ---------------------------------------------------------------------------
+# Режимы: деградация и регрессия
+# ---------------------------------------------------------------------------
 
 
 def test_digest_window_zero_disables_buffering(monkeypatch):
@@ -188,44 +241,33 @@ def test_notify_wake_mode_unchanged(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Сводка: одно окно — одна побудка
+# Механизм буфера (для несрочных wake-видов): очередь напрямую
 # ---------------------------------------------------------------------------
 
 
 def test_digest_flush_one_summary_wake(monkeypatch):
     adapter = RecordingAdapter()
     runner = _make_runner(adapter)
-    tids = [_digest_task("digest", title=f"фаза {i}") for i in range(3)]
-    for tid in tids:
-        _complete(tid)
+    for i in range(3):
+        _seed_buffer(task_id=f"t_seed_{i}")
 
-    # Все три события буферизуются первым тиком.
-    _run_one_notifier_tick(monkeypatch, runner)
-    assert len(_buffer_rows()) == 3
-    assert adapter.handled == []
-
-    # Окно истекло — следующий тик отдаёт ОДНУ сводку со всеми строками.
     _age_buffer(7200)
-    runner._running = True
     _run_one_notifier_tick(monkeypatch, runner)
 
     wakes = adapter.handled
     assert len(wakes) == 1, "ровно одна побудка-сводка"
     text = wakes[0].text
     assert "Канбан-дайджест" in text
-    for tid in tids:
-        assert tid in text
+    for i in range(3):
+        assert f"t_seed_{i}" in text
     assert _buffer_rows() == [], "буфер очищен после успешной доставки"
 
 
 def test_digest_flush_not_due_silent(monkeypatch):
     adapter = RecordingAdapter()
     runner = _make_runner(adapter)
-    _complete(_digest_task("digest"))
+    _seed_buffer()
 
-    _run_one_notifier_tick(monkeypatch, runner)
-    # Окно НЕ истекло (событие свежее) — тишина, буфер копится.
-    runner._running = True
     _run_one_notifier_tick(monkeypatch, runner)
 
     assert adapter.handled == [], "недозревшее окно = нет побудки"
@@ -235,11 +277,9 @@ def test_digest_flush_not_due_silent(monkeypatch):
 def test_digest_flush_failure_keeps_buffer(monkeypatch):
     adapter = FailingWakeAdapter()
     runner = _make_runner(adapter)
-    _complete(_digest_task("digest"))
-
-    _run_one_notifier_tick(monkeypatch, runner)
+    _seed_buffer()
     _age_buffer(7200)
-    runner._running = True
+
     _run_one_notifier_tick(monkeypatch, runner)
 
     assert len(_buffer_rows()) == 1, "неудачная доставка сводки не теряет события"
@@ -249,12 +289,14 @@ def test_digest_flush_failure_keeps_buffer(monkeypatch):
 def test_digest_restart_midwindow_buffer_survives(monkeypatch):
     """Перезапуск гейтвея в середине окна: буфер персистентен, сводка после старта."""
     runner = _make_runner(RecordingAdapter())  # «первый процесс»
-    _complete(_digest_task("digest"))
-    _run_one_notifier_tick(monkeypatch, runner)
-    assert len(_buffer_rows()) == 1
+    _seed_buffer()
+    _age_buffer(1800)  # окно наполовину прошло
 
-    _age_buffer(7200)
-    adapter2 = RecordingAdapter()              # «перезапуск»: новый раннер/адаптер
+    _run_one_notifier_tick(monkeypatch, runner)
+    assert len(_buffer_rows()) == 1, "недозревшее окно молчит"
+
+    _age_buffer(3600)
+    adapter2 = RecordingAdapter()              # «перезапуск»: новый раннер
     runner3 = _make_runner(adapter2)
     _run_one_notifier_tick(monkeypatch, runner3)
 

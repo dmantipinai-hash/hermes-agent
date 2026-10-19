@@ -228,9 +228,15 @@ class GatewayKanbanWatchersMixin:
         # плану") and waits for the digest window. Card questions (typed
         # kind=question comments) do not travel this notifier at all — they
         # ride the mailbox circuit with their own immediate wake.
+        # v1.1 (19.10, живой кейс): completed/timed_out moved URGENT — the
+        # worker finishing (or dying on a timeout) IS the orchestrator's
+        # key signal (acceptance, re-review, next cards); buffering them
+        # cost 59–62 min of blindness and pushed the "что там?" polling
+        # onto the owner. Event kind at the enqueue point is "completed"
+        # (the "done" in digest texts is a display label only).
         _DIGEST_URGENT_KINDS = (
             "blocked", "gave_up", "crashed", "block_loop_detected",
-            "blocker_triage_done",
+            "blocker_triage_done", "completed", "timed_out",
         )
         _digest_window = 0
         try:
