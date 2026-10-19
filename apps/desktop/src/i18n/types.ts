@@ -2523,6 +2523,7 @@ export interface Translations {
       guardAskSite: string
       guardAutoTask: string
       guardAutoSite: string
+      handWheelBack: string
       blankPageBody: string
       finishedRestarting: (message?: string) => string
       failedRestarting: (message: string) => string

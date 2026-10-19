@@ -34,6 +34,8 @@ import { useI18n } from '@/i18n'
 
 import { type BrowserGuardMode } from './browser-guard-mode'
 
+type BrowserWheelOwner = 'agent' | 'paused' | 'user'
+
 interface PreviewBrowserBarProps {
   canGoBack: boolean
   canGoForward: boolean
@@ -41,10 +43,14 @@ interface PreviewBrowserBarProps {
   devToolsOpen: boolean
   /** Фаза 4.0: эффективный режим 🛡/⚡ (зеркало main); null — вкладки нет. */
   guardMode: BrowserGuardMode | null
+  /** Фаза 4.1-G: владелец руля; кнопка возврата видна, когда не 'agent'. */
+  wheelOwner: BrowserWheelOwner | null
   loading: boolean
   onBack: () => void
   onForward: () => void
   onGuardMode: (mode: 'auto' | 'confirm', scope: 'site' | 'task') => void
+  /** Фаза 4.1-G: клик человека «Вернуть руль агенту». */
+  onHandWheelBack: () => void
   onNavigate: (url: string) => void
   onOpenExternal: () => void
   onReload: () => void
@@ -106,10 +112,12 @@ export function PreviewBrowserBar({
   consoleOpen,
   devToolsOpen,
   guardMode,
+  wheelOwner,
   loading,
   onBack,
   onForward,
   onGuardMode,
+  onHandWheelBack,
   onNavigate,
   onOpenExternal,
   onReload,
@@ -201,6 +209,16 @@ export function PreviewBrowserBar({
           человек — агенту метод недоступен (main); галочка показывает, откуда
           режим пришёл («на задачу» / «всегда для сайта» / дефолт = 🛡). */}
       <GuardModeButton guardMode={guardMode} onGuardMode={onGuardMode} />
+      {/* Фаза 4.1-G: капкан takeover закрыт — человек возвращает руль одним
+          кликом. Кнопка существует ТОЛЬКО при чужом руле: норма ('agent')
+          не занимает место в баре. */}
+      {wheelOwner && wheelOwner !== 'agent' && (
+        <PaneStripGlyph
+          icon={<span className="text-[0.8125rem] leading-none">↩</span>}
+          label={copy.handWheelBack}
+          onSelect={onHandWheelBack}
+        />
+      )}
       <PaneStripGlyph
         icon={<Codicon name="link-external" size="0.8125rem" />}
         label={t.preview.openInBrowser}

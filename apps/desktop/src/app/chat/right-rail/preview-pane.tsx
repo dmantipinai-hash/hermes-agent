@@ -22,7 +22,14 @@ import { $previewServerRestart, failPreviewServerRestart, type PreviewTarget } f
 
 import { ArtifactPreview } from './preview-artifact'
 import { PreviewBrowserBar } from './preview-browser-bar'
-import { $browserGuardMode, refreshBrowserGuardMode, setBrowserGuardMode } from './browser-guard-mode'
+import {
+  $browserGuardMode,
+  $browserWheelOwner,
+  handBrowserWheelBack,
+  refreshBrowserGuardMode,
+  refreshBrowserWheelOwner,
+  setBrowserGuardMode
+} from './browser-guard-mode'
 import {
   clampConsoleHeight,
   compactUrl,
@@ -217,6 +224,7 @@ export function PreviewPane({ embedded = false, onRestartServer, reloadRequest =
   targetUrlRef.current = target.url
   const previewServerRestart = useStore($previewServerRestart)
   const guardMode = useStore($browserGuardMode)
+  const wheelOwner = useStore($browserWheelOwner)
   const consoleHeight = useStore(consoleState.$height)
   const consoleOpen = useStore(consoleState.$open)
   const [currentUrl, setCurrentUrl] = useState(target.url)
@@ -250,6 +258,21 @@ export function PreviewPane({ embedded = false, onRestartServer, reloadRequest =
       void refreshBrowserGuardMode()
     }
   }, [isWebPreview, isRemoteHtml, currentUrl])
+
+  // Фаза 4.1-G: владелец руля — смена владения НЕ меняет url панели, поэтому
+  // кроме маунта/навигации держим лёгкий поллинг (2 c): кнопка «Вернуть руль»
+  // обязана появиться в баре сразу после takeover человека.
+  useEffect(() => {
+    if (!isWebPreview || isRemoteHtml) {
+      return
+    }
+
+    void refreshBrowserWheelOwner()
+
+    const timer = window.setInterval(() => void refreshBrowserWheelOwner(), 2000)
+
+    return () => window.clearInterval(timer)
+  }, [isWebPreview, isRemoteHtml])
 
   const currentLabel = compactUrl(currentUrl)
 
@@ -1070,10 +1093,12 @@ export function PreviewPane({ embedded = false, onRestartServer, reloadRequest =
             consoleOpen={consoleOpen}
             devToolsOpen={devtoolsOpen}
             guardMode={guardMode}
+            wheelOwner={wheelOwner}
             loading={loading}
             onBack={goBack}
             onForward={goForward}
             onGuardMode={(mode, scope) => void setBrowserGuardMode(mode, scope)}
+            onHandWheelBack={() => void handBrowserWheelBack()}
             onNavigate={navigateTo}
             onOpenExternal={() => void window.hermesDesktop?.openExternal(currentUrl)}
             onReload={reloadPreview}

@@ -604,22 +604,44 @@ test('фаза 4.0 (D): клик человека вне действия — р
   guest.__fire('input-event', { type: 'mouseDown' })
   assertEq(core.tabsSnapshot()[0]?.owner, 'user', 'вкладка перешла человеку')
 
-  // следующее действие — честный отказ с объяснением и событием takeover
-  const blocked = await core.act({ actionId: 't1', payload: { kind: 'elements' } })
+  // ввод — честный отказ с указанием на кнопку возврата (4.1-G)
+  const blocked = await core.act({ actionId: 't1', payload: { kind: 'click', ref: '@e1' } })
   assertEq(blocked.verdict, 'failed')
   assertOk(String(blocked.error).includes('user took the wheel'), 'отказ называет причину')
+  assertOk(String(blocked.error).includes('wheel button'), 'отказ указывает на кнопку возврата')
   assertEq(
     (blocked.events_since_last as Array<{ kind?: string }>).some(e => e.kind === 'takeover'),
     true,
     'событие takeover доставлено ответом'
   )
 
+  // чтение при чужом руле — РАЗРЕШЕНО (4.1-G: агент не слепой)
+  const reading = core.act({ actionId: 't1r', payload: { kind: 'elements' } })
+  await tick()
+  core.actResult('t1r', { success: true, acted: 'read' })
+  assertEq((await reading).verdict, 'done', 'elements читает страницу при чужом руле')
+
   // клавиатура человека — тоже руль (сырой keyDown)
   const { guest: g2, core: c2 } = harness()
   g2.__fire('input-event', { type: 'rawKeyDown', key: 'x' })
-  const blocked2 = await c2.act({ actionId: 't2', payload: { kind: 'elements' } })
+  const blocked2 = await c2.act({ actionId: 't2', payload: { kind: 'press', key: 'Enter' } })
   assertEq(blocked2.verdict, 'failed')
   assertOk(String(blocked2.error).includes('user took the wheel'), 'клавиша тоже берёт руль')
+})
+
+test('фаза 4.1-G: elements при чужом руле — read-only, getOwner для кнопки', async () => {
+  const { core, guest } = harness()
+
+  guest.__fire('did-navigate', 'https://shop.test/cart')
+  guest.__fire('input-event', { type: 'keyDown' })
+  assertEq(core.getOwner('url:browser'), 'user')
+
+  const reading = core.act({ actionId: 'g1', payload: { kind: 'elements' } })
+  await tick()
+  core.actResult('g1', { success: true, acted: 'read' })
+  const out = await reading
+  assertEq(out.verdict, 'done', 'чтение не блокируется чужим рулём')
+  assertEq(core.getOwner('no-such-tab'), undefined)
 })
 
 test('фаза 4.0 (D): эхо CDP-мыши агента во время действия НЕ берёт руль', async () => {
@@ -774,7 +796,7 @@ test('фаза 4.0 (D): setOwner(agent) возвращает руль агент
   const { core, guest } = harness()
 
   guest.__fire('input-event', { type: 'mouseDown' })
-  const blocked = await core.act({ actionId: 't30', payload: { kind: 'elements' } })
+  const blocked = await core.act({ actionId: 't30', payload: { kind: 'type', ref: '@e1', text: 'x' } })
   assertEq(blocked.verdict, 'failed')
 
   // «Вернуть» (кнопка 5.2 / e2e-хук) — существующий механизм владельца

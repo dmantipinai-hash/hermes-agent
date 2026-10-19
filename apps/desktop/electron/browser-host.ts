@@ -330,6 +330,11 @@ export class BrowserHostCore {
     return { ok: true }
   }
 
+  /** Фаза 4.1-G: владелец вкладки для кнопки «Вернуть руль» в панели. */
+  getOwner(tabId: string): 'agent' | 'paused' | 'user' | undefined {
+    return this.tabs.get(tabId)?.owner
+  }
+
   tabsSnapshot(): Array<{ attached: boolean; owner: GuestTab['owner']; tabId: string; url?: string }> {
     return [...this.tabs.values()].map(tab => ({
       tabId: tab.tabId,
@@ -441,14 +446,19 @@ export class BrowserHostCore {
       )
     }
 
-    if (tab.owner !== 'agent') {
+    // Фаза 4.1-G (инцидент Дмитрия 17.10: авторизовался → агент заперт даже
+    // на чтение): чужой руль блокирует ВВОД, но не зрение — elements читает
+    // страницу с пометкой, чтобы агент мог сказать «вижу, верните руль».
+    // Капкана больше нет: кнопка «Вернуть руль» в адресной строке панели.
+    if (tab.owner !== 'agent' && String(input.payload.kind ?? '') !== 'elements') {
       return this.wrapLegacy(this.collectEvents(tab), actionId, tab, {
         verdict: 'failed',
         // Фаза 4.0 (D): takeover-отказ обязан объяснять, ЧТО случилось —
         // событие 'takeover' в events_since_last приходит этим же ответом.
+        // Фаза 4.1-G: прямое указание на кнопку возврата.
         error:
           tab.owner === 'user'
-            ? 'user took the wheel — the user is driving this tab; stop acting in it and tell them how to hand it back'
+            ? 'user took the wheel — the user is driving this tab; input is blocked until they click the wheel button (↩) in the browser address bar to hand it back; reading (elements) still works'
             : 'paused by user'
       })
     }
@@ -622,6 +632,14 @@ export class BrowserHostCore {
             })
 
             const outcome = await verbs.runVerb(action as Parameters<typeof verbs.runVerb>[0])
+
+            // Фаза 4.1-G: чтение при чужом руле — с пометкой: агент видит
+            // страницу, но ввод заблокирован (кнопка возврата — в панели).
+            if (action.kind === 'elements' && tab.owner !== 'agent') {
+              outcome.note =
+                (outcome.note ? outcome.note + '; ' : '') +
+                'read-only: the user holds the wheel — input verbs are blocked until they hand it back'
+            }
 
             // uncertain = глагол не дошёл до ввода — можно упасть к legacy.
             if (outcome.verdict !== 'uncertain') {

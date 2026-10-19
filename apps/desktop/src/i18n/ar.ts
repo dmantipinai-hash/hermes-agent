@@ -2314,6 +2314,7 @@ export const ar = defineLocale({
       guardAskSite: 'اسأل قبل التنفيذ (دائمًا لهذا الموقع)',
       guardAutoTask: 'نفّذ دون سؤال (لهذه المهمة)',
       guardAutoSite: 'نفّذ دون سؤال (دائمًا لهذا الموقع)',
+      handWheelBack: 'أعِد المقود إلى الوكيل',
       blankPageBody: 'اكتب عنوانًا في الأعلى للتصفح، أو اطلب من Hermes فتح صفحة.',
       finishedRestarting: message => `أنهى Hermes إعادة تشغيل خادم المعاينة${message ? `: ${message}` : ''}`,
       failedRestarting: message => `فشلت إعادة تشغيل الخادم: ${message}`,

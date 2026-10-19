@@ -3117,6 +3117,7 @@ export const zh: Translations = {
       guardAskSite: '操作前询问（此站点始终）',
       guardAutoTask: '直接操作（本次任务）',
       guardAutoSite: '直接操作（此站点始终）',
+      handWheelBack: '把方向盘交还给代理',
       blankPageBody: '在上方输入地址开始浏览，或让 Hermes 打开一个页面。',
       finishedRestarting: message => `Hermes 已完成预览服务器重启${message ? `: ${message}` : ''}`,
       failedRestarting: message => `服务器重启失败：${message}`,

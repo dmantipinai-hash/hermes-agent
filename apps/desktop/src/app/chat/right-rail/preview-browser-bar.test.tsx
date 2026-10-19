@@ -9,10 +9,12 @@ const baseProps = {
   consoleOpen: false,
   devToolsOpen: false,
   guardMode: { mode: 'confirm', scope: 'default' } as const,
+  wheelOwner: 'agent' as const,
   loading: false,
   onBack: vi.fn(),
   onForward: vi.fn(),
   onGuardMode: vi.fn(),
+  onHandWheelBack: vi.fn(),
   onNavigate: vi.fn(),
   onOpenExternal: vi.fn(),
   onReload: vi.fn(),
@@ -104,6 +106,20 @@ describe('PreviewBrowserBar', () => {
     const bolt = render(<PreviewBrowserBar {...baseProps} guardMode={{ mode: 'auto', scope: 'site' }} />)
 
     expect(bolt.getByRole('button', { name: 'Lightning: the agent acts without asking' })).toBeTruthy()
+  })
+
+  // Фаза 4.1-G: капкан takeover — кнопка «Вернуть руль» видна только при
+  // чужом руле; клик человека возвращает агента за руль.
+  it('hand-back button: hidden while the agent drives, fires on user wheel', () => {
+    const agent = render(<PreviewBrowserBar {...baseProps} />)
+
+    expect(agent.queryByRole('button', { name: 'Hand the wheel back to the agent' })).toBeNull()
+
+    const user = render(<PreviewBrowserBar {...baseProps} wheelOwner="user" />)
+    const button = user.getByRole('button', { name: 'Hand the wheel back to the agent' })
+
+    fireEvent.click(button)
+    expect(baseProps.onHandWheelBack).toHaveBeenCalledOnce()
   })
 
   it('guard menu: a human click switches mode and scope', async () => {

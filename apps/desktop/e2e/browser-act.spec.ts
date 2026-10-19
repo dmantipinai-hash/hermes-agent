@@ -732,9 +732,21 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
 
     out.push({
       label: 'after takeover the agent honestly refuses',
-      success: blocked.verdict === 'failed' && String(blocked.error ?? '').includes('user took the wheel'),
+      success: blocked.verdict === 'failed' && String(blocked.error ?? '').includes('user took the wheel') && String(blocked.error ?? '').includes('wheel button'),
       witnessOk: clicksBlocked === clicks0 && ((blocked.events_since_last as Array<{ kind?: string }> | undefined) ?? []).some(e => e.kind === 'takeover'),
       detail: `verdict=${JSON.stringify(blocked).slice(0, 200)} clicks=${clicksBlocked} (было ${clicks0})`
+    })
+
+    // Фаза 4.1-G: чтение при чужом руле — агент не слепой: elements проходит
+    // с пометкой read-only (инцидент Дмитрия 17.10: авторизовался → агент
+    // заперт даже на чтение).
+    const readOnly = await act({ kind: 'elements' })
+
+    out.push({
+      label: 'reading stays available while the user holds the wheel',
+      success: Boolean(readOnly.success) && String(readOnly.note ?? '').includes('read-only'),
+      witnessOk: String(readOnly.snapshot ?? '').length > 0,
+      detail: `verdict=${JSON.stringify(readOnly).slice(0, 160)}`
     })
 
     // «Вернуть» — руль обратно у агента, действия снова работают
