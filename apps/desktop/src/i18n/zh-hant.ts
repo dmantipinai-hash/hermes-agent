@@ -2519,6 +2519,7 @@ export const zhHant = defineLocale({
       guardAskSite: '操作前詢問（此網站始終）',
       guardAutoTask: '直接操作（本次任務）',
       guardAutoSite: '直接操作（此網站始終）',
+      handWheelBack: '把方向盤交還給代理',
       blankPageBody: '在上方輸入網址開始瀏覽，或請 Hermes 開啟頁面。',
       finishedRestarting: message => `Hermes 已完成預覽伺服器重新啟動${message ? `：${message}` : ''}`,
       failedRestarting: message => `伺服器重新啟動失敗：${message}`,

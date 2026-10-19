@@ -170,5 +170,14 @@ export function registerBrowserHostIpc(): BrowserHostCore {
     return core.getMode(tabId)
   })
 
+  // Фаза 4.1-G: владелец вкладки — индикатор/кнопка «Вернуть руль».
+  ipcMain.handle('hermes:browser-host:get-owner', (_event, tabId: unknown) => {
+    if (typeof tabId !== 'string') {
+      return undefined
+    }
+
+    return core.getOwner(tabId)
+  })
+
   return core
 }

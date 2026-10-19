@@ -2948,6 +2948,7 @@ export const en: Translations = {
       guardAskSite: 'Ask before acting (always on this site)',
       guardAutoTask: 'Act without asking (this task)',
       guardAutoSite: 'Act without asking (always on this site)',
+      handWheelBack: 'Hand the wheel back to the agent',
       blankPageBody: 'Type an address above to browse, or ask Hermes to open a page.',
       finishedRestarting: message => `Hermes finished restarting the preview server${message ? `: ${message}` : ''}`,
       failedRestarting: message => `Server restart failed: ${message}`,

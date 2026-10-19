@@ -35,3 +35,20 @@ export async function setBrowserGuardMode(mode: 'auto' | 'confirm', scope: 'site
   await window.hermesDesktop?.browserHost?.setMode({ mode, scope, tabId: BROWSER_TAB })
   await refreshBrowserGuardMode()
 }
+
+/** Фаза 4.1-G: владелец руля вкладки браузера. 'agent' — норма (null =
+ *  вкладки нет); 'user' — человек за рулём (takeover): адресная строка
+ *  показывает кнопку возврата. */
+export const $browserWheelOwner = atom<'agent' | 'paused' | 'user' | null>(null)
+
+export async function refreshBrowserWheelOwner(): Promise<void> {
+  const owner = await window.hermesDesktop?.browserHost?.getOwner(BROWSER_TAB)
+
+  $browserWheelOwner.set(owner ?? null)
+}
+
+/** Кнопка «Вернуть руль» — рука человека (тот же IPC, что e2e-хук handBack). */
+export async function handBrowserWheelBack(): Promise<void> {
+  await window.hermesDesktop?.browserHost?.setOwner({ owner: 'agent', tabId: BROWSER_TAB })
+  await refreshBrowserWheelOwner()
+}

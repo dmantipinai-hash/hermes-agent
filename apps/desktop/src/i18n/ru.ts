@@ -2931,6 +2931,7 @@ export const ru = defineLocale({
       guardAskSite: 'Спрашивать перед действиями (всегда для сайта)',
       guardAutoTask: 'Действовать без вопросов (на задачу)',
       guardAutoSite: 'Действовать без вопросов (всегда для сайта)',
+      handWheelBack: 'Вернуть руль агенту',
       blankPageBody: 'Введите адрес выше или попросите Hermes открыть страницу.',
       finishedRestarting: message => `Hermes перезапустил сервер превью${message ? `: ${message}` : ''}`,
       failedRestarting: message => `Не удалось перезапустить сервер: ${message}`,
