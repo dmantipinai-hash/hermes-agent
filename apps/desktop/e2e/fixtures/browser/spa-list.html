@@ -1,0 +1,96 @@
+<!doctype html>
+<!-- Фикстура коденрок-фидбека 20.10 (№4 + вербальные клетки): SPA-список с
+     клиентской пагинацией в духе React — рендер по состоянию, слушатель
+     кликов на document (делегирование), без навигации. Плюс поверхности для
+     глаголов eval/console/screenshot/full: текст карточек (StaticText),
+     console.log на каждую перерисовку, свидетель page/clicks.
+
+     Свидетель: window.__e2e = { page, clicks[], evalProbe } — клик по
+     пагинации обязан сменить page И перерисовать список (свежесть AX). -->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; font: 14px system-ui; }
+  header { padding: 12px 16px; background: #f2f2f4; }
+  main { padding: 8px 16px; }
+  article { border: 1px solid #ddd; border-radius: 8px; padding: 8px 12px; margin: 8px 0; }
+  article h3 { margin: 4px 0; font-size: 16px; }
+  article p { margin: 4px 0; color: #333; }
+  nav.pages { display: flex; gap: 8px; padding: 12px 16px; }
+  nav.pages button { border: 1px solid #bbb; background: #fafafa; padding: 6px 12px; border-radius: 6px; }
+  nav.pages button[aria-current="page"] { background: #3572f0; color: #fff; }
+</style>
+</head>
+<body>
+<header><h1>Команды</h1></header>
+<main id="list"></main>
+<nav class="pages" id="pages"></nav>
+<script>
+  window.__e2e = { page: 1, clicks: [], evalProbe: 'untouched' };
+  var PAGES = {
+    1: [
+      { name: 'TraderAI', desc: 'ML engineers building an investor copilot with LLM agents.', seats: '1/4', seeking: 'Ищут' },
+      { name: 'AlphaQ', desc: 'Quant researchers, multi-strategy approach to premarket data.', seats: '2/4', seeking: '' }
+    ],
+    2: [
+      { name: 'DeltaForce', desc: 'Backend team with strong fintech and exchange integration background.', seats: '3/4', seeking: '' },
+      { name: 'OmegaLabs', desc: 'Full-stack duo, data visualisation and trading dashboards.', seats: '1/4', seeking: 'Ищут' }
+    ],
+    3: [
+      { name: 'SigmaOne', desc: 'Single founder, algorithmic strategies and backtesting.', seats: '4/4', seeking: '' }
+    ]
+  };
+
+  function render() {
+    var list = document.getElementById('list');
+    list.textContent = '';
+    PAGES[window.__e2e.page].forEach(function (card) {
+      var art = document.createElement('article');
+      var h = document.createElement('h3');
+      h.textContent = card.name;
+      var p = document.createElement('p');
+      p.textContent = card.desc;
+      art.appendChild(h);
+      art.appendChild(p);
+      if (card.seats) {
+        var s = document.createElement('span');
+        s.textContent = card.seats + (card.seeking ? ' ' + card.seeking : '');
+        art.appendChild(s);
+      }
+      list.appendChild(art);
+    });
+
+    var pages = document.getElementById('pages');
+    pages.textContent = '';
+    [1, 2, 3].forEach(function (n) {
+      var b = document.createElement('button');
+      b.dataset.page = String(n);
+      b.textContent = 'Страница ' + n;
+      if (n === window.__e2e.page) { b.setAttribute('aria-current', 'page'); }
+      pages.appendChild(b);
+    });
+    var next = document.createElement('button');
+    next.dataset.page = String(Math.min(3, window.__e2e.page + 1));
+    next.textContent = 'Далее';
+    pages.appendChild(next);
+
+    console.log('spa: page ' + window.__e2e.page);
+  }
+
+  // React-style: один слушатель на document, цель — closest('button').
+  document.addEventListener('click', function (e) {
+    var b = e.target.closest ? e.target.closest('button[data-page]') : null;
+    if (!b) return;
+    window.__e2e.clicks.push(Number(b.dataset.page));
+    var target = Number(b.dataset.page);
+    if (target !== window.__e2e.page) {
+      window.__e2e.page = target;
+      render();
+    }
+  });
+
+  render();
+</script>
+</body>
+</html>

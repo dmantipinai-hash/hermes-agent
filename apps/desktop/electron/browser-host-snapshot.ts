@@ -124,6 +124,66 @@ const VALUE_ROLES = new Set([
  *  уровня (наблюдение Локи: «список плоский»). */
 const ROOT_ROLES = new Set(['RootWebArea', 'rootWebArea', 'WebArea', 'document'])
 
+/** Роли-текст (№3, коденрок-фидбек 20.10): контент страницы, а не контролы.
+ *  Живой эталон agent-browser CLI 0.26.0: ПОЛНЫЙ snapshot печатает их
+ *  (`- paragraph` → `- StaticText "…"`), компактный `-c` — нет. Оба
+ *  написания — см. комментарий к AX_ROLE_TO_ARIA. */
+const TEXT_ROLES = new Set(['StaticText', 'staticText'])
+
+/** Структурные роли печатаются строчными, как их даёт headless (`generic`,
+ *  `article`, `paragraph` — live-проба 20.10 на agent-browser 0.26.0;
+ *  capitalize-эвристика превращала их в «Paragraph»). Ключи — оба написания:
+ *  регистр ролей в сыром AX непоследователен (textbox строчными, но
+ *  RootWebArea/Banner с заглавной — живой дамп Electron 40, 20.10). */
+const STRUCTURAL_ROLE_DISPLAY: Record<string, string> = {
+  StaticText: 'StaticText',
+  staticText: 'StaticText',
+  article: 'article',
+  Article: 'article',
+  banner: 'banner',
+  Banner: 'banner',
+  blockquote: 'blockquote',
+  Blockquote: 'blockquote',
+  complementary: 'complementary',
+  Complementary: 'complementary',
+  contentinfo: 'contentinfo',
+  ContentInfo: 'contentinfo',
+  caption: 'caption',
+  Caption: 'caption',
+  definition: 'definition',
+  Definition: 'definition',
+  figure: 'figure',
+  Figure: 'figure',
+  form: 'form',
+  Form: 'form',
+  generic: 'generic',
+  GenericContainer: 'generic',
+  group: 'group',
+  Group: 'group',
+  main: 'main',
+  Main: 'main',
+  navigation: 'navigation',
+  Navigation: 'navigation',
+  note: 'note',
+  Note: 'note',
+  paragraph: 'paragraph',
+  Paragraph: 'paragraph',
+  region: 'region',
+  Region: 'region',
+  section: 'section',
+  Section: 'section',
+  status: 'status',
+  Status: 'status',
+  table: 'table',
+  Table: 'table',
+  tabpanel: 'tabpanel',
+  TabPanel: 'tabpanel',
+  term: 'term',
+  Term: 'term'
+}
+
+const isTextRole = (role: string | undefined): boolean => Boolean(role) && TEXT_ROLES.has(String(role))
+
 const NAME_CAP = 200
 const VALUE_CAP = 80
 
@@ -150,7 +210,7 @@ function refCandidate(node: AxNode): boolean {
     !node.ignored &&
     typeof node.backendDOMNodeId === 'number' &&
     Boolean(role) &&
-    AX_ROLE_TO_ARIA.hasOwnProperty(String(role))
+    Object.prototype.hasOwnProperty.call(AX_ROLE_TO_ARIA, String(role))
   )
 }
 
@@ -166,7 +226,7 @@ function renderNode(node: AxNode, ref: string | undefined): Rendered {
   // Непросматриваемые роли печатаем с заглавной, как headless (MenuListPopup);
   // это косметика — адресация по рефам, не по структурным ролям.
   const unmapped = rawRole ? rawRole.charAt(0).toUpperCase() + rawRole.slice(1) : 'Generic'
-  const displayRole = AX_ROLE_TO_ARIA[rawRole] ?? unmapped
+  const displayRole = AX_ROLE_TO_ARIA[rawRole] ?? STRUCTURAL_ROLE_DISPLAY[rawRole] ?? unmapped
   const name = asString(node.name?.value) ? oneLine(String(node.name!.value), NAME_CAP) : undefined
   const attrs: string[] = []
 
@@ -240,8 +300,13 @@ function renderNode(node: AxNode, ref: string | undefined): Rendered {
  * option e7, хотя option в дереве раньше чекбокса). Номера рефов
  * непрозрачны для модели — совпадение с headless снижает удивление при
  * сравнении бок-о-бок.
+ *
+ * full (№3): полный снимок держит и текстовые узлы (StaticText/paragraph) —
+ * паритет с полным `snapshot` headless; компактный режим (-c) текст не
+ * печатает ни headless, ни панель — это контракт, не потеря.
  */
-export function planAxSnapshot(nodes: AxNode[], max = AX_MAX_REFS): AxSnapshotPlan {
+export function planAxSnapshot(nodes: AxNode[], max = AX_MAX_REFS, opts: { full?: boolean } = {}): AxSnapshotPlan {
+  const full = opts.full === true
   const byId = new Map<string, AxNode>()
 
   for (const node of nodes) {
@@ -253,9 +318,9 @@ export function planAxSnapshot(nodes: AxNode[], max = AX_MAX_REFS): AxSnapshotPl
   const childrenOf = (node: AxNode): AxNode[] =>
     (node.childIds ?? []).map(id => byId.get(id)).filter((child): child is AxNode => Boolean(child))
 
-  // Оставлять ли поддерево: сам интересен или интересен потомок. Монотонно
-  // вверх: интересный потомок держит всех предков, дети невырезанного
-  // поддерева вырезаны тоже.
+  // Оставлять ли поддерево: сам интересен (контрол — или, в full, текст) или
+  // интересен потомок. Монотонно вверх: интересный потомок держит всех
+  // предков, дети невырезанного поддерева вырезаны тоже.
   const keepCache = new Map<AxNode, boolean>()
 
   const keeps = (node: AxNode): boolean => {
@@ -269,7 +334,8 @@ export function planAxSnapshot(nodes: AxNode[], max = AX_MAX_REFS): AxSnapshotPl
     keepCache.set(node, true)
 
     const verdict =
-      (!node.ignored && refCandidate(node)) || childrenOf(node).some(child => keeps(child))
+      (!node.ignored && (refCandidate(node) || (full && isTextRole(asString(node.role?.value))))) ||
+      childrenOf(node).some(child => keeps(child))
 
     keepCache.set(node, verdict)
 
@@ -278,11 +344,12 @@ export function planAxSnapshot(nodes: AxNode[], max = AX_MAX_REFS): AxSnapshotPl
 
   const roots = nodes.filter(node => !node.parentId || !byId.has(node.parentId))
 
-  // Поддерево несёт запечатлённый реф? Структурный узел без таких потомков
-  // не печатается (за капом хвост combobox отваливается целиком).
+  // Поддерево несёт запечатлённый контент? В compact это реф (структурный
+  // узел без таких потомков не печатается — за капом хвост combobox отваливается
+  // целиком); в full контентом считается и текст узла.
   const liveCache = new Map<AxNode, boolean>()
 
-  const subtreeHasRef = (node: AxNode): boolean => {
+  const subtreeHasContent = (node: AxNode): boolean => {
     const cached = liveCache.get(node)
 
     if (cached !== undefined) {
@@ -293,7 +360,8 @@ export function planAxSnapshot(nodes: AxNode[], max = AX_MAX_REFS): AxSnapshotPl
 
     const verdict =
       refOf.has(node) ||
-      childrenOf(node).some(child => keeps(child) && subtreeHasRef(child))
+      (full && isTextRole(asString(node.role?.value))) ||
+      childrenOf(node).some(child => keeps(child) && subtreeHasContent(child))
 
     liveCache.set(node, verdict)
 
@@ -330,17 +398,30 @@ export function planAxSnapshot(nodes: AxNode[], max = AX_MAX_REFS): AxSnapshotPl
   const elements: AxSnapshotPlan['elements'] = []
   const refNodes: AxRefPlanEntry[] = []
 
-  const walk = (node: AxNode, depth: number, parentPrinted: boolean): void => {
+  /** Имя узла одной строкой (для дедупа текста-в-имя на кнопках). */
+  const nameOf = (node: AxNode): string =>
+    asString(node.name?.value) ? oneLine(String(node.name!.value), NAME_CAP) : ''
+
+  const walk = (node: AxNode, depth: number, parentPrinted: boolean, parentName = ''): void => {
     const role = String(asString(node.role?.value) ?? '')
     const isRoot = ROOT_ROLES.has(role)
     const ref = refOf.get(node)
 
+    // Сырое AX-дерево дублирует доступное имя элемента его StaticText-детьми
+    // (button "Далее" → StaticText "Далее"). Headless (Playwright ariaSnapshot)
+    // этот текст НЕ печатает — имя уже съедено элементом. Ровно тот же текст
+    // ребёнка глотаем; отличный (aria-label ≠ контент) — честно печатаем.
+    const duplicatesParentName = isTextRole(role) && parentName !== '' && nameOf(node) === parentName
+
     // Интересный узел за капом (без рефа) не печатается вовсе — он в «+N
     // more»; структурная строка — только под напечатанным родителем и с
-    // живым рефом в поддереве, иначе вложенность осиротеет.
-    const printed = isRoot
-      ? false
-      : Boolean(ref) || (!node.ignored && parentPrinted && subtreeHasRef(node))
+    // живым контентом в поддереве (реф; в full — и текст), иначе вложенность
+    // осиротеет.
+    const printed =
+      !duplicatesParentName &&
+      (isRoot
+        ? false
+        : Boolean(ref) || (!node.ignored && parentPrinted && subtreeHasContent(node)))
 
     if (printed) {
       const rendered = renderNode(node, ref)
@@ -356,8 +437,15 @@ export function planAxSnapshot(nodes: AxNode[], max = AX_MAX_REFS): AxSnapshotPl
     for (const child of childrenOf(node)) {
       if (keeps(child)) {
         // Отступ растёт только через НАПЕЧАТАННЫХ предков: непечатанный
-        // (игнорированный/за-каповый) контейнер вложенности не добавляет.
-        walk(child, isRoot ? depth : printed ? depth + 1 : depth, printed || isRoot)
+        // контейнер вложенности не добавляет. НО живой дамп 20.10 показал:
+        // html/body в сыром дереве — «none [ignored]»-обёртки, и цепочка
+        // parentPrinted рвалась на них — banner/main/article/paragraph не
+        // печатались ВООБЩЕ (только рефы верхнего уровня, «список плоский»).
+        // Игнорированная обёртка ПРОЗРАЧНА для цепочки: контент под ней —
+        // контент её напечатанного предка.
+        const childParentPrinted = printed || isRoot || (node.ignored && parentPrinted)
+
+        walk(child, isRoot ? depth : printed ? depth + 1 : depth, childParentPrinted, printed ? nameOf(node) : parentName)
       }
     }
   }
@@ -429,7 +517,7 @@ const COUNT_PARKED = `(function () {
  */
 export async function buildAxSnapshot(
   deps: AxSnapshotDeps,
-  opts: { max?: number } = {}
+  opts: { full?: boolean; max?: number } = {}
 ): Promise<AxSnapshotResult | undefined> {
   const tree = (await deps.send('Accessibility.getFullAXTree')) as { nodes?: AxNode[] } | undefined
   const nodes = Array.isArray(tree?.nodes) ? (tree as { nodes: AxNode[] }).nodes : []
@@ -438,7 +526,7 @@ export async function buildAxSnapshot(
     return undefined
   }
 
-  const plan = planAxSnapshot(nodes, opts.max ?? AX_MAX_REFS)
+  const plan = planAxSnapshot(nodes, opts.max ?? AX_MAX_REFS, opts.full ? { full: true } : {})
 
   await deps.send('Runtime.evaluate', { expression: RESET_HOLDER, returnByValue: true })
 
@@ -449,6 +537,7 @@ export async function buildAxSnapshot(
       const resolved = (await deps.send('DOM.resolveNode', { backendNodeId: entry.backendDOMNodeId })) as
         | { object?: { objectId?: string } }
         | undefined
+
       const objectId = resolved?.object?.objectId
 
       if (!objectId) {

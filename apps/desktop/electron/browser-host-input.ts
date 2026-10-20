@@ -29,6 +29,10 @@ export interface CdpActAction {
   amount?: number
   to?: string
   max?: number
+  /** Глагол elements: полный снимок (с текстом узлов), контракт headless. */
+  full?: boolean
+  /** Глагол console: очистить буфер после чтения. */
+  clear?: boolean
   /** Фаза 4.0: повтор уровня 1 после разрешения человека — модель спросила,
    *  человек согласился, действие уходит снова с подтверждением. */
   confirmed?: boolean
@@ -62,6 +66,11 @@ export interface CdpVerbDeps {
     isConfirmed(host: string): boolean
     markConfirmed(host: string): void
   }
+  /** Коденрок-фидбек 20.10 (№2/№3): буфер консоли страницы — ядро копит его
+   *  из Runtime.consoleAPICalled/exceptionThrown (Runtime.enable уже в
+   *  attach). Глагол console читает, clear — чистит. */
+  consoleLog?(): Array<{ type: string; text: string }>
+  clearConsole?(): void
 }
 
 /** JS `KeyboardEvent.key` → параметры CDP-клавиши. Enter сохраняет text '\r' —
@@ -231,11 +240,33 @@ export class BrowserHostInput {
     const kind = action.kind
 
     if (kind === 'elements') {
-      const out = await this.inventory(action.max)
+      const out = await this.inventory(action.max, action.full === true)
 
       return out
         ? { verdict: 'done', result: out }
         : { verdict: 'uncertain', error: 'the page did not answer the inventory read' }
+    }
+
+    // Коденрок-фидбек 20.10 (№2): browser_console(expression) в pane-задаче
+    // молча исполнялся в ЧУЖОМ (headless) браузере — пустой DOM читался как
+    // «изолированный мир». Eval всегда был CDP-глаголом основного мира: тот же
+    // Runtime.evaluate, которым паркуются рефы снимка (фаза 3).
+    if (kind === 'eval') {
+      return this.runEval(action)
+    }
+
+    // Коденрок-фидбек 20.10 (№1): browser_vision скриншотил headless-браузер
+    // с пустой страницей («чёрный прямоугольник»). Кадр берём у композитора
+    // самой панели — CDP Page.captureScreenshot; фолбэка в headless НЕТ:
+    // молчаливый скриншот чужой страницы — тот самый класс бага.
+    if (kind === 'screenshot') {
+      return this.runScreenshot(action)
+    }
+
+    // Чтение буфера консоли (сиблинг №2): headless-путь читал консоль чужого
+    // браузера; панель копит свою (Runtime.enable уже в attach).
+    if (kind === 'console') {
+      return this.runConsoleRead(action)
     }
 
     if (kind === 'back' || kind === 'forward' || kind === 'reload') {
@@ -274,15 +305,121 @@ export class BrowserHostInput {
     return this.evalInPage<Record<string, unknown>>(evalScript(engineActScript(action)))
   }
 
+  /** Глагол eval (№2): произвольный JS в ОСНОВНОМ мире страницы — Runtime
+   *  evaluate без executionContextId биндится именно в него (доказано фазой
+   *  3 на живом Electron 40). Выражение едет в `text`. */
+  private async runEval(action: CdpActAction): Promise<CdpVerbOutcome> {
+    const expression = action.text ?? ''
+
+    if (!expression.trim()) {
+      return { verdict: 'failed', error: 'eval needs a JavaScript expression' }
+    }
+
+    try {
+      const response = (await this.deps.send('Runtime.evaluate', {
+        expression,
+        returnByValue: true,
+        awaitPromise: true
+      })) as
+        | {
+            exceptionDetails?: { exception?: { description?: string }; text?: string }
+            result?: { type?: string; value?: unknown }
+          }
+        | undefined
+
+      if (response?.exceptionDetails) {
+        const details = response.exceptionDetails
+
+        return {
+          verdict: 'failed',
+          error: String(details.exception?.description ?? details.text ?? 'the expression threw')
+        }
+      }
+
+      const value = response?.result?.value
+
+      // Живые DOM-узлы не сериализуются returnByValue'ом — value приходит
+      // undefined при type 'object'/'node'. Честный отказ с подсказкой, как у
+      // CLI-пути («Object reference chain is too long»).
+      if (value === undefined && response?.result?.type !== 'undefined') {
+        return {
+          verdict: 'failed',
+          error:
+            'the expression returned a live DOM node / NodeList / Window, which cannot be serialized — extract a primitive (e.g. .innerText, .href, .value) or wrap it in JSON.stringify()'
+        }
+      }
+
+      return { verdict: 'done', acted: 'evaluated the expression', result: { eval_result: value ?? null } }
+    } catch (err) {
+      return { verdict: 'failed', error: `the page did not answer the evaluation (${String((err as Error)?.message ?? err)})` }
+    }
+  }
+
+  /** Глагол screenshot (№1): кадр композитора панели через CDP. full — вся
+   *  страница (captureBeyondViewport), не только вьюпорт. */
+  private async runScreenshot(action: CdpActAction): Promise<CdpVerbOutcome> {
+    try {
+      const shot = (await this.deps.send('Page.captureScreenshot', {
+        format: 'png',
+        fromSurface: true,
+        ...(action.full ? { captureBeyondViewport: true } : {})
+      })) as { data?: string } | undefined
+
+      const b64 = typeof shot?.data === 'string' ? shot.data : ''
+
+      if (!b64) {
+        return { verdict: 'failed', error: 'the compositor returned no frame — is the browser pane visible?' }
+      }
+
+      return {
+        verdict: 'done',
+        acted: 'captured a screenshot of the pane',
+        result: { screenshot_b64: b64, screenshot_format: 'png' }
+      }
+    } catch (err) {
+      return { verdict: 'failed', error: `the pane did not answer the capture (${String((err as Error)?.message ?? err)})` }
+    }
+  }
+
+  /** Глагол console (сиблинг №2): отдать накопленный буфер консоли вкладки. */
+  private runConsoleRead(action: CdpActAction): CdpVerbOutcome {
+    if (!this.deps.consoleLog) {
+      return { verdict: 'failed', error: 'the console buffer is not wired on this tab' }
+    }
+
+    const entries = this.deps.consoleLog()
+
+    if (action.clear) {
+      this.deps.clearConsole?.()
+    }
+
+    return {
+      verdict: 'done',
+      acted: 'read the console buffer',
+      result: {
+        console_messages: entries.filter(entry => entry.type !== 'error'),
+        js_errors: entries.filter(entry => entry.type === 'error')
+      }
+    }
+  }
+
   /**
    * Инвентарь — ФАЗА 3: AX-снимок в формате headless browser_snapshot; рефы
    * buildAxSnapshot уже запарковал в holder страницы (тот же резолвер, что у
    * глаголов). AX недоступен/пуст (страница молчит, домен не поднялся) —
    * честный fallback на DOM-обход движка, refspace тогда его собственный.
+   *
+   * full (№3, коденрок-фидбек): полный снимок несёт и текст узлов
+   * (StaticText/paragraph) — живой эталон agent-browser CLI 0.26.0: полный
+   * `snapshot` печатает текст, компактный `-c` — нет. Компактный снимок
+   * панели уже паритетен; full раньше только поднимал кап рефов.
    */
-  private async inventory(max?: number): Promise<Record<string, unknown> | undefined> {
+  private async inventory(max?: number, full = false): Promise<Record<string, unknown> | undefined> {
     try {
-      const ax = await buildAxSnapshot({ send: (method, params) => this.deps.send(method, params) }, { max })
+      const ax = await buildAxSnapshot(
+        { send: (method, params) => this.deps.send(method, params) },
+        { max, ...(full ? { full: true } : {}) }
+      )
 
       if (ax) {
         const state = await this.evalInPage<{ url: string; title: string }>(URL_SCRIPT)

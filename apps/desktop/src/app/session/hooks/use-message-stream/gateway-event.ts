@@ -20,7 +20,7 @@ import {
 } from '@/lib/gateway-events'
 import { triggerHaptic } from '@/lib/haptics'
 import { modelOptionsQueryKey } from '@/lib/model-options'
-import type { PreviewActAction } from '@/lib/preview-act/act-in-page'
+import { previewActActionFromPayload } from '@/lib/preview-act/relay-action'
 import { isProviderSetupErrorMessage } from '@/lib/provider-setup-errors'
 import { invalidateSlashCompletions } from '@/lib/slash-completion-cache'
 import type { TourAction, TourStep } from '@/lib/tour'
@@ -1477,20 +1477,7 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
             // + вердикт v2), main делегирует исполнение обратно сюда же —
             // исполнителем служит тот же legacy-движок (browser-host-executor).
             // Без моста (старый preload / юнит-тесты) — прежний прямой вызов.
-            const action = {
-              amount: payload?.amount,
-              // Фаза 4.1: confirmed — повтор уровня 1 после разрешения человека
-              // (A2); без него живой цикл ask→confirm не доходил до ядра.
-              confirmed: payload?.confirmed === true,
-              key: payload?.key,
-              kind: payload?.action ?? '',
-              max: payload?.max,
-              ref: payload?.ref,
-              selector: payload?.selector,
-              submit: payload?.submit,
-              text: payload?.text,
-              to: payload?.to as PreviewActAction['to']
-            }
+            const action = previewActActionFromPayload(payload)
             const relay = window.hermesDesktop?.browserHost?.act
 
             void (relay

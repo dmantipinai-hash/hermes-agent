@@ -146,6 +146,10 @@ export type GatewayEventPayload = {
   amount?: number
   to?: string
   max?: number
+  // preview.act.request (коденрок-фидбек 20.10): full — полный снимок/кадр
+  // (elements/screenshot), clear — глагол console (очистка буфера чтением).
+  full?: boolean
+  clear?: boolean
   // message.reaction (agent reacting via the react_to_message tool) — the
   // durable messages.id, that row's full reaction list after the write, and
   // the row's role so a live (not-yet-round-tripped) message can be matched.

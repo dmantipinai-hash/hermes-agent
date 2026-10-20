@@ -106,6 +106,16 @@ export const BROWSER_HOST_ACTION_BUDGET_MS = 20_000
 const EVENT_RING = 50
 const EVENTS_IN_RESPONSE = 20
 
+/** Кольцо консоли страницы на вкладку (коденрок-фидбек 20.10): глагол console
+ *  отдаёт его; Runtime.enable уже в attach — события уже приходили, их просто
+ *  никто не слушал. */
+const CONSOLE_RING = 200
+
+/** Read-глаголы: разрешены при чужом руле (4.1-G — «зрение без ввода»).
+ *  elements было единственным; коденрок-фидбек добавил screenshot и console
+ *  (чтение буфера) — они страницу не трогают. eval — ввод: блокируется. */
+const READ_ONLY_KINDS = new Set(['elements', 'screenshot', 'console'])
+
 interface QueueEntry {
   actionId: string
   payload: Record<string, unknown>
@@ -133,6 +143,9 @@ interface GuestTab {
   /** Фаза 4.0 (G3): открытый JS-диалог замораживает JS страницы — любое
    *  действие, кроме глагола dialog, отклоняется мгновенно, без 20с. */
   dialogOpen: { message: string; type: string } | null
+  /** Консоль страницы (коденрок-фидбек 20.10): копится из CDP-событий,
+   *  читается глаголом console. */
+  console: Array<{ text: string; type: string }>
   owner: 'agent' | 'paused' | 'user'
   queue: QueueEntry[]
   running: QueueEntry | null
@@ -216,6 +229,7 @@ export class BrowserHostCore {
       taskMode: null,
       confirmedHosts: new Set<string>(),
       dialogOpen: null,
+      console: [],
       owner: 'agent',
       queue: [],
       running: null,
@@ -447,10 +461,11 @@ export class BrowserHostCore {
     }
 
     // Фаза 4.1-G (инцидент Дмитрия 17.10: авторизовался → агент заперт даже
-    // на чтение): чужой руль блокирует ВВОД, но не зрение — elements читает
-    // страницу с пометкой, чтобы агент мог сказать «вижу, верните руль».
-    // Капкана больше нет: кнопка «Вернуть руль» в адресной строке панели.
-    if (tab.owner !== 'agent' && String(input.payload.kind ?? '') !== 'elements') {
+    // на чтение): чужой руль блокирует ВВОД, но не зрение — read-глаголы
+    // (elements/screenshot/console) читают страницу с пометкой, чтобы агент
+    // мог сказать «вижу, верните руль». Капкана больше нет: кнопка «Вернуть
+    // руль» в адресной строке панели.
+    if (tab.owner !== 'agent' && !READ_ONLY_KINDS.has(String(input.payload.kind ?? ''))) {
       return this.wrapLegacy(this.collectEvents(tab), actionId, tab, {
         verdict: 'failed',
         // Фаза 4.0 (D): takeover-отказ обязан объяснять, ЧТО случилось —
@@ -515,6 +530,7 @@ export class BrowserHostCore {
       taskMode: null,
       confirmedHosts: new Set<string>(),
       dialogOpen: null,
+      console: [],
       owner: 'agent',
       queue: [],
       running: null,
@@ -628,6 +644,11 @@ export class BrowserHostCore {
                 markConfirmed: (host: string) => {
                   tab.confirmedHosts.add(host)
                 }
+              },
+              // Коденрок-фидбек 20.10: буфер консоли вкладки — глагол console.
+              consoleLog: () => tab.console.slice(),
+              clearConsole: () => {
+                tab.console = []
               }
             })
 
@@ -635,7 +656,7 @@ export class BrowserHostCore {
 
             // Фаза 4.1-G: чтение при чужом руле — с пометкой: агент видит
             // страницу, но ввод заблокирован (кнопка возврата — в панели).
-            if (action.kind === 'elements' && tab.owner !== 'agent') {
+            if (READ_ONLY_KINDS.has(String(action.kind ?? '')) && tab.owner !== 'agent') {
               outcome.note =
                 (outcome.note ? outcome.note + '; ' : '') +
                 'read-only: the user holds the wheel — input verbs are blocked until they hand it back'
@@ -711,6 +732,34 @@ export class BrowserHostCore {
         } else if (method === 'Page.javascriptDialogClosed') {
           tab.dialogOpen = null
           this.journal(tab, { actor: 'page', event: 'dialog_close' })
+        } else if (method === 'Runtime.consoleAPICalled') {
+          // Коденрок-фидбек 20.10: консоль страницы — копим в кольцо вкладки.
+          const call = params as { args?: Array<{ description?: string; unserializableValue?: unknown; value?: unknown }>; type?: string } | undefined
+
+          const text = (call?.args ?? [])
+            .map(arg => {
+              if (arg.value !== undefined) {
+                return typeof arg.value === 'string' ? arg.value : JSON.stringify(arg.value)
+              }
+
+              return arg.unserializableValue !== undefined ? String(arg.unserializableValue) : String(arg.description ?? '')
+            })
+            .filter(part => part.length > 0)
+            .join(' ')
+
+          if (text) {
+            tab.console.push({ type: String(call?.type ?? 'log'), text })
+            this.trimConsole(tab)
+          }
+        } else if (method === 'Runtime.exceptionThrown') {
+          // Непойманные исключения — в то же кольцо с типом error.
+          const exc = (params as { exceptionDetails?: { exception?: { description?: string }; text?: string } } | undefined)?.exceptionDetails
+          const text = String(exc?.exception?.description ?? exc?.text ?? '').trim()
+
+          if (text) {
+            tab.console.push({ type: 'error', text })
+            this.trimConsole(tab)
+          }
         }
       })
       dbg.attach('1.3')
@@ -725,6 +774,12 @@ export class BrowserHostCore {
       tab.attached = true
     } catch (err) {
       tab.attachFailed = String((err as Error)?.message ?? err)
+    }
+  }
+
+  private trimConsole(tab: GuestTab): void {
+    if (tab.console.length > CONSOLE_RING) {
+      tab.console.splice(0, tab.console.length - CONSOLE_RING)
     }
   }
 

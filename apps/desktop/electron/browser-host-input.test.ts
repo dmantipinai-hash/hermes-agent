@@ -519,3 +519,149 @@ test('dialog (фаза 4.0, G3): глагол закрывает; открыти
   const evaluatesAfterClick = sent2.slice(pressIdx + 1).filter(s => s.method === 'Runtime.evaluate')
   expect(evaluatesAfterClick).toEqual([])
 })
+
+// ── коденрок-фидбек 20.10: eval / screenshot / console / full-снимок ────────
+
+test('eval: Runtime.evaluate в основном мире — результат едет как есть', async () => {
+  const { sent, verbs } = makeInput(
+    {},
+    {
+      'Runtime.evaluate': { result: { type: 'object', value: { links: 3 } } }
+    }
+  )
+
+  const out = await verbs.runVerb({ kind: 'eval', text: 'JSON.stringify({links: document.links.length})' } as CdpActAction)
+
+  expect(out.verdict).toBe('done')
+  expect((out.result as Record<string, unknown>).eval_result).toEqual({ links: 3 })
+  const evalCall = sent.find(s => s.method === 'Runtime.evaluate')
+  expect(evalCall?.params?.awaitPromise).toBe(true)
+  expect(evalCall?.params?.returnByValue).toBe(true)
+  expect(String(evalCall?.params?.expression)).toContain('document.links')
+})
+
+test('eval: JS-исключение — честный failed с текстом исключения', async () => {
+  const { verbs } = makeInput(
+    {},
+    {
+      'Runtime.evaluate': {
+        exceptionDetails: { exception: { description: 'TypeError: Cannot read properties of null' }, text: 'Uncaught' }
+      }
+    }
+  )
+
+  const out = await verbs.runVerb({ kind: 'eval', text: 'null.x' } as CdpActAction)
+
+  expect(out.verdict).toBe('failed')
+  expect(String(out.error)).toContain('TypeError')
+})
+
+test('eval: живой DOM-узел не сериализуется — отказ с подсказкой, не пустышка', async () => {
+  const { verbs } = makeInput(
+    {},
+    {
+      'Runtime.evaluate': { result: { type: 'object' } }
+    }
+  )
+
+  const out = await verbs.runVerb({ kind: 'eval', text: 'document.body' } as CdpActAction)
+
+  expect(out.verdict).toBe('failed')
+  expect(String(out.error)).toContain('JSON.stringify')
+})
+
+test('eval: пустое выражение — отказ до единой CDP-команды', async () => {
+  const { sent, verbs } = makeInput({}, {})
+
+  const out = await verbs.runVerb({ kind: 'eval', text: '   ' } as CdpActAction)
+
+  expect(out.verdict).toBe('failed')
+  expect(sent).toEqual([])
+})
+
+test('screenshot: Page.captureScreenshot fromSurface, full → captureBeyondViewport, base64 в результате', async () => {
+  const { sent, verbs } = makeInput(
+    {},
+    {
+      'Page.captureScreenshot': { data: 'aVBobmcsIGZyYW1l' }
+    }
+  )
+
+  const out = await verbs.runVerb({ kind: 'screenshot', full: true } as CdpActAction)
+
+  expect(out.verdict).toBe('done')
+  expect((out.result as Record<string, unknown>).screenshot_b64).toBe('aVBobmcsIGZyYW1l')
+  const shot = sent.find(s => s.method === 'Page.captureScreenshot')
+  expect(shot?.params?.format).toBe('png')
+  expect(shot?.params?.fromSurface).toBe(true)
+  expect(shot?.params?.captureBeyondViewport).toBe(true)
+})
+
+test('screenshot: композитор без кадра — честный failed', async () => {
+  const { verbs } = makeInput({}, { 'Page.captureScreenshot': {} })
+
+  const out = await verbs.runVerb({ kind: 'screenshot' } as CdpActAction)
+
+  expect(out.verdict).toBe('failed')
+  expect(String(out.error)).toContain('no frame')
+})
+
+test('console: буфер из deps читается, clear чистит, errors отделяются', async () => {
+  let buffer = [
+    { type: 'log', text: 'page loaded' },
+    { type: 'error', text: 'Uncaught TypeError: x' }
+  ]
+  const { verbs } = makeInput({}, {}, {})
+  // makeInput не умеет consoleLog — собираем глаголы напрямую с deps
+  const verbsWithConsole = new BrowserHostInput({
+    send: async () => ({}),
+    now: () => 0,
+    sleep: () => Promise.resolve(),
+    consoleLog: () => buffer.slice(),
+    clearConsole: () => {
+      buffer = []
+    }
+  })
+
+  const out = await verbsWithConsole.runVerb({ kind: 'console', clear: true } as CdpActAction)
+  const result = out.result as { console_messages: Array<{ text: string }>; js_errors: Array<{ text: string }> }
+
+  expect(out.verdict).toBe('done')
+  expect(result.console_messages).toEqual([{ type: 'log', text: 'page loaded' }])
+  expect(result.js_errors).toEqual([{ type: 'error', text: 'Uncaught TypeError: x' }])
+  // clear после чтения чистит буфер
+  expect(buffer).toEqual([])
+})
+
+test('elements full: StaticText приезжает в снимок (паритет полного snapshot CLI)', async () => {
+  const { verbs } = makeInput(
+    {},
+    {
+      'Accessibility.getFullAXTree': {
+        nodes: [
+          { nodeId: 'n1', role: { value: 'RootWebArea' }, childIds: ['n2', 'n3', 'n8'], parentId: null },
+          { nodeId: 'n2', role: { value: 'heading' }, name: { value: 'Teams' }, backendDOMNodeId: 1, parentId: 'n1' },
+          { nodeId: 'n8', role: { value: 'button' }, name: { value: 'Next page' }, backendDOMNodeId: 2, parentId: 'n1', childIds: [] },
+          { nodeId: 'n3', role: { value: 'article' }, parentId: 'n1', childIds: ['n4', 'n6'] },
+          { nodeId: 'n4', role: { value: 'heading' }, name: { value: 'TraderAI' }, backendDOMNodeId: 3, parentId: 'n3' },
+          { nodeId: 'n6', role: { value: 'paragraph' }, parentId: 'n3', childIds: ['n7'] },
+          { nodeId: 'n7', role: { value: 'StaticText' }, name: { value: 'ML engineers copilot' }, parentId: 'n6' }
+        ]
+      }
+    }
+  )
+
+  const out = await verbs.runVerb({ kind: 'elements', full: true } as CdpActAction)
+  const snapshot = String((out.result as Record<string, unknown>).snapshot)
+
+  expect(snapshot).toContain('- StaticText "ML engineers copilot"')
+  expect(snapshot).toContain('- paragraph')
+  expect(snapshot).toContain('- button "Next page" [ref=')
+
+  // компактный снимок той же страницы текста не несёт (контракт headless -c)
+  const compact = await verbs.runVerb({ kind: 'elements' } as CdpActAction)
+  const compactSnapshot = String((compact.result as Record<string, unknown>).snapshot)
+
+  expect(compactSnapshot).not.toContain('ML engineers copilot')
+  expect(compactSnapshot).toContain('- button "Next page"')
+})

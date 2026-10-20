@@ -806,3 +806,90 @@ test('фаза 4.0 (D): setOwner(agent) возвращает руль агент
   core.actResult('t31', { success: true })
   assertEq((await resumed).verdict, 'done')
 })
+
+// ── коденрок-фидбек 20.10: буфер консоли + read-глаголы при чужом руле ─────
+
+test('коденрок: Runtime.consoleAPICalled копится вкладкой — глагол console читает и чистит', async () => {
+  const messageListeners: Array<(...args: unknown[]) => void> = []
+  const guest = fakeGuest(11, 7)
+
+  guest.debugger = {
+    attach() {},
+    detach() {},
+    on(event, listener) {
+      if (event === 'message') {
+        messageListeners.push(listener)
+      }
+    },
+    sendCommand: () => Promise.resolve({})
+  }
+  const core = new BrowserHostCore(
+    makeDeps({ webContentsFromId: id => (id === 11 ? guest : undefined), deliverExecute: () => {} })
+  )
+  core.register({ tabId: 'url:browser', webContentsId: 11 }, 7)
+
+  // attach происходит на первом действии — после него страница «высказалась»
+  const warm = core.act({ actionId: 'warm', payload: { kind: 'elements' } })
+  await tick()
+  core.actResult('warm', { success: true })
+  await warm
+
+  const fire = (method: string, params: Record<string, unknown>) => {
+    for (const fn of messageListeners) {
+      fn({}, method, params)
+    }
+  }
+
+  fire('Runtime.consoleAPICalled', { type: 'log', args: [{ value: 'page loaded' }] })
+  fire('Runtime.consoleAPICalled', { type: 'error', args: [{ value: 'bad state' }, { description: 'Error: boom' }] })
+  fire('Runtime.exceptionThrown', { exceptionDetails: { text: 'Uncaught', exception: { description: 'TypeError: x is null' } } })
+
+  const read = await core.act({ actionId: 'cons', payload: { kind: 'console' } })
+
+  assertEq(read.verdict, 'done')
+  const messages = (read as unknown as { console_messages: Array<{ text: string; type: string }> }).console_messages
+  const errors = (read as unknown as { js_errors: Array<{ text: string }> }).js_errors
+
+  assertEq(messages.length, 1, 'log отделяется от ошибок')
+  assertEq(messages[0].text, 'page loaded')
+  assertOk(errors.some(e => e.text.includes('bad state Error: boom')), 'аргументы склеены в строку')
+  assertOk(errors.some(e => e.text.includes('TypeError: x is null')), 'непойманное исключение — тоже error')
+
+  const again = await core.act({ actionId: 'cons2', payload: { kind: 'console', clear: true } })
+  const afterClear = (again as unknown as { console_messages: unknown[]; js_errors: unknown[] })
+
+  assertEq(again.verdict, 'done')
+  assertEq(afterClear.console_messages.length, 1, 'clear-чтение сначала отдаёт буфер, потом чистит')
+
+  const third = await core.act({ actionId: 'cons3', payload: { kind: 'console' } })
+  assertEq((third as unknown as { js_errors: unknown[] }).js_errors.length, 0, 'clear после чтения чистит буфер')
+})
+
+test('коденрок: screenshot/console — read-глаголы при чужом руле; eval — ввод, честный отказ', async () => {
+  const { core, guest } = harness()
+
+  guest.__fire('input-event', { type: 'mouseDown' })
+  assertEq(core.getOwner('url:browser'), 'user')
+
+  // скриншот при чужом руле идёт в очередь (не отказ ввода)
+  const shot = core.act({ actionId: 'sh1', payload: { kind: 'screenshot' } })
+  await tick()
+  const shotOut = await shot
+
+  // CDP-путь: Page.captureScreenshot на пустом sendCommand → {} без data →
+  // честный failed «no frame», но НЕ «user took the wheel» — чтение прошло гейт
+  assertEq(shotOut.verdict, 'failed')
+  assertOk(String(shotOut.error).includes('no frame'), 'отказ от композитора, не от руля')
+  assertOk(!String(shotOut.error).includes('wheel'), 'чтение не блокируется чужим рулём')
+
+  const reading = core.act({ actionId: 'co1', payload: { kind: 'console' } })
+  const consoleOut = await reading
+
+  assertEq(consoleOut.verdict, 'done', 'консоль читается при чужом руле')
+  assertOk(String(consoleOut.note ?? '').includes('read-only'), 'ответ помечен read-only')
+
+  // eval мутирует страницу — блокируется как ввод
+  const evalBlocked = await core.act({ actionId: 'ev1', payload: { kind: 'eval', text: '1' } })
+  assertEq(evalBlocked.verdict, 'failed')
+  assertOk(String(evalBlocked.error).includes('user took the wheel'), 'eval — ввод, а не чтение')
+})

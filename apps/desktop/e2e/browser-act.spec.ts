@@ -62,6 +62,7 @@ type FixtureName =
   | 'dialog'
   | 'takeover'
   | 'shadow'
+  | 'spa-list'
 
 interface Cell {
   fixture: FixtureName
@@ -89,7 +90,8 @@ const ALL_FIXTURES: FixtureName[] = [
   'cart',
   'dialog',
   'takeover',
-  'shadow'
+  'shadow',
+  'spa-list'
 ]
 const ALL_ZOOMS = [80, 90, 100, 125]
 const ALL_WIDTHS = [360, 500, 1100]
@@ -161,7 +163,10 @@ const MUST_PASS = new Set<string>([
   'takeover@90%x500',
   // Фаза 4.1: shadow DOM — кнопка компонента в AX-снимке с рефом, клик
   // по рефу доходит (isConnected-резолв).
-  'shadow@90%x500'
+  'shadow@90%x500',
+  // Коденрок-фидбек 20.10: eval/screenshot/console/full-снимок в панели +
+  // SPA-пагинация клиентским рендером (React-подобная делегация).
+  'spa-list@90%x500'
 ])
 
 /** Пуст после фазы 2: дрейф-класс закрыт CDP-координатами. Оставлен как
@@ -219,7 +224,7 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
     // работает и headless, и в панели).
     const inv = await act({ kind: 'elements' })
     const snap = String(inv.snapshot ?? '')
-    const refLine = /^- button "42" \[ref=(e\d+)\]$/m.exec(snap)
+    const refLine = /^[ \t]*- button "42" \[ref=(e\d+)\]$/m.exec(snap)
 
     out.push({
       label: 'elements answers in the headless AX-snapshot format',
@@ -300,8 +305,8 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
       {
         label: 'snapshot carries textboxes with refs',
         success: true,
-        witnessOk: /^- textbox .*\[ref=e\d+\]$/m.test(snap),
-        detail: `textboxLines=${(snap.match(/^- textbox .*$/gm) ?? []).length} head: ${snap.split('\n').slice(0, 3).join(' | ').slice(0, 200)}`
+        witnessOk: /^[ \t]*- textbox .*\[ref=e\d+\]$/m.test(snap),
+        detail: `textboxLines=${(snap.match(/^[ \t]*- textbox .*$/gm) ?? []).length} head: ${snap.split('\n').slice(0, 3).join(' | ').slice(0, 200)}`
       },
       {
         label: 'type into empty',
@@ -661,7 +666,7 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
   async shadow({ act, wit }) {
     const inv = await act({ kind: 'elements' })
     const snap = String(inv.snapshot ?? '')
-    const refLine = /^- button "Shadow Button" \[ref=(e\d+)\]$/m.exec(snap)
+    const refLine = /^[ \t]*- button "Shadow Button" \[ref=(e\d+)\]$/m.exec(snap)
 
     return [
       {
@@ -685,6 +690,100 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
           ]
         : [])
     ]
+  },
+
+
+  // ── коденрок-фидбек 20.10: eval/screenshot/console/full + SPA-пагинация ──
+  // Один кейс Локи на Codenrock, разобранный на клетки: читать страницу
+  // агент умеет, но eval уходил в чужой headless-браузер (пустой DOM),
+  // скриншот снимал пустую страницу (чёрный кадр), full-снимок не нёс
+  // текста карточек, а клики по пагинации не листали список.
+  async 'spa-list'({ act, wit }) {
+    const out: ActionOutcome[] = []
+
+    // Компакт: заголовки/кнопки с рефами, текста карточек НЕТ (контракт -c).
+    const compact = await act({ kind: 'elements' })
+    const compactSnap = String(compact.snapshot ?? '')
+    const nextRef = /^[ \t]*- button "Далее" \[ref=(e\d+)\]$/m.exec(compactSnap)
+
+    out.push({
+      label: 'compact snapshot: pagination buttons with refs, no card text',
+      success: true,
+      witnessOk: Boolean(nextRef) && compactSnap.includes('heading "TraderAI"') && !compactSnap.includes('ML engineers'),
+      detail: `next=${String(nextRef)} hasTraderAI=${compactSnap.includes('TraderAI')} head: ${compactSnap.split('\n').slice(0, 3).join(' | ').slice(0, 160)}`
+    })
+
+    // №3: full-снимок несёт текст карточек — паритет с полным snapshot CLI.
+    const full = await act({ kind: 'elements', full: true, max: 1000 })
+    const fullSnap = String(full.snapshot ?? '')
+
+    out.push({
+      label: 'full snapshot carries card text (paragraph/StaticText)',
+      success: true,
+      witnessOk: fullSnap.includes('- paragraph') && fullSnap.includes('- StaticText "ML engineers building an investor copilot with LLM agents."') && fullSnap.includes('1/4'),
+      detail: `static=${(fullSnap.match(/StaticText/g) ?? []).length} paragraph=${(fullSnap.match(/- paragraph/g) ?? []).length} head: ${fullSnap.split('\n').slice(0, 4).join(' | ').slice(0, 200)}`
+    })
+
+    // №2 (приёмка Локи): eval в ОСНОВНОМ мире — innerText непуст на заполненной странице.
+    const ev = await act({ kind: 'eval', text: 'JSON.stringify({ len: document.body.innerText.length, buttons: document.querySelectorAll("button").length })' })
+    let evalOk = false
+    let evalDetail = `verdict=${JSON.stringify(ev).slice(0, 160)}`
+
+    try {
+      const parsed = JSON.parse(String(ev.eval_result ?? '')) as { len: number; buttons: number }
+
+      evalOk = parsed.len > 100 && parsed.buttons >= 4
+      evalDetail = `len=${parsed.len} buttons=${parsed.buttons}`
+    } catch {
+      evalOk = false
+    }
+
+    out.push({
+      label: 'eval runs in the page main world (non-empty DOM read)',
+      success: Boolean(ev.success),
+      witnessOk: evalOk,
+      detail: evalDetail
+    })
+
+    // №4: клик по пагинации — клиентская смена страницы + СВЕЖИЙ снимок.
+    if (nextRef) {
+      const click = await act({ kind: 'click', ref: `@${nextRef[1]}` })
+      const page = await wit<number>('window.__e2e.page')
+      const after = await act({ kind: 'elements' })
+      const afterSnap = String(after.snapshot ?? '')
+
+      out.push({
+        label: 'SPA pagination: click by ref switches the client-rendered page',
+        success: Boolean(click.success),
+        witnessOk: page === 2 && afterSnap.includes('heading "DeltaForce"') && !afterSnap.includes('heading "TraderAI"'),
+        detail: `page=${page} click=${JSON.stringify(click).slice(0, 120)} freshHasDelta=${afterSnap.includes('DeltaForce')} freshHasTrader=${afterSnap.includes('TraderAI')}`
+      })
+    }
+
+    // Сиблинг №2: буфер консоли панели видит перерисовки страницы.
+    const cons = await act({ kind: 'console' })
+    const messages = (cons.console_messages ?? []) as Array<{ text: string; type: string }>
+
+    out.push({
+      label: 'console verb returns the pane console buffer',
+      success: Boolean(cons.success),
+      witnessOk: messages.some(m => m.text.includes('spa: page 2')),
+      detail: `messages=${JSON.stringify(messages).slice(0, 160)}`
+    })
+
+    // №1 (дым): скриншот панели — валидный PNG ненулевого содержания.
+    const shot = await act({ kind: 'screenshot' })
+    const bytes = typeof shot.screenshot_b64 === 'string' ? Buffer.from(shot.screenshot_b64, 'base64') : Buffer.alloc(0)
+    const pngMagic = bytes.subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+
+    out.push({
+      label: 'screenshot verb returns a real frame (valid PNG, not blank)',
+      success: Boolean(shot.success),
+      witnessOk: pngMagic && bytes.length > 3000,
+      detail: `bytes=${bytes.length} pngMagic=${pngMagic} verdict=${String(shot.verdict)}`
+    })
+
+    return out
   },
 
   // ── фаза 4.0 (D): «Дима взял руль» ──────────────────────────────────────

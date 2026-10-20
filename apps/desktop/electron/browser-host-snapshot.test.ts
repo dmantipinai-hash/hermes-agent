@@ -322,3 +322,135 @@ test('buildAxSnapshot: сеть безопасности — узлы в чуж�
   expect(out?.parked).toBe(0)
   expect(out?.refNodes).toHaveLength(7)
 })
+
+// ── коденрок-фидбек 20.10 (№3): full-снимок несёт текст узлов ──────────────
+// Живой эталон agent-browser CLI 0.26.0 (darwin-arm64, 20.10): полный
+// `snapshot` печатает `- paragraph` → `- StaticText "…"`, компактный `-c` —
+// нет. Структурные роли — строчными (generic/article/paragraph).
+
+const CARD_TREE: AxNode[] = [
+  { nodeId: 'root', role: { value: 'RootWebArea' }, childIds: ['h1', 'art', 'btn'] },
+  {
+    nodeId: 'h1',
+    parentId: 'root',
+    backendDOMNodeId: 1,
+    role: { value: 'heading' },
+    name: { value: 'Teams' },
+    properties: [{ name: 'level', value: { value: 1 } }]
+  },
+  { nodeId: 'art', parentId: 'root', role: { value: 'article' }, childIds: ['h3', 'p', 'meta'] },
+  { nodeId: 'h3', parentId: 'art', backendDOMNodeId: 2, role: { value: 'heading' }, name: { value: 'TraderAI' }, properties: [{ name: 'level', value: { value: 3 } }] },
+  { nodeId: 'p', parentId: 'art', role: { value: 'paragraph' }, childIds: ['st'] },
+  { nodeId: 'st', parentId: 'p', role: { value: 'StaticText' }, name: { value: 'ML engineers copilot' } },
+  { nodeId: 'meta', parentId: 'art', role: { value: 'StaticText' }, name: { value: '1/4 Ищут' } },
+  { nodeId: 'btn', parentId: 'root', backendDOMNodeId: 3, role: { value: 'button' }, name: { value: 'Next page' } }
+]
+
+test('full: текст карточек печатается — paragraph/StaticText как у полного snapshot CLI', () => {
+  const plan = planAxSnapshot(CARD_TREE, 120, { full: true })
+
+  expect(plan.snapshot).toContain('- article')
+  expect(plan.snapshot).toContain('- paragraph')
+  expect(plan.snapshot).toContain('- StaticText "ML engineers copilot"')
+  expect(plan.snapshot).toContain('- StaticText "1/4 Ищут"')
+  expect(plan.snapshot).toContain('heading "TraderAI"')
+})
+
+test('compact: той же страницы текста НЕТ — паритет с headless snapshot -c', () => {
+  const plan = planAxSnapshot(CARD_TREE, 120)
+
+  expect(plan.snapshot).not.toContain('ML engineers copilot')
+  expect(plan.snapshot).not.toContain('1/4')
+  expect(plan.snapshot).not.toContain('- paragraph')
+  expect(plan.snapshot).toContain('heading "TraderAI" [level=3, ref=')
+})
+
+test('full: текст НЕ получает рефа — рефы только интерактивным, как у headless', () => {
+  const plan = planAxSnapshot(CARD_TREE, 120, { full: true })
+
+  const refLines = plan.snapshot.split('\n').filter(line => line.includes('ref='))
+
+  expect(refLines.every(line => !line.includes('StaticText'))).toBe(true)
+  expect(plan.elements.every(el => el.role !== 'StaticText')).toBe(true)
+})
+
+test('full: структурные роли строчными (generic/article/paragraph), не «Paragraph»', () => {
+  const tree: AxNode[] = [
+    { nodeId: 'root', role: { value: 'RootWebArea' }, childIds: ['g'] },
+    { nodeId: 'g', parentId: 'root', role: { value: 'generic' }, childIds: ['p', 'btn'] },
+    { nodeId: 'p', parentId: 'g', role: { value: 'paragraph' }, childIds: ['st'] },
+    { nodeId: 'st', parentId: 'p', role: { value: 'StaticText' }, name: { value: 'x' } },
+    { nodeId: 'btn', parentId: 'g', backendDOMNodeId: 9, role: { value: 'button' }, name: { value: 'Go' } }
+  ]
+  const plan = planAxSnapshot(tree, 120, { full: true })
+
+  expect(plan.snapshot.startsWith('- generic')).toBe(true)
+  expect(plan.snapshot).toContain('- paragraph')
+  expect(plan.snapshot).not.toContain('- Generic')
+  expect(plan.snapshot).not.toContain('- Paragraph')
+})
+
+test('full: длинный текст ужимается NAME_CAP-ом (одна строка, многоточие)', () => {
+  const tree: AxNode[] = [
+    { nodeId: 'root', role: { value: 'RootWebArea' }, childIds: ['p'] },
+    { nodeId: 'p', parentId: 'root', role: { value: 'paragraph' }, childIds: ['st'] },
+    { nodeId: 'st', parentId: 'p', role: { value: 'StaticText' }, name: { value: 'слово '.repeat(80) } }
+  ]
+  const plan = planAxSnapshot(tree, 120, { full: true })
+  const textLine = plan.snapshot.split('\n').find(line => line.includes('StaticText'))
+
+  expect(textLine).toBeDefined()
+  expect(textLine!.length).toBeLessThan(220)
+  expect(textLine!.trimEnd().endsWith('…"')).toBe(true)
+})
+
+test('живой дамп 20.10: ignored-обёртки (html/body) не рвут цепочку вложенности', () => {
+  // Ровно форма сырого Accessibility.getFullAXTree Chromium на spa-list.html:
+  // root → none[ignored] → none[ignored] → main → article → paragraph →
+  // StaticText. До фикса parentPrinted рвался на обёртках: article/paragraph
+  // не печатались вообще, рефы «список плоский».
+  const tree: AxNode[] = [
+    { nodeId: 'r', role: { value: 'RootWebArea' }, childIds: ['w1'] },
+    { nodeId: 'w1', parentId: 'r', role: { value: 'none' }, ignored: true, childIds: ['w2'] },
+    { nodeId: 'w2', parentId: 'w1', role: { value: 'none' }, ignored: true, childIds: ['main'] },
+    { nodeId: 'main', parentId: 'w2', role: { value: 'main' }, childIds: ['art'] },
+    { nodeId: 'art', parentId: 'main', role: { value: 'article' }, childIds: ['h3', 'p', 'seats'] },
+    { nodeId: 'h3', parentId: 'art', backendDOMNodeId: 11, role: { value: 'heading' }, name: { value: 'TraderAI' }, properties: [{ name: 'level', value: { value: 3 } }] },
+    { nodeId: 'p', parentId: 'art', role: { value: 'paragraph' }, childIds: ['desc'] },
+    { nodeId: 'desc', parentId: 'p', role: { value: 'StaticText' }, name: { value: 'ML engineers copilot' } },
+    { nodeId: 'seats', parentId: 'art', role: { value: 'StaticText' }, name: { value: '1/4 Ищут' } }
+  ]
+
+  const full = planAxSnapshot(tree, 120, { full: true })
+  const lines = full.snapshot.split('\n')
+
+  expect(full.snapshot).toContain('- main')
+  expect(full.snapshot).toContain('- article')
+  expect(full.snapshot).toContain('- paragraph')
+  expect(full.snapshot).toContain('- StaticText "ML engineers copilot"')
+  expect(full.snapshot).toContain('- StaticText "1/4 Ищут"')
+  // вложенность: article глубже main, текст глубже article
+  expect(lines.findIndex(l => l.includes('- main'))).toBeLessThan(lines.findIndex(l => l.includes('- article')))
+  expect(lines.findIndex(l => l.includes('- article'))).toBeLessThan(lines.findIndex(l => l.includes('ML engineers')))
+
+  // компакт: структурные строки с рефами в поддереве печатаются (эталон CLI:
+  // «- generic / - article» в компактном снимке), текста нет
+  const compact = planAxSnapshot(tree, 120)
+
+  expect(compact.snapshot).toContain('- main')
+  expect(compact.snapshot).toContain('- article')
+  expect(compact.snapshot).not.toContain('ML engineers')
+})
+
+test('живой дамп 20.10: StaticText-дубль имени кнопки не печатается, чужой текст — печатается', () => {
+  const tree: AxNode[] = [
+    { nodeId: 'r', role: { value: 'RootWebArea' }, childIds: ['btn'] },
+    { nodeId: 'btn', parentId: 'r', backendDOMNodeId: 5, role: { value: 'button' }, name: { value: 'Go' }, childIds: ['st1'] },
+    { nodeId: 'st1', parentId: 'btn', role: { value: 'StaticText' }, name: { value: 'Go' } }
+  ]
+
+  const plan = planAxSnapshot(tree, 120, { full: true })
+
+  expect(plan.snapshot).toContain('- button "Go" [ref=e1]')
+  expect(plan.snapshot.split('\n').filter(l => l.includes('StaticText'))).toEqual([])
+})
