@@ -371,3 +371,156 @@ def test_press_and_scroll_map_pane_payloads(monkeypatch):
 
     out = json.loads(browser_tool.browser_scroll("up", task_id="rt6", pane_bridge=bridge))
     assert bridge.payloads[1]["amount"] < 0
+
+
+# ── коденрок-фидбек 20.10: console/vision/get_images в pane-задаче ─────────
+# Корень обоих 🔴-блоков Локи — не изолированный мир и не offscreen-рендер, а
+# ОТСУТСТВИЕ pane-ветки: expression/скриншот молча уходили в headless-браузер
+# (чужая пустая страница = пустой DOM + чёрный кадр).
+
+
+def test_console_eval_routes_to_pane_main_world(monkeypatch):
+    """№2: expression обязан ехать в панель; строка-JSON парсится, как у CLI."""
+    pane.resolve_navigate_backend("rt-ev", lambda p: v2())
+    bridge = FakeBridge([v2("done", eval_result='{"links": 3}')])
+
+    cli_called = []
+    monkeypatch.setattr(browser_tool, "_run_browser_command", lambda *a, **k: cli_called.append(a) or {"success": True, "data": {}})
+
+    out = json.loads(browser_tool.browser_console(expression="JSON.stringify({links: document.links.length})", task_id="rt-ev", pane_bridge=bridge))
+
+    assert out["success"] is True
+    assert out["backend"] == "desktop-pane"
+    assert out["result"] == {"links": 3}, "JSON-строка из eval парсится (контракт headless)"
+    assert bridge.payloads[0]["action"] == "eval"
+    assert "JSON.stringify" in bridge.payloads[0]["text"], "выражение едет в text"
+    assert not cli_called, "CLI не вызывается: он читал бы ЧУЖОЙ (headless) DOM"
+
+
+def test_console_eval_js_exception_is_honest_failure(monkeypatch):
+    pane.resolve_navigate_backend("rt-ev2", lambda p: v2())
+    bridge = FakeBridge([v2("failed", error="TypeError: null is not an object")])
+
+    out = json.loads(browser_tool.browser_console(expression="null.x", task_id="rt-ev2", pane_bridge=bridge))
+
+    assert out["success"] is False
+    assert "TypeError" in out["error"]
+
+
+def test_console_eval_policy_fires_before_pane(monkeypatch):
+    """Опциональный denylist (restrict_evaluate) режет выражение ДО моста."""
+    pane.resolve_navigate_backend("rt-ev3", lambda p: v2())
+    bridge = FakeBridge([])
+    monkeypatch.setattr(browser_tool, "_enforce_browser_eval_policy", lambda expr: "blocked by policy")
+
+    out = json.loads(browser_tool.browser_console(expression="document.cookie", task_id="rt-ev3", pane_bridge=bridge))
+
+    assert out["success"] is False
+    assert not bridge.payloads, "политика — до маршрутизации"
+
+
+def test_console_read_returns_pane_buffer(monkeypatch):
+    """Сиблинг №2: без expression читается буфер КОНСОЛИ ПАНЕЛИ."""
+    pane.resolve_navigate_backend("rt-co", lambda p: v2())
+    bridge = FakeBridge(
+        [
+            v2(
+                "done",
+                console_messages=[{"type": "log", "text": "page loaded"}],
+                js_errors=[{"type": "error", "text": "Uncaught SyntaxError: x"}],
+            )
+        ]
+    )
+
+    cli_called = []
+    monkeypatch.setattr(browser_tool, "_run_browser_command", lambda *a, **k: cli_called.append(a) or {"success": True, "data": {}})
+
+    out = json.loads(browser_tool.browser_console(task_id="rt-co", pane_bridge=bridge))
+
+    assert out["success"] is True
+    assert out["console_messages"][0]["text"] == "page loaded"
+    assert out["js_errors"][0]["message"] == "Uncaught SyntaxError: x"
+    assert bridge.payloads[0]["action"] == "console"
+    assert not cli_called
+
+    # clear летит в payload только когда его попросили
+    bridge2 = FakeBridge([v2("done", console_messages=[], js_errors=[])])
+    browser_tool.browser_console(clear=True, task_id="rt-co", pane_bridge=bridge2)
+    assert bridge2.payloads[0].get("clear") is True
+
+
+def test_vision_captures_the_pane_not_headless(monkeypatch):
+    """№1: кадр пишет pane_screenshot; CLI-скриншот не вызывается вовсе."""
+    import base64 as b64mod
+
+    pane.resolve_navigate_backend("rt-vi", lambda p: v2())
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"fake-frame" * 64
+    bridge = FakeBridge([v2("done", screenshot_b64=b64mod.b64encode(png_bytes).decode("ascii"))])
+
+    cli_called = []
+    monkeypatch.setattr(browser_tool, "_run_browser_command",
+        lambda *a, **k: cli_called.append(a) or {"success": True, "data": {"path": "/tmp/cli.png"}})
+    import tools.vision_tools as vision_tools
+    monkeypatch.setattr(vision_tools, "_should_use_native_vision_fast_path", lambda: False)
+    monkeypatch.setattr(browser_tool, "_lazy_call_llm", lambda **k: type("R", (), {"choices": [type("C", (), {"message": type("M", (), {"content": "форма с полями"})()})()]})())
+    monkeypatch.setattr(browser_tool, "_get_vision_model", lambda: None)
+
+    out = json.loads(browser_tool.browser_vision(question="какие поля видны?", task_id="rt-vi", pane_bridge=bridge))
+
+    assert out["success"] is True
+    assert out["success"] is True
+    assert "форма с полями" in out["analysis"]
+    assert bridge.payloads[0]["action"] == "screenshot"
+    assert bridge.payloads[0].get("full") is True, "vision снимает всю страницу"
+    with open(out["screenshot_path"], "rb") as fh:
+        assert fh.read().startswith(b"\x89PNG"), "PNG лежит в каталоге скриншотов"
+    assert not cli_called, "CLI-скриншот = скриншот чужой headless-страницы"
+
+
+def test_vision_pane_failure_is_honest_no_headless_fallback(monkeypatch):
+    """Панель не отдала кадр — честный отказ, НЕ тихий скриншот headless."""
+    pane.resolve_navigate_backend("rt-vi2", lambda p: v2())
+    bridge = FakeBridge([v2("failed", error="the compositor returned no frame")])
+
+    cli_called = []
+    monkeypatch.setattr(
+        browser_tool, "_run_browser_command",
+        lambda *a, **k: cli_called.append(a) or {"success": True, "data": {"path": "/tmp/cli.png"}},
+    )
+
+    out = json.loads(browser_tool.browser_vision(question="q", task_id="rt-vi2", pane_bridge=bridge))
+
+    assert out["success"] is False
+    assert "desktop pane" in out["error"]
+    assert not cli_called, "фолбэк в headless — тот класс бага, который чиним"
+
+
+def test_get_images_reads_pane_dom(monkeypatch):
+    """Сиблинг того же класса: images извлекаются eval'ом в страницу панели."""
+    pane.resolve_navigate_backend("rt-im", lambda p: v2())
+    bridge = FakeBridge([v2("done", eval_result='[{"src": "https://x.test/a.png", "alt": "A"}]')])
+
+    cli_called = []
+    monkeypatch.setattr(browser_tool, "_run_browser_command", lambda *a, **k: cli_called.append(a) or {"success": True, "data": {}})
+
+    out = json.loads(browser_tool.browser_get_images(task_id="rt-im", pane_bridge=bridge))
+
+    assert out["success"] is True
+    assert out["count"] == 1
+    assert out["images"][0]["alt"] == "A"
+    assert bridge.payloads[0]["action"] == "eval"
+    assert not cli_called
+
+
+def test_registry_lambdas_carry_pane_bridge_for_console_vision_images():
+    """Проводка реестра (дыра 4.1-A) для трёх новых глаголов: dispatch через
+    registry обязан довести pane_bridge до функции — иначе desktop-сессии
+    снова тихо уйдут в headless."""
+    from tools.registry import registry
+
+    bridge = FakeBridge([v2("done", eval_result="1")])
+    pane.resolve_navigate_backend("rt-reg", bridge)
+
+    out = json.loads(registry.dispatch("browser_console", {"expression": "1 + 1"}, task_id="rt-reg", pane_bridge=bridge))
+    assert out["backend"] == "desktop-pane"
+    assert bridge.payloads[-1]["action"] == "eval"

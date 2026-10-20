@@ -291,8 +291,10 @@ def _adapt_action(answer: Dict[str, Any]) -> Dict[str, Any]:
 
 def pane_snapshot(bridge: Callable, full: bool = False) -> str:
     """browser_snapshot → инвентарь панели (AX-снимок в том же формате)."""
-    # full=True: без урезания (дефолтный кап движка — для compact-вида).
-    fields: Dict[str, Any] = {"max": 1000} if full else {}
+    # full=True: полный снимок — с текстом узлов (StaticText/paragraph, как
+    # полный snapshot headless CLI) и капом рефов 1000. Коденрок-фидбек 20.10:
+    # раньше full только поднимал кап — текст карточек не приезжал вовсе.
+    fields: Dict[str, Any] = {"max": 1000, "full": True} if full else {}
     answer = pane_act("elements", bridge, **fields)
     verdict = answer.get("verdict")
 
@@ -302,6 +304,98 @@ def pane_snapshot(bridge: Callable, full: bool = False) -> str:
         return json.dumps(_adapt_action(answer), ensure_ascii=False)
 
     return json.dumps(_adapt_snapshot_like(answer), ensure_ascii=False)
+
+
+def pane_eval(expression: str, bridge: Callable) -> Dict[str, Any]:
+    """browser_console(expression=…) → eval в панели (main world, CDP).
+
+    Коденрок-фидбек 20.10 (№2): раньше expression молча уходил в headless-CLI
+    — ДРУГОЙ браузер с пустой страницей; symptom «document.body.innerText
+    пуст» читался как изолированный мир. Возвращаем dict в форме
+    browser_console-eval; редакцию/сериализацию делает вызывающий (там живёт
+    _redact_browser_output).
+    """
+    answer = pane_act("eval", bridge, text=expression)
+
+    if answer.get("verdict") != "done":
+        return _adapt_action(answer)
+
+    raw = answer.get("eval_result")
+    # Контракт headless: строка, парсящаяся как JSON, → структура.
+    parsed: Any = raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except (json.JSONDecodeError, ValueError):
+            pass
+
+    return {
+        "success": True,
+        "backend": "desktop-pane",
+        "result": parsed,
+        "result_type": type(parsed).__name__,
+    }
+
+
+def pane_console(clear: bool, bridge: Callable) -> Dict[str, Any]:
+    """browser_console() без expression → буфер консоли вкладки панели.
+
+    Копится main'ом из Runtime.consoleAPICalled/exceptionThrown. Форма — как у
+    headless-пути; редакцию текстов делает вызывающий.
+    """
+    answer = pane_act("console", bridge, **({"clear": True} if clear else {}))
+
+    if answer.get("verdict") != "done":
+        return _adapt_action(answer)
+
+    entries = answer.get("console_messages") or []
+    errors = answer.get("js_errors") or []
+
+    return {
+        "success": True,
+        "backend": "desktop-pane",
+        "console_messages": [
+            {"type": str(e.get("type", "log")), "text": str(e.get("text", "")), "source": "console"}
+            for e in entries
+        ],
+        "js_errors": [
+            {"message": str(e.get("text", "")), "source": "exception"} for e in errors
+        ],
+        "total_messages": len(entries),
+        "total_errors": len(errors),
+    }
+
+
+def pane_screenshot(path, bridge: Callable, full: bool = True) -> Dict[str, Any]:
+    """browser_vision → скриншот панели (CDP Page.captureScreenshot в main).
+
+    Коденрок-фидбек 20.10 (№1): раньше vision скриншотил headless-браузер с
+    пустой страницей — «чёрный прямоугольник» при формальном успехе. Кадр
+    пишется в ``path`` (каталог вызывающего); форма ответа — как у
+    _run_browser_command("screenshot"), чтобы хвост browser_vision был общим.
+    Фолбэка в headless НЕТ: молчаливый скриншот чужой страницы — тот класс
+    бага, который чиним.
+    """
+    answer = pane_act("screenshot", bridge, **({"full": True} if full else {}))
+    b64 = answer.get("screenshot_b64")
+
+    if answer.get("verdict") != "done" or not isinstance(b64, str) or not b64:
+        return {
+            "success": False,
+            "error": str(
+                answer.get("error")
+                or "the desktop pane returned no frame — is the browser pane visible?"
+            ),
+        }
+
+    import base64
+
+    try:
+        path.write_bytes(base64.b64decode(b64))
+    except Exception as exc:  # декодирование/диск — честный отказ
+        return {"success": False, "error": f"failed to save the pane screenshot: {exc}"}
+
+    return {"success": True, "data": {"path": str(path)}, "backend": "desktop-pane"}
 
 
 def pane_verb(

@@ -3978,7 +3978,7 @@ def _blocked_private_page_action(effective_task_id: str, action: str) -> Optiona
     }, ensure_ascii=False)
 
 
-def browser_console(clear: bool = False, expression: Optional[str] = None, task_id: Optional[str] = None) -> str:
+def browser_console(clear: bool = False, expression: Optional[str] = None, task_id: Optional[str] = None, pane_bridge: Optional[Callable] = None) -> str:
     """Get browser console messages and JavaScript errors, or evaluate JS in the page.
 
     When ``expression`` is provided, evaluates JavaScript in the page context
@@ -3989,6 +3989,9 @@ def browser_console(clear: bool = False, expression: Optional[str] = None, task_
         clear: If True, clear the message/error buffers after reading
         expression: JavaScript expression to evaluate in the page context
         task_id: Task identifier for session isolation
+        pane_bridge: Desktop-pane bridge (фаза 4.1) — в pane-задаче eval идёт
+            в основой мир страницы панели (коденрок-фидбек 20.10: раньше
+            expression молча исполнялся в headless-браузере — чужая страница)
 
     Returns:
         JSON string with console messages/errors, or eval result
@@ -3998,9 +4001,44 @@ def browser_console(clear: bool = False, expression: Optional[str] = None, task_
         policy_error = _enforce_browser_eval_policy(expression)
         if policy_error:
             return json.dumps({"success": False, "error": policy_error}, ensure_ascii=False)
+
+        from tools.browser_pane_backend import pane_eval, pane_selected
+
+        if pane_selected(task_id or "default", pane_bridge):
+            answer = pane_eval(expression, pane_bridge)
+
+            if not answer.get("success"):
+                return json.dumps(answer, ensure_ascii=False)
+
+            return json.dumps(
+                {
+                    "success": True,
+                    "result": _redact_browser_output(answer.get("result")),
+                    "result_type": answer.get("result_type", "str"),
+                    "backend": "desktop-pane",
+                },
+                ensure_ascii=False,
+                default=str,
+            )
+
         return _browser_eval(expression, task_id)
 
     # --- Console output mode (original behaviour) ---
+    from tools.browser_pane_backend import pane_console, pane_selected
+
+    if pane_selected(task_id or "default", pane_bridge):
+        answer = pane_console(clear, pane_bridge)
+
+        if not answer.get("success"):
+            return json.dumps(answer, ensure_ascii=False)
+
+        for msg in answer.get("console_messages", []):
+            msg["text"] = _redact_browser_output(msg.get("text", ""))
+        for err in answer.get("js_errors", []):
+            err["message"] = _redact_browser_output(err.get("message", ""))
+
+        return json.dumps(answer, ensure_ascii=False)
+
     if _is_camofox_mode():
         from tools.browser_camofox import camofox_console
         return camofox_console(clear, task_id)
@@ -4553,22 +4591,18 @@ def _maybe_stop_recording(task_id: str):
             _recording_sessions.discard(task_id)
 
 
-def browser_get_images(task_id: Optional[str] = None) -> str:
+def browser_get_images(task_id: Optional[str] = None, pane_bridge: Optional[Callable] = None) -> str:
     """
     Get all images on the current page.
 
     Args:
         task_id: Task identifier for session isolation
+        pane_bridge: Desktop-pane bridge (фаза 4.1) — в pane-задаче images
+            читаются eval'ом в страницу панели, не в headless-браузер
 
     Returns:
         JSON string with list of images (src and alt)
     """
-    if _is_camofox_mode():
-        from tools.browser_camofox import camofox_get_images
-        return camofox_get_images(task_id)
-
-    effective_task_id = _last_session_key(task_id or "default")
-
     # Use eval to run JavaScript that extracts images
     js_code = """JSON.stringify(
         [...document.images].map(img => ({
@@ -4578,6 +4612,37 @@ def browser_get_images(task_id: Optional[str] = None) -> str:
             height: img.naturalHeight
         })).filter(img => img.src && !img.src.startsWith('data:'))
     )"""
+
+    from tools.browser_pane_backend import pane_eval, pane_selected
+
+    if pane_selected(task_id or "default", pane_bridge):
+        answer = pane_eval(js_code, pane_bridge)
+
+        if not answer.get("success"):
+            return json.dumps(answer, ensure_ascii=False)
+
+        try:
+            images = answer.get("result") or []
+            response = {
+                "success": True,
+                "images": _redact_browser_output(images),
+                "count": len(images) if isinstance(images, list) else 0,
+                "backend": "desktop-pane",
+            }
+            return json.dumps(response, ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({
+                "success": True,
+                "images": [],
+                "count": 0,
+                "warning": f"Could not parse image data: {exc}",
+            }, ensure_ascii=False)
+
+    if _is_camofox_mode():
+        from tools.browser_camofox import camofox_get_images
+        return camofox_get_images(task_id)
+
+    effective_task_id = _last_session_key(task_id or "default")
 
     result = _run_browser_command(effective_task_id, "eval", [js_code])
 
@@ -4627,7 +4692,7 @@ def browser_get_images(task_id: Optional[str] = None) -> str:
         return json.dumps(_copy_fallback_warning(response, result), ensure_ascii=False)
 
 
-def browser_vision(question: str, annotate: bool = False, task_id: Optional[str] = None) -> Union[str, Dict[str, Any]]:
+def browser_vision(question: str, annotate: bool = False, task_id: Optional[str] = None, pane_bridge: Optional[Callable] = None) -> Union[str, Dict[str, Any]]:
     """
     Take a screenshot of the current page for visual inspection.
 
@@ -4645,6 +4710,10 @@ def browser_vision(question: str, annotate: bool = False, task_id: Optional[str]
         question: What you want to know about the page visually
         annotate: If True, overlay numbered [N] labels on interactive elements
         task_id: Task identifier for session isolation
+        pane_bridge: Desktop-pane bridge (фаза 4.1) — в pane-задаче кадр берёт
+            панель (CDP captureScreenshot), не headless-браузер (коденрок-фидбек
+            20.10: раньше «успешный» скриншот пустой headless-страницы читался
+            как «чёрный прямоугольник»)
 
     Returns:
         A JSON string with vision analysis results and screenshot_path, or a
@@ -4661,12 +4730,40 @@ def browser_vision(question: str, annotate: bool = False, task_id: Optional[str]
     screenshot_path = screenshots_dir / f"browser_screenshot_{uuid_mod.uuid4().hex}.png"
     effective_task_id = _last_session_key(task_id or "default")
 
+    # ── Desktop pane (коденрок-фидбек 20.10, №1): кадр — у композитора панели.
+    # Раньше vision не имел pane-ветки и скриншотил headless-браузер (пустая
+    # страница → «чёрный прямоугольник»). Фолбэка в headless НЕТ: молчаливый
+    # скриншот чужой страницы — тот класс бага, который чиним.
+    _pane_captured = False
+    _pane_note = None
+    from tools.browser_pane_backend import pane_screenshot, pane_selected
+
+    if pane_selected(task_id or "default", pane_bridge):
+        screenshots_dir.mkdir(parents=True, exist_ok=True)
+        pane_result = pane_screenshot(screenshot_path, pane_bridge, full=True)
+
+        if not pane_result.get("success"):
+            return json.dumps({
+                "success": False,
+                "error": f"Failed to take screenshot (desktop pane mode): {pane_result.get('error', 'unknown error')}",
+            }, ensure_ascii=False)
+
+        _pane_captured = True
+
+        if annotate:
+            _pane_note = "annotation overlay is not yet supported in the desktop pane; the screenshot was captured without labels"
+
+
     # ── Private-network guard: block vision from eval-navigated private pages ──
     # After any eval (browser_console) that may have changed location.href to a
     # private/internal address, the screenshot would expose private page content
     # to the vision model.  Re-check the current URL before capturing anything.
+    # Pane-режим не проверяем через CLI: это spawned бы headless-сессию ради
+    # ЧУЖОЙ страницы; панель — локальный браузер пользователя, URL гейтится
+    # при самой навигации (browser_navigate до маршрутизации в pane).
     if (
-        not _is_local_backend()
+        not _pane_captured
+        and not _is_local_backend()
         and not _is_local_sidecar_key(effective_task_id)
         and not _allow_private_urls()
     ):
@@ -4755,6 +4852,9 @@ def browser_vision(question: str, annotate: bool = False, task_id: Optional[str]
                     "reason": "Lightpanda has no graphical renderer for screenshots; used Chrome for vision capture.",
                 },
             }
+        elif _pane_captured:
+            # Кадр уже лежит в screenshot_path (pane_screenshot) — CLI не трогаем.
+            result = {"success": True, "data": {"path": str(screenshot_path)}, "backend": "desktop-pane"}
         else:
             # Take screenshot using agent-browser
             screenshot_args = []
@@ -4822,6 +4922,8 @@ def browser_vision(question: str, annotate: bool = False, task_id: Optional[str]
             )
             meta = native_result.setdefault("meta", {})
             meta["screenshot_path"] = str(screenshot_path)
+            if _pane_note:
+                meta["note"] = _pane_note
             if _lp_fallback_warning:
                 meta["fallback_warning"] = _lp_fallback_warning
             if annotate and result.get("data", {}).get("annotations"):
@@ -4911,6 +5013,8 @@ def browser_vision(question: str, annotate: bool = False, task_id: Optional[str]
             "analysis": analysis or "Vision analysis returned no content.",
             "screenshot_path": str(screenshot_path),
         }
+        if _pane_note:
+            response_data["note"] = _pane_note
         _copy_fallback_warning(response_data, result)
         # Include annotation data if annotated screenshot was taken
         if annotate and result.get("data", {}).get("annotations"):
@@ -5543,7 +5647,7 @@ registry.register(
     name="browser_get_images",
     toolset="browser",
     schema=_BROWSER_SCHEMA_MAP["browser_get_images"],
-    handler=lambda args, **kw: browser_get_images(task_id=kw.get("task_id")),
+    handler=lambda args, **kw: browser_get_images(task_id=kw.get("task_id"), pane_bridge=kw.get("pane_bridge")),
     check_fn=check_browser_requirements,
     emoji="🖼️",
 )
@@ -5551,7 +5655,7 @@ registry.register(
     name="browser_vision",
     toolset="browser",
     schema=_BROWSER_SCHEMA_MAP["browser_vision"],
-    handler=lambda args, **kw: browser_vision(question=args.get("question", ""), annotate=args.get("annotate", False), task_id=kw.get("task_id")),
+    handler=lambda args, **kw: browser_vision(question=args.get("question", ""), annotate=args.get("annotate", False), task_id=kw.get("task_id"), pane_bridge=kw.get("pane_bridge")),
     check_fn=check_browser_vision_requirements,
     emoji="👁️",
 )
@@ -5559,7 +5663,7 @@ registry.register(
     name="browser_console",
     toolset="browser",
     schema=_BROWSER_SCHEMA_MAP["browser_console"],
-    handler=lambda args, **kw: browser_console(clear=args.get("clear", False), expression=args.get("expression"), task_id=kw.get("task_id")),
+    handler=lambda args, **kw: browser_console(clear=args.get("clear", False), expression=args.get("expression"), task_id=kw.get("task_id"), pane_bridge=kw.get("pane_bridge")),
     check_fn=check_browser_requirements,
     emoji="🖥️",
 )
