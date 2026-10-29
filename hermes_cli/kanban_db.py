@@ -1138,6 +1138,12 @@ class Task:
     # Goal-loop turn budget for ``goal_mode`` workers. ``None`` falls
     # through to the goals engine default (``goals.DEFAULT_MAX_TURNS``).
     goal_max_turns: Optional[int] = None
+    # Per-task tool-calling iteration cap. When set, the dispatcher passes
+    # ``--max-turns <N>`` to the worker: for single-shot cards this bounds
+    # the whole run; for ``goal_mode`` cards it is the per-turn allowance
+    # (every goal-loop turn gets a fresh budget of this size). ``None`` =
+    # the worker profile's ``agent.max_turns`` (pre-existing behaviour).
+    max_iterations: Optional[int] = None
     # Originating chat/agent session id, when the task was created from
     # within an agent loop that propagated ``HERMES_SESSION_ID``. NULL for
     # tasks created from the CLI, the dashboard, or any path that doesn't
@@ -1233,6 +1239,11 @@ class Task:
             ),
             goal_max_turns=(
                 row["goal_max_turns"] if "goal_max_turns" in keys and row["goal_max_turns"] else None
+            ),
+            max_iterations=(
+                int(row["max_iterations"])
+                if "max_iterations" in keys and row["max_iterations"] is not None
+                else None
             ),
             session_id=(
                 row["session_id"] if "session_id" in keys else None
@@ -1502,6 +1513,13 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- Goal-loop turn budget for ``goal_mode`` workers. NULL = use the
     -- goals-engine default.
     goal_max_turns       INTEGER,
+    -- Per-task tool-calling iteration cap for the dispatched worker. The
+    -- dispatcher passes ``--max-turns <N>`` so the worker's conversation
+    -- turn is bounded by this instead of the profile's ``agent.max_turns``.
+    -- For ``goal_mode`` cards this is the PER-TURN allowance (the goal loop
+    -- runs up to ``goal_max_turns`` turns, each with a fresh budget).
+    -- NULL = the worker profile's ``agent.max_turns``.
+    max_iterations       INTEGER,
     -- Originating chat/agent session id when the task was created from
     -- inside an agent loop that propagated ``HERMES_SESSION_ID``. NULL
     -- for tasks created from the CLI, dashboard, or any path that doesn't
@@ -2921,6 +2939,14 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
             conn, "tasks", "goal_max_turns", "goal_max_turns INTEGER"
         )
 
+    if "max_iterations" not in cols:
+        # Per-task tool-calling iteration cap (dispatcher passes
+        # ``--max-turns``). NULL = the worker profile's ``agent.max_turns``.
+        # Existing rows keep the pre-column behaviour.
+        _add_column_if_missing(
+            conn, "tasks", "max_iterations", "max_iterations INTEGER"
+        )
+
     if "session_id" not in cols:
         # Originating agent/chat session id, populated when the task is
         # created from within an agent loop that propagated
@@ -3618,6 +3644,7 @@ def create_task(
     reasoning_effort: Optional[str] = None,
     goal_mode: bool = False,
     goal_max_turns: Optional[int] = None,
+    max_iterations: Optional[int] = None,
     initial_status: str = "running",
     session_id: Optional[str] = None,
     board: Optional[str] = None,
@@ -3937,8 +3964,9 @@ def create_task(
                         max_runtime_seconds,
                         skills, max_retries, model_override, provider_override,
                         reasoning_effort,
-                        goal_mode, goal_max_turns, session_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        goal_mode, goal_max_turns, session_id,
+                        max_iterations
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id,
@@ -3964,6 +3992,7 @@ def create_task(
                         1 if goal_mode else 0,
                         int(goal_max_turns) if goal_max_turns is not None else None,
                         session_id,
+                        int(max_iterations) if max_iterations is not None else None,
                     ),
                 )
                 for pid in parents:
@@ -3992,6 +4021,9 @@ def create_task(
                         "goal_mode": bool(goal_mode) or None,
                         "model_override": model_override,
                         "provider_override": provider_override,
+                        "max_iterations": (
+                            int(max_iterations) if max_iterations is not None else None
+                        ),
                     },
                 )
                 _inherit_notify_subs(conn, task_id, parents, created_at=now)
@@ -5867,6 +5899,124 @@ def _current_run_id(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
         "SELECT current_run_id FROM tasks WHERE id = ?", (task_id,),
     ).fetchone()
     return int(row["current_run_id"]) if row and row["current_run_id"] else None
+
+
+def is_current_run_owner(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    run_id: Optional[int],
+    pid: int,
+) -> "tuple[bool, str]":
+    """Return ``(owns, reason)`` — does THIS process own the task's active run?
+
+    Guard against bookkeeping poisoning by unrelated descendant processes
+    (incident 2026-10-28, t_a3576fed): a workspace script spawned from inside
+    a worker (e.g. ``agents/debate.py`` running ``hermes chat -q
+    --max-turns 1``) inherits ``HERMES_KANBAN_TASK`` / ``HERMES_KANBAN_RUN_ID``
+    in its environment. When such a one-shot subprocess finishes its single
+    turn, its budget-exhausted fallback used to record a ``timed_out``
+    failure against the LIVE task — closing the real worker's run, bumping
+    the failure counter and provoking duplicate respawns, while the actual
+    worker was still working.
+
+    Ownership contract — the caller owns the run when BOTH hold:
+      * ``run_id`` (from the env the dispatcher pinned) equals
+        ``tasks.current_run_id``, and
+      * ``tasks.worker_pid`` is either still NULL (the short spawn window
+        before ``_set_worker_pid`` commits) or equals ``pid``.
+
+    Any mismatch means the process holds a stale/inherited marker for a run
+    that belongs to someone else; callers must NOT write task bookkeeping.
+    """
+    row = conn.execute(
+        "SELECT current_run_id, worker_pid FROM tasks WHERE id = ?",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        return (False, "unknown task")
+    current = row["current_run_id"] if "current_run_id" in row.keys() else None
+    if current is None:
+        return (False, "no active run")
+    if run_id is not None and int(run_id) != int(current):
+        return (False, f"env run id {run_id} != current run {current}")
+    worker_pid = row["worker_pid"] if "worker_pid" in row.keys() else None
+    if worker_pid is not None and int(worker_pid) != int(pid):
+        return (
+            False,
+            f"pid {pid} != run worker pid {worker_pid}",
+        )
+    return (True, "ok")
+
+
+def merge_run_usage(
+    conn: sqlite3.Connection,
+    task_id: str,
+    usage: dict,
+) -> None:
+    """Accumulate a worker turn's token usage into the ACTIVE run's metadata.
+
+    The dispatcher does not see worker tokens (task_runs had no usage
+    column), so "перерасход" was not provable with numbers (разбор 28.10
+    §5.4). The worker itself reports its per-turn usage (``agent._last_turn_usage``)
+    at every turn end; this folds it into ``task_runs.metadata.usage`` —
+    accumulating ``turns`` / ``prompt_tokens`` / ``completion_tokens`` /
+    ``total_tokens`` across the run's turns. Ownership-checked (the same
+    env-leak guard as ``is_current_run_owner``) so a leaked marker can't
+    inflate a stranger's run. Best-effort: never raises.
+    """
+    try:
+        env_run = os.environ.get("HERMES_KANBAN_RUN_ID", "").strip()
+        run_id = int(env_run) if env_run else None
+    except ValueError:
+        run_id = None
+    try:
+        owns, _why = is_current_run_owner(
+            conn, task_id, run_id=run_id, pid=os.getpid()
+        )
+        if not owns:
+            return
+        current = _current_run_id(conn, task_id)
+        if current is None:
+            return
+        row = conn.execute(
+            "SELECT metadata FROM task_runs WHERE id = ?", (current,),
+        ).fetchone()
+        if row is None:
+            return
+        try:
+            meta = json.loads(row["metadata"]) if row["metadata"] else {}
+        except (TypeError, ValueError):
+            meta = {}
+        if not isinstance(meta, dict):
+            meta = {}
+        prev = meta.get("usage") if isinstance(meta.get("usage"), dict) else {}
+
+        def _num(key: str) -> int:
+            try:
+                return int(prev.get(key) or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        def _u(key: str) -> int:
+            try:
+                return int(usage.get(key) or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        meta["usage"] = {
+            "turns": _num("turns") + 1,
+            "prompt_tokens": _num("prompt_tokens") + _u("prompt_tokens"),
+            "completion_tokens": _num("completion_tokens") + _u("completion_tokens"),
+            "total_tokens": _num("total_tokens") + _u("total_tokens"),
+        }
+        with write_txn(conn):
+            conn.execute(
+                "UPDATE task_runs SET metadata = ? WHERE id = ? AND ended_at IS NULL",
+                (json.dumps(meta, ensure_ascii=False), current),
+            )
+    except Exception:
+        _log.debug("merge_run_usage failed", exc_info=True)
 
 
 def _synthesize_ended_run(
@@ -12296,6 +12446,35 @@ def _positive_int(value: Any, default: int, *, minimum: int = 1) -> int:
     return parsed if parsed >= minimum else default
 
 
+# Per-turn tool-calling allowance for goal_mode workers when the card does
+# not pin its own ``max_iterations``. Each goal-loop turn gets a fresh
+# budget of this size, so the goal loop — not the profile's global
+# ``agent.max_turns`` — is the real bound (разбор 28.10, дефект B: a
+# goal_mode card died "90/90" because its FIRST -q turn ate the profile
+# budget before the judge loop ever ran).
+DEFAULT_GOAL_TURN_ITERATIONS = 45
+
+
+def goal_turn_iterations(kanban_cfg: Optional[dict] = None) -> int:
+    """Per-turn iteration allowance for goal_mode workers (config override).
+
+    ``kanban.goal_turn_iterations`` in config.yaml; default
+    ``DEFAULT_GOAL_TURN_ITERATIONS``. A per-card ``max_iterations`` beats it.
+    """
+    if kanban_cfg is None:
+        try:
+            from hermes_cli.config import load_config
+
+            kanban_cfg = (load_config().get("kanban") or {})
+        except Exception:
+            kanban_cfg = {}
+    return _positive_int(
+        (kanban_cfg or {}).get("goal_turn_iterations"),
+        DEFAULT_GOAL_TURN_ITERATIONS,
+        minimum=1,
+    )
+
+
 def worker_log_rotation_config(kanban_cfg: Optional[dict] = None) -> tuple[int, int]:
     """Return ``(rotate_bytes, backup_count)`` for worker log rotation.
 
@@ -12747,6 +12926,20 @@ def _default_spawn(
         "chat",
         "-q", prompt,
     ])
+    # Iteration cap for the worker's conversation turns (``--max-turns``).
+    # Precedence: per-card ``max_iterations`` (explicit owner decision) →
+    # goal_mode per-turn allowance (``kanban.goal_turn_iterations``; each
+    # goal-loop turn gets a FRESH budget of this size, so the profile's
+    # global ``agent.max_turns`` can no longer kill a goal worker mid-loop,
+    # разбор 28.10 дефект B) → none (single-shot card: the profile's
+    # ``agent.max_turns`` governs, as before).
+    _worker_max_turns = None
+    if task.max_iterations is not None:
+        _worker_max_turns = int(task.max_iterations)
+    elif task.goal_mode:
+        _worker_max_turns = goal_turn_iterations()
+    if _worker_max_turns is not None:
+        cmd.extend(["--max-turns", str(_worker_max_turns)])
     if task.goal_mode:
         # Goal-mode workers must take the fully-quiet single-query path:
         # the kanban goal-loop hook (_run_kanban_goal_loop_q) only runs in
@@ -13025,6 +13218,8 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
         lines.append(f"Max runtime: {task.max_runtime_seconds}s")
         if effective_terminal_timeout:
             lines.append(f"Terminal timeout: {effective_terminal_timeout}s")
+    if task.max_iterations is not None:
+        lines.append(f"Iteration cap: {task.max_iterations} per turn")
     if task.branch_name:
         lines.append(f"Branch:   {task.branch_name}")
     lines.append("")
