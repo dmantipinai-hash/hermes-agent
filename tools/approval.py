@@ -290,6 +290,47 @@ def _is_single_query_approval_context() -> bool:
         return env_var_enabled("HERMES_SINGLE_QUERY_SESSION")
 
 
+def _is_kanban_worker_approval_context() -> bool:
+    """True when the current approval decision runs inside a kanban worker.
+
+    Kanban workers are dispatcher-spawned headless ``hermes chat -q``
+    sessions (``HERMES_KANBAN_TASK`` pinned by ``_default_spawn``). They are
+    a specific kind of single-query session, but their approval policy has
+    its own knob — ``approvals.worker_mode`` — because the operational
+    contract differs: a worker grinding a board card while the owner is away
+    should be able to finish its work inside the project (read a doc, open
+    the DB) instead of dying on a fail-closed gate, yet the OWNER's
+    interactive sessions on the same profile keep full manual approvals.
+    Descendant processes that merely inherited the env marker also count —
+    they are equally headless; the hardline floor and user deny rules still
+    apply to them before this gate.
+
+    Prefers the session ContextVar layer (gateway concurrency) and falls
+    back to the process env for worker processes / tests. The marker holds
+    a task id (any non-empty string), not a bool-ish value — plain
+    truthiness, not ``is_truthy_value``.
+    """
+    try:
+        from gateway.session_context import get_session_env
+
+        return bool(get_session_env("HERMES_KANBAN_TASK", "").strip())
+    except Exception:
+        return bool((os.getenv("HERMES_KANBAN_TASK") or "").strip())
+
+
+def _get_worker_approval_mode() -> str:
+    """Read the kanban-worker approval mode. Returns 'deny' or 'approve'."""
+    try:
+        from hermes_cli.config import load_config_readonly
+        config = load_config_readonly()
+        mode = str(cfg_get(config, "approvals", "worker_mode", default="deny")).lower().strip()
+        if mode in {"approve", "off", "allow", "yes"}:
+            return "approve"
+        return "deny"
+    except Exception:
+        return "deny"
+
+
 def _is_gateway_approval_context() -> bool:
     """True when this call is inside a gateway/API session.
 
@@ -3490,6 +3531,36 @@ def _run_approval_gate(
         is_gateway = False
 
     if not is_cli and not is_gateway:
+        # Kanban dispatcher-spawned workers: the most specific headless
+        # context (a worker is also a single-query session, but its knob is
+        # dedicated — see _is_kanban_worker_approval_context). Checked
+        # BEFORE single-query so worker_mode always wins for worker
+        # sessions, while ordinary `hermes -q` runs keep single_query_mode.
+        if _is_kanban_worker_approval_context():
+            if _get_worker_approval_mode() == "deny":
+                return {
+                    "approved": False,
+                    "message": (
+                        f"BLOCKED: approval required ({description}) and this "
+                        "kanban worker runs headless under "
+                        "approvals.worker_mode: deny. Do NOT wait or retry "
+                        "the same command. Either rephrase the work to stay "
+                        "inside the allowed surface, or block the task "
+                        "(kanban_block) explaining what approval is needed — "
+                        "the operator will see it."
+                    ),
+                    "pattern_key": pattern_key,
+                    "description": description,
+                }
+            # worker_mode: approve — scoped auto-approve. Return here: the
+            # fail-closed / single-query branches below would otherwise
+            # deny the very action worker_mode just authorized.
+            logger.warning(
+                "%s (pattern: %s): %s — kanban worker auto-approve "
+                "(approvals.worker_mode: approve).",
+                autoapprove_log_prefix, pattern_key, description,
+            )
+            return {"approved": True, "message": None}
         # Single-query (-q) sessions: respect single_query_mode config
         if _is_single_query_approval_context():
             if _get_single_query_approval_mode() == "deny":
