@@ -2380,6 +2380,17 @@ DEFAULT_CONFIG = {
         "timeout": 300,
         "cron_mode": "deny",
         "single_query_mode": "deny",
+        # Kanban dispatcher-spawned workers (headless `hermes chat -q`
+        # sessions with HERMES_KANBAN_TASK set) — the third headless context
+        # next to cron and single-query. "deny" (default): fail-fast deny,
+        # same as single_query_mode — the worker sees a BLOCKED result and
+        # works around it. "approve": auto-approve approval-gated actions in
+        # worker sessions ONLY (logged), so a worker can finish a card while
+        # the owner is away from the keyboard, without relaxing the whole
+        # profile via approvals.mode=off. Hardline blocklist, approvals.deny
+        # rules and the Tirith/sudo guards are NOT affected — they run
+        # before the approval gate and no mode disables them.
+        "worker_mode": "deny",
         # Operator-customizable policy text for smart approvals. When
         # non-empty, this is appended to the smart-approval guardian's
         # SYSTEM prompt (trusted channel) as additional rules — e.g.
