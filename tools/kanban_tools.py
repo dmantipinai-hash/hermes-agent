@@ -1732,6 +1732,7 @@ def _handle_create(args: dict, **kw) -> str:
     if goal_bool_error:
         return tool_error(goal_bool_error)
     goal_max_turns = args.get("goal_max_turns")
+    max_iterations = args.get("max_iterations")
     model_override = args.get("model")
     provider_override = args.get("provider")
     if provider_override and not model_override:
@@ -1780,6 +1781,9 @@ def _handle_create(args: dict, **kw) -> str:
                 goal_mode=goal_mode,
                 goal_max_turns=(
                     int(goal_max_turns) if goal_max_turns is not None else None
+                ),
+                max_iterations=(
+                    int(max_iterations) if max_iterations is not None else None
                 ),
                 initial_status=str(initial_status),
                 created_by=_current_author_label(),
@@ -2765,6 +2769,19 @@ KANBAN_CREATE_SCHEMA = {
                     "continuation turns the worker may take before the task "
                     "is blocked for review. Ignored unless goal_mode is "
                     "true. Defaults to the goal-engine default (20)."
+                ),
+            },
+            "max_iterations": {
+                "type": "integer",
+                "description": (
+                    "Tool-calling iteration cap for the dispatched worker "
+                    "(passed as --max-turns). Use this for build-heavy "
+                    "single-shot cards that legitimately need more turns "
+                    "than the profile's agent.max_turns (a multi-file build "
+                    "+ tests + report routinely needs 150-300). For "
+                    "goal_mode cards this sets the per-turn allowance "
+                    "instead (every goal-loop turn gets a fresh budget). "
+                    "Omit to use the profile default."
                 ),
             },
             "model": {

@@ -70,11 +70,50 @@ def _record_kanban_budget_exhausted(
     (``WHERE ended_at IS NULL``) guarantees idempotence — if another path
     already closed the run this is a no-op — so it is safe to call from
     multiple exit paths.
+
+    Two ownership guards (incident 2026-10-28, t_a3576fed):
+
+    * Only the process that actually OWNS the active run may record the
+      failure. Workspace scripts spawned from inside a worker (e.g.
+      ``hermes chat -q --max-turns 1`` market analysts) inherit
+      ``HERMES_KANBAN_TASK``/``HERMES_KANBAN_RUN_ID``; their one-shot turns
+      end "1/1 budget exhausted" and used to close the LIVE run of the real
+      worker, bumping the failure counter while the worker was still
+      working (→ duplicate respawns, gave_up on a healthy task).
+    * Goal-mode workers (``HERMES_KANBAN_GOAL_MODE=1``) never record this
+      failure: the dispatcher gives them a per-turn iteration allowance and
+      the goal loop continues with fresh turns — one exhausted turn is a
+      normal pivot, not a task failure. The goal engine's own give-up path
+      blocks the task for review.
     """
     try:
+        import os as _os
         from hermes_cli import kanban_db as _kb
+        if _os.environ.get("HERMES_KANBAN_GOAL_MODE") == "1":
+            logger.info(
+                "Kanban task %s: goal-mode turn budget exhausted "
+                "(%s/%s) — leaving run open for the goal loop",
+                kanban_task, api_call_count, max_iterations,
+            )
+            return
         _conn = _kb.connect()
         try:
+            try:
+                _env_run = (_os.environ.get("HERMES_KANBAN_RUN_ID") or "").strip()
+                _env_run_id = int(_env_run) if _env_run else None
+            except ValueError:
+                _env_run_id = None
+            _owns, _why = _kb.is_current_run_owner(
+                _conn, kanban_task, run_id=_env_run_id, pid=_os.getpid()
+            )
+            if not _owns:
+                logger.warning(
+                    "Kanban task %s: budget-exhausted fallback skipped — this "
+                    "process does not own the active run (%s). Inherited "
+                    "HERMES_KANBAN_* markers must not close another worker's run.",
+                    kanban_task, _why,
+                )
+                return
             _kb._record_task_failure(
                 _conn,
                 kanban_task,
@@ -102,6 +141,36 @@ def _record_kanban_budget_exhausted(
             "Failed to record budget-exhausted failure for task %s",
             kanban_task,
             exc_info=True,
+        )
+
+
+def _report_kanban_turn_usage(agent, logger: logging.Logger) -> None:
+    """Fold this turn's token usage into the active kanban run's metadata.
+
+    Dispatcher-side accounting cannot see worker tokens; the worker reports
+    its own ``agent._last_turn_usage`` at every turn end (разбор 28.10 §5.4:
+    overspend must be provable with numbers). No-op outside a kanban worker
+    context; ownership-checked inside; never raises.
+    """
+    kanban_task = os.environ.get("HERMES_KANBAN_TASK")
+    if not kanban_task:
+        return
+    usage = getattr(agent, "_last_turn_usage", None)
+    if not isinstance(usage, dict) or not usage:
+        return
+    try:
+        from hermes_cli import kanban_db as _kb
+        _conn = _kb.connect()
+        try:
+            _kb.merge_run_usage(_conn, kanban_task, dict(usage))
+        finally:
+            try:
+                _conn.close()
+            except Exception:
+                pass
+    except Exception:
+        logger.debug(
+            "kanban turn usage report failed for %s", kanban_task, exc_info=True
         )
 
 
@@ -235,6 +304,13 @@ def finalize_turn(
             or normal_text_response
         )
     )
+
+    # Kanban workers report this turn's token usage into the active run's
+    # metadata (разбор 28.10 §5.4). No-op everywhere else; never raises.
+    try:
+        _report_kanban_turn_usage(agent, logger)
+    except Exception:
+        logger.debug("kanban turn usage report failed", exc_info=True)
 
     # Metacognitive awareness (RECORD): close the turn's stuck episodes and
     # write "pattern → what helped" experience to the memory store.
