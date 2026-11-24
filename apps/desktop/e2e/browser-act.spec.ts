@@ -64,6 +64,8 @@ type FixtureName =
   | 'takeover'
   | 'shadow'
   | 'spa-list'
+  | 'slow-load'
+  | 'challenge'
 
 interface Cell {
   fixture: FixtureName
@@ -92,7 +94,9 @@ const ALL_FIXTURES: FixtureName[] = [
   'dialog',
   'takeover',
   'shadow',
-  'spa-list'
+  'spa-list',
+  'slow-load',
+  'challenge'
 ]
 const ALL_ZOOMS = [80, 90, 100, 125]
 const ALL_WIDTHS = [360, 500, 1100]
@@ -167,7 +171,10 @@ const MUST_PASS = new Set<string>([
   'shadow@90%x500',
   // Коденрок-фидбек 20.10: eval/screenshot/console/full-снимок в панели +
   // SPA-пагинация клиентским рендером (React-подобная делегация).
-  'spa-list@90%x500'
+  'spa-list@90%x500',
+  // Фаза 5.0: wait_for текста на доехавшем SPA + челлендж-хэндофф (Ozon 24.11).
+  'slow-load@90%x500',
+  'challenge@90%x500'
 ])
 
 /** Пуст после фазы 2: дрейф-класс закрыт CDP-координатами. Оставлен как
@@ -787,6 +794,55 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
     })
 
     return out
+  },
+
+  // ── фаза 5.0: wait_for + challenge-хэндофф ───────────────────────────────
+
+  // §2.4: SPA грузится 1.2 с — wait_for(text) ждёт контент, а не снимает
+  // пустое состояние (инцидент Ozon 24.11: агент тратил ходы на повторы).
+  async 'slow-load'({ act, wit }) {
+    const early = await act({ kind: 'elements' })
+    const earlySnap = String(early.snapshot ?? '')
+
+    const waited = await act({ kind: 'wait_for', text: 'Поздний контент: кефир', timeout: 8000 })
+    const installed = await wit<boolean>('window.__e2e.lateInstalled')
+    const lateSnap = String((await act({ kind: 'elements', full: true })).snapshot ?? '')
+
+    return [
+      {
+        label: 'early snapshot sees the shell but not the late content',
+        success: true,
+        witnessOk: !earlySnap.includes('Поздний контент') && earlySnap.includes('button'),
+        detail: `earlyHasLate=${earlySnap.includes('Поздний контент')}`
+      },
+      {
+        label: 'wait_for(text) waits the late content out',
+        success: waited.verdict === 'done',
+        witnessOk: installed === true && lateSnap.includes('Поздний контент') && Number(waited.waited_ms ?? 0) > 300,
+        detail: `verdict=${String(waited.verdict)} waited_ms=${String(waited.waited_ms)} err=${String(waited.error ?? '-')}`
+      }
+    ]
+  },
+
+  // Инцидент Ozon 24.11: антибот-оверлей = работа человека. Снимок обязан
+  // принести challenge:true + note, а НЕ молчать (агент уходил в computer-use).
+  async 'challenge'({ act, wit }) {
+    const inv = await act({ kind: 'elements' })
+
+    return [
+      {
+        label: 'inventory flags the human-verification challenge',
+        success: true,
+        witnessOk: inv.challenge === true && String(inv.note ?? '').includes('human-verification') && String(inv.note ?? '').includes('computer-use'),
+        detail: `challenge=${String(inv.challenge)} note=${String(inv.note ?? '').slice(0, 160)}`
+      },
+      {
+        label: 'the challenge button is still addressable for the HUMAN (not the agent)',
+        success: true,
+        witnessOk: String(inv.snapshot ?? '').includes('button "Я не робот"'),
+        detail: `snapHasVerify=${String(inv.snapshot ?? '').includes('Я не робот')}`
+      }
+    ]
   },
 
   // ── фаза 4.0 (D): «Дима взял руль» ──────────────────────────────────────

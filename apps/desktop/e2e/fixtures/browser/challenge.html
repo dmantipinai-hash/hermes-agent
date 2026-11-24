@@ -1,0 +1,16 @@
+<!doctype html>
+<!-- Фикстура фазы 5.0 (инцидент Ozon 24.11): челлендж человека. Снимок
+     обязан принести challenge:true + note «позови пользователя», а НЕ
+     отправлять агента штурмовать оверлей. Подтверждает только человек. -->
+<html>
+<head><meta charset="utf-8"><style>
+  body { font: 14px system-ui; padding: 16px; }
+  #overlay { position: fixed; inset: 0; background: #fff; display: grid;
+             place-items: center; text-align: center; }
+</style></head>
+<body>
+<div id="content"><h1>Товары</h1><p>Обычный контент под оверлеем</p></div>
+<div id="overlay"><div><p>Подтвердите, что Вы не робот</p><button id="verify">Я не робот</button></div></div>
+<script>window.__e2e = { confirmed: false };</script>
+</body>
+</html>

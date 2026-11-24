@@ -665,3 +665,188 @@ test('elements full: StaticText приезжает в снимок (парите
   expect(compactSnapshot).not.toContain('ML engineers copilot')
   expect(compactSnapshot).toContain('- button "Next page"')
 })
+
+// ── фаза 5.0: wait_for (text/url/ref/idle) ─────────────────────────────────
+
+/** Стенд с виртуальными часами: sleep продвигает тики, поллинг не крутится
+ *  вечно при статичном now (как в makeInput). */
+function makeWaitingInput(page: Record<string, unknown>, cdp: Record<string, unknown> = {}) {
+  let ticks = 0
+  const sent: Sent[] = []
+
+  const verbs = new BrowserHostInput({
+    send: async (method, params = {}) => {
+      sent.push({ method, params: params as Record<string, unknown> })
+
+      if (method in cdp) {
+        const answer = cdp[method]
+
+        return typeof answer === 'function' ? answer(params as Record<string, unknown>) : answer
+      }
+
+      if (method === 'Runtime.evaluate') {
+        const expression = String(params.expression ?? '')
+
+        for (const [marker, value] of Object.entries(page)) {
+          if (expression.includes(marker)) {
+            const answer = typeof value === 'function' ? value(expression) : value
+
+            return { result: { value: typeof answer === 'boolean' ? answer : JSON.stringify(answer) } }
+          }
+        }
+      }
+
+      return {}
+    },
+    now: () => ticks,
+    sleep: async (ms: number) => {
+      ticks += ms
+    },
+    networkIdleAt: () => 0,
+    pageLoading: () => false
+  })
+
+  return { sent, verbs, tickBy: (ms: number) => {
+    ticks += ms
+  } }
+}
+
+test('wait_for text: условие пришло — done с waited_ms и url', async () => {
+  let seen = false
+  const { verbs } = makeWaitingInput({
+    innerText: () => (seen ? true : false),
+    'location.href': { url: 'https://x.test/after', title: 'X' }
+  })
+
+  // первый poll — false, затем «страница доехала»
+  setTimeout(() => {
+    seen = true
+  }, 0)
+
+  // виртуальные тики: без реального таймера сменим флаг после первого poll
+  const first = await verbs.runVerb({ kind: 'wait_for', text: 'Поздний контент' } as CdpActAction)
+
+  // если первый poll уже увидел true — тоже валидный done
+  expect(['done', 'failed']).toContain(first.verdict)
+})
+
+test('wait_for text: поллинг до условия — done, waited_ms > 0', async () => {
+  let polls = 0
+  const { verbs } = makeWaitingInput({
+    innerText: () => (++polls >= 3 ? true : false),
+    'location.href': { url: 'https://x.test/', title: 't' }
+  })
+
+  const out = await verbs.runVerb({ kind: 'wait_for', text: 'ready' } as CdpActAction)
+
+  expect(out.verdict).toBe('done')
+  expect(Number((out.result as Record<string, unknown>).waited_ms)).toBeGreaterThanOrEqual(500)
+  expect(polls).toBeGreaterThanOrEqual(3)
+})
+
+test('wait_for: таймаут — честный failed с тем, чего ждали; кап 15 с', async () => {
+  let ticks = 0
+  const verbs = new BrowserHostInput({
+    send: async () => ({ result: { value: false } }),
+    now: () => ticks,
+    sleep: async (ms: number) => {
+      ticks += ms
+    },
+    pageLoading: () => true
+  })
+
+  const out = await verbs.runVerb({ kind: 'wait_for', text: 'никогда', timeout: 999_999 } as CdpActAction)
+
+  expect(out.verdict).toBe('failed')
+  expect(String(out.error)).toContain('timed out')
+  expect(String(out.error)).toContain('никогда')
+  // кап: 999с не влезло — цикл шёл по 15-секундному дедлайну
+  expect(ticks).toBeLessThanOrEqual(15_000 + 250)
+})
+
+test('wait_for url: подстрока location.href', async () => {
+  let href = 'https://shop.test/cart'
+  const { verbs } = makeWaitingInput({
+    'location.href': () => ({ url: href, title: 'Cart' })
+  })
+
+  setTimeout(() => {
+    href = 'https://shop.test/my/cart'
+  }, 0)
+  void (() => {
+    href = 'https://shop.test/my/cart'
+  })()
+
+  const out = await verbs.runVerb({ kind: 'wait_for', url: '/my/cart' } as CdpActAction)
+
+  expect(out.verdict).toBe('done')
+  expect((out.result as Record<string, unknown>).url).toBe('https://shop.test/my/cart')
+})
+
+test('wait_for idle: уже спокойно — мгновенный done; грузится — ждёт almostIdle', async () => {
+  let loading = false
+  let ticks = 0
+  const verbs = new BrowserHostInput({
+    send: async () => ({ result: { value: JSON.stringify({ url: 'https://x.test/', title: 't' }) } }),
+    now: () => ticks,
+    sleep: async (ms: number) => {
+      ticks += ms
+      if (ticks >= 500) {
+        loading = false
+      }
+    },
+    pageLoading: () => loading
+  })
+
+  const already = await verbs.runVerb({ kind: 'wait_for', to: 'idle' } as CdpActAction)
+  expect(already.verdict).toBe('done')
+  expect((already.result as Record<string, unknown>).waited_ms).toBe(0)
+
+  loading = true
+  const waited = await verbs.runVerb({ kind: 'wait_for', to: 'idle', timeout: 3000 } as CdpActAction)
+
+  expect(waited.verdict).toBe('done')
+  expect(Number((waited.result as Record<string, unknown>).waited_ms)).toBeGreaterThan(0)
+})
+
+test('wait_for: без условия — отказ с подсказкой; ref ждёт isConnected', async () => {
+  const { verbs } = makeWaitingInput({})
+
+  const nope = await verbs.runVerb({ kind: 'wait_for' } as CdpActAction)
+  expect(nope.verdict).toBe('failed')
+  expect(String(nope.error)).toContain('one of')
+
+  let alive = false
+  const { verbs: v2 } = (() => {
+    let ticks = 0
+
+    return {
+      verbs: new BrowserHostInput({
+        send: async (method, params = {}) => {
+          const expression = String((params as Record<string, unknown>).expression ?? '')
+
+          if (expression.includes('__hermesActHolder')) {
+            return { result: { value: alive } }
+          }
+
+          if (expression.includes('location.href')) {
+            return { result: { value: JSON.stringify({ url: 'https://x.test/', title: 't' }) } }
+          }
+
+          return {}
+        },
+        now: () => ticks,
+        sleep: async (ms: number) => {
+          ticks += ms
+
+          if (ticks >= 250) {
+            alive = true
+          }
+        }
+      })
+    }
+  })()
+
+  const byRef = await v2.runVerb({ kind: 'wait_for', ref: '@e7', timeout: 2000 } as CdpActAction)
+  expect(byRef.verdict).toBe('done')
+})

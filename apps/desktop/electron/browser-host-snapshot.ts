@@ -57,6 +57,9 @@ export interface AxSnapshotPlan {
 export interface AxSnapshotResult extends AxSnapshotPlan {
   /** Сколько рефов реально запарковано (узел мог умер между снимком и парковкой). */
   parked: number
+  /** Фаза 5.0: маркер челленджа человека, найденный в ИМЕНАХ узлов дерева
+   *  (компактный yaml StaticText не печатает — искать по нему нельзя). */
+  challenge?: string
 }
 
 export interface AxSnapshotDeps {
@@ -183,6 +186,37 @@ const STRUCTURAL_ROLE_DISPLAY: Record<string, string> = {
 }
 
 const isTextRole = (role: string | undefined): boolean => Boolean(role) && TEXT_ROLES.has(String(role))
+
+/** Фаза 5.0 (инцидент Ozon 24.11): маркеры челленджа человека — антибот
+ *  Ozon перерисовал страницу, рефы умерли, агент штурмовал eval-ом и ушёл в
+ *  computer-use. Правильный флоу — handoff: «Дима, подтверди мышью». Список —
+ *  фразы-подстроки (lowercase), чистая функция, расширяется без кода. */
+const CHALLENGE_MARKERS = [
+  'подтвердите, что вы не робот',
+  'подтвердите, что вы человек',
+  'вы не робот',
+  'вы человек',
+  'проверка безопасности',
+  'проверить, что вы',
+  'нажмите и удерживайте',
+  'запросы отправляли вы',
+  'доступ ограничен',
+  'verify you are human',
+  'are you human',
+  'not a robot',
+  'human verification',
+  'press & hold',
+  'press and hold to continue',
+  'checking your browser',
+  'just a moment'
+]
+
+/** Какой маркер челленджа виден в тексте снимка (или undefined). Чистая. */
+export function detectChallenge(snapshotText: string): string | undefined {
+  const flat = snapshotText.toLowerCase()
+
+  return CHALLENGE_MARKERS.find(marker => flat.includes(marker))
+}
 
 const NAME_CAP = 200
 const VALUE_CAP = 80
@@ -527,6 +561,11 @@ export async function buildAxSnapshot(
   }
 
   const plan = planAxSnapshot(nodes, opts.max ?? AX_MAX_REFS, opts.full ? { full: true } : {})
+  // Фаза 5.0 (инцидент Ozon 24.11): антибот-челлендж живёт в StaticText-именах
+  // — компактный yaml их не печатает, сканируем само дерево (+ yaml full).
+  const challengeMarker =
+    detectChallenge(nodes.map(node => String(node.name?.value ?? '')).join('\n')) ??
+    detectChallenge(plan.snapshot)
 
   await deps.send('Runtime.evaluate', { expression: RESET_HOLDER, returnByValue: true })
 
@@ -565,5 +604,5 @@ export async function buildAxSnapshot(
     parked = counted.result.value
   }
 
-  return { ...plan, parked }
+  return challengeMarker ? { ...plan, challenge: challengeMarker, parked } : { ...plan, parked }
 }

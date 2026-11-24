@@ -162,6 +162,12 @@ interface GuestTab {
   owner: 'agent' | 'paused' | 'user'
   /** Фаза 4.2: таймер автовозврата руля (живёт, пока owner === 'user'). */
   idleReturnHandle: unknown
+  /** Фаза 5.0 (§2.4 коррекции курса): timestamp последнего networkAlmostIdle
+   *  из lifecycle-событий (Page.setLifecycleEventsEnabled уже в attach). */
+  networkIdleAt: number
+  /** Навигация была, almostIdle после неё не приходил — SPA ещё грузится:
+   *  ответы действий несут still_loading: true, wait_for(idle) ждёт. */
+  loadingSinceNav: boolean
   queue: QueueEntry[]
   running: QueueEntry | null
   events: BrowserHostEvent[]
@@ -246,6 +252,8 @@ export class BrowserHostCore {
       dialogOpen: null,
       console: [],
       idleReturnHandle: null,
+      networkIdleAt: 0,
+      loadingSinceNav: false,
       owner: 'agent',
       queue: [],
       running: null,
@@ -555,6 +563,8 @@ export class BrowserHostCore {
       dialogOpen: null,
       console: [],
       idleReturnHandle: null,
+      networkIdleAt: 0,
+      loadingSinceNav: false,
       owner: 'agent',
       queue: [],
       running: null,
@@ -673,7 +683,10 @@ export class BrowserHostCore {
               consoleLog: () => tab.console.slice(),
               clearConsole: () => {
                 tab.console = []
-              }
+              },
+              // Фаза 5.0: lifecycle-состояние вкладки для wait_for(idle).
+              networkIdleAt: () => tab.networkIdleAt,
+              pageLoading: () => tab.loadingSinceNav
             })
 
             const outcome = await verbs.runVerb(action as Parameters<typeof verbs.runVerb>[0])
@@ -741,7 +754,14 @@ export class BrowserHostCore {
 
         // Фаза 4.0 (G3): JS-диалог замораживает Runtime.evaluate — очередь
         // обязана знать о нём из события, а не из зависшего вызова.
-        if (method === 'Page.javascriptDialogOpening') {
+        if (method === 'Page.lifecycleEvent') {
+          const name = (params as { name?: string } | undefined)?.name
+
+          if (name === 'networkAlmostIdle' || name === 'networkIdle' || name === 'load') {
+            tab.networkIdleAt = this.deps.now()
+            tab.loadingSinceNav = false
+          }
+        } else if (method === 'Page.javascriptDialogOpening') {
           const dlg = params as { message?: string; type?: string } | undefined
 
           tab.dialogOpen = { message: String(dlg?.message ?? ''), type: String(dlg?.type ?? 'alert') }
@@ -943,6 +963,9 @@ export class BrowserHostCore {
       verdict: outcome.verdict,
       path: 'cdp',
       success: outcome.verdict === 'done',
+      // Фаза 5.0 (§2.4): снимок/клик по ещё едущему SPA — модель должна
+      // знать, что надо подождать, а не перечитывать пустое состояние.
+      ...(tab?.loadingSinceNav ? { still_loading: true } : {}),
       ...(outcome.acted !== undefined ? { acted: outcome.acted } : {}),
       ...(outcome.note !== undefined ? { note: outcome.note } : {}),
       ...(outcome.reason !== undefined ? { reason: outcome.reason } : {}),
@@ -1005,6 +1028,11 @@ export class BrowserHostCore {
 
     if (last && last.kind === kind && last.url === url && this.deps.now() - last.at < 100) {
       return
+    }
+
+    // Фаза 5.0: навигация начинается — almostIdle сбросит, когда SPA доехал.
+    if (kind === 'nav') {
+      tab.loadingSinceNav = true
     }
 
     tab.eventSeq += 1

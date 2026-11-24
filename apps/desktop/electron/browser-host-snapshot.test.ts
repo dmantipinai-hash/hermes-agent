@@ -9,6 +9,7 @@ import { expect, test } from 'vitest'
 
 import {
   buildAxSnapshot,
+  detectChallenge,
   planAxSnapshot,
   type AxNode,
   type AxSnapshotDeps
@@ -453,4 +454,17 @@ test('живой дамп 20.10: StaticText-дубль имени кнопки �
 
   expect(plan.snapshot).toContain('- button "Go" [ref=e1]')
   expect(plan.snapshot.split('\n').filter(l => l.includes('StaticText'))).toEqual([])
+})
+
+// ── фаза 5.0 (инцидент Ozon 24.11): детект челленджа человека ──────────────
+
+test('detectChallenge: маркеры антибота узнаются в любом регистре, чистый текст — нет', () => {
+  expect(detectChallenge('- StaticText "Подтвердите, что Вы не робот"')).toBe('подтвердите, что вы не робот')
+  expect(detectChallenge('- button "PRESS & HOLD to continue"')).toBe('press & hold')
+  expect(detectChallenge('- heading "Just a moment..."')).toBe('just a moment')
+  expect(detectChallenge('- StaticText "Проверка безопасности"')).toBe('проверка безопасности')
+
+  expect(detectChallenge('- heading "Кефир Простоквашино 930 г"')).toBeUndefined()
+  expect(detectChallenge('- button "В корзину" [ref=e1]')).toBeUndefined()
+  expect(detectChallenge('')).toBeUndefined()
 })

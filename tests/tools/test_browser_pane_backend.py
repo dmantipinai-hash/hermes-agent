@@ -524,3 +524,71 @@ def test_registry_lambdas_carry_pane_bridge_for_console_vision_images():
     out = json.loads(registry.dispatch("browser_console", {"expression": "1 + 1"}, task_id="rt-reg", pane_bridge=bridge))
     assert out["backend"] == "desktop-pane"
     assert bridge.payloads[-1]["action"] == "eval"
+
+
+def test_wait_for_routes_to_pane_with_condition_fields(monkeypatch):
+    """Фаза 5.0: wait_for едет в панель с text/url/to/timeout; ref — с @."""
+    pane.resolve_navigate_backend("rt-wf", lambda p: v2())
+    bridge = FakeBridge([v2("done", acted="waited for text", waited_ms=1200, url="https://x.test/ready")])
+
+    monkeypatch.setattr(
+        browser_tool, "_run_browser_command",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("CLI не должен вызываться")),
+    )
+
+    out = json.loads(browser_tool.browser_wait_for(text="Поздний контент", timeout=5000, task_id="rt-wf", pane_bridge=bridge))
+
+    assert out["success"] is True
+    assert out["waited_ms"] == 1200
+    payload = bridge.payloads[0]
+    assert payload["action"] == "wait_for"
+    assert payload["text"] == "Поздний контент"
+    assert payload["timeout"] == 5000
+    assert "to" not in payload and "url" not in payload
+
+    # idle → to:'idle'
+    bridge2 = FakeBridge([v2("done", waited_ms=0)])
+    browser_tool.browser_wait_for(idle=True, task_id="rt-wf", pane_bridge=bridge2)
+    assert bridge2.payloads[0]["to"] == "idle"
+
+    # ref нормализуется с @
+    bridge3 = FakeBridge([v2("done", waited_ms=300)])
+    browser_tool.browser_wait_for(ref="e5", task_id="rt-wf", pane_bridge=bridge3)
+    assert bridge3.payloads[0]["ref"] == "@e5"
+
+
+def test_wait_for_without_condition_is_honest_error(monkeypatch):
+    monkeypatch.setattr(browser_tool, "_last_session_key", lambda k: k)
+    out = json.loads(browser_tool.browser_wait_for(task_id="rt-wf2"))
+
+    assert out["success"] is False
+    assert "one of" in out["error"]
+
+
+def test_wait_for_headless_ref_is_honest_refusal(monkeypatch):
+    """ref живёт в refspace снапшота панели; в headless — честный отказ."""
+    monkeypatch.setattr(browser_tool, "_last_session_key", lambda k: k)
+    cli_called = []
+    monkeypatch.setattr(
+        browser_tool, "_run_browser_command",
+        lambda *a, **k: cli_called.append(a) or {"success": True, "data": {}},
+    )
+
+    out = json.loads(browser_tool.browser_wait_for(ref="@e3", task_id="rt-wf3"))
+
+    assert out["success"] is False
+    assert "headless" in out["error"]
+    assert not cli_called
+
+
+def test_wait_for_registry_lambda_carries_pane_bridge():
+    """Проводка реестра (дыра 4.1-A) для нового глагола."""
+    from tools.registry import registry
+
+    bridge = FakeBridge([v2("done", waited_ms=10)])
+    pane.resolve_navigate_backend("rt-wf4", bridge)
+
+    out = json.loads(registry.dispatch("browser_wait_for", {"url": "/done"}, task_id="rt-wf4", pane_bridge=bridge))
+
+    assert out["backend"] == "desktop-pane"
+    assert bridge.payloads[-1]["url"] == "/done"
