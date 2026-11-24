@@ -168,6 +168,9 @@ interface GuestTab {
   /** Навигация была, almostIdle после неё не приходил — SPA ещё грузится:
    *  ответы действий несут still_loading: true, wait_for(idle) ждёт. */
   loadingSinceNav: boolean
+  /** Фаза 5.1 (§2.5): fingerprint'ы последнего снимка — baseline дельты.
+   *  null — снимков ещё не было (первый ответ полный). */
+  axBaseline: Map<number, string> | null
   queue: QueueEntry[]
   running: QueueEntry | null
   events: BrowserHostEvent[]
@@ -252,6 +255,7 @@ export class BrowserHostCore {
       dialogOpen: null,
       console: [],
       idleReturnHandle: null,
+      axBaseline: null,
       networkIdleAt: 0,
       loadingSinceNav: false,
       owner: 'agent',
@@ -563,6 +567,7 @@ export class BrowserHostCore {
       dialogOpen: null,
       console: [],
       idleReturnHandle: null,
+      axBaseline: null,
       networkIdleAt: 0,
       loadingSinceNav: false,
       owner: 'agent',
@@ -686,7 +691,13 @@ export class BrowserHostCore {
               },
               // Фаза 5.0: lifecycle-состояние вкладки для wait_for(idle).
               networkIdleAt: () => tab.networkIdleAt,
-              pageLoading: () => tab.loadingSinceNav
+              pageLoading: () => tab.loadingSinceNav,
+              // Фаза 5.1 (§2.5): baseline дельты живёт на вкладке —
+              // «последний снимок» переживает действия и навигации.
+              axBaseline: () => tab.axBaseline,
+              setAxBaseline: baseline => {
+                tab.axBaseline = baseline
+              }
             })
 
             const outcome = await verbs.runVerb(action as Parameters<typeof verbs.runVerb>[0])

@@ -46,12 +46,16 @@ export interface AxRefPlanEntry {
 export interface AxSnapshotPlan {
   /** Строки инвентаря для модели (elements-массив совместимого формата). */
   elements: Array<{ label: string; ref: string; role: string; value?: string }>
-  /** Узлы под реф — драйвер паркует их в holder. */
+  /** Узлы под реф — драйвер паркует их в holder. ВСЕ кандидаты: парковка
+   *  полная даже в дельта-режиме — старые рефы живут, пока живы узлы. */
   refNodes: AxRefPlanEntry[]
   /** yaml-текст в формате headless browser_snapshot. */
   snapshot: string
   /** Сколько интересных узлов не влезло в cap. */
   truncated: number
+  /** Фаза 5.1 (§2.5): дельта — сколько узлов не изменилось с прошлого
+   *  снимка (скрыты из yaml) и что исчезло. Отсутствует → снимок полный. */
+  delta?: { unchanged: number; gone: Array<{ name?: string; role?: string }> }
 }
 
 export interface AxSnapshotResult extends AxSnapshotPlan {
@@ -60,6 +64,8 @@ export interface AxSnapshotResult extends AxSnapshotPlan {
   /** Фаза 5.0: маркер челленджа человека, найденный в ИМЕНАХ узлов дерева
    *  (компактный yaml StaticText не печатает — искать по нему нельзя). */
   challenge?: string
+  /** Фаза 5.1: fingerprint'ы этого снимка — baseline для следующей дельты. */
+  baseline: AxDeltaBaseline
 }
 
 export interface AxSnapshotDeps {
@@ -236,6 +242,26 @@ function propOf(node: AxNode, name: string): unknown {
   return found?.value?.value
 }
 
+/** Фаза 5.1 (§2.5): отпечаток узла для дельты — роль/имя/значение/атрибуты.
+ *  Ключ узла — backendDOMNodeId (стабилен, пока узел жив в документе). */
+function nodeFingerprint(node: AxNode): string {
+  const props = (node.properties ?? [])
+    .filter(item => item.name !== 'level' || item.name === 'level')
+    .map(item => `${item.name}=${String(item.value?.value ?? '')}`)
+    .sort()
+    .join(',')
+
+  return [
+    String(node.role?.value ?? ''),
+    String(node.name?.value ?? ''),
+    String(node.value?.value ?? ''),
+    props
+  ].join('|')
+}
+
+/** Baseline дельты: backendDOMNodeId → fingerprint прошлого снимка. */
+export type AxDeltaBaseline = Map<number, string>
+
 /** Кандидат на реф: не игнорирован, за реальным DOM-узлом, роль интересная. */
 function refCandidate(node: AxNode): boolean {
   const role = asString(node.role?.value)
@@ -339,7 +365,11 @@ function renderNode(node: AxNode, ref: string | undefined): Rendered {
  * паритет с полным `snapshot` headless; компактный режим (-c) текст не
  * печатает ни headless, ни панель — это контракт, не потеря.
  */
-export function planAxSnapshot(nodes: AxNode[], max = AX_MAX_REFS, opts: { full?: boolean } = {}): AxSnapshotPlan {
+export function planAxSnapshot(
+  nodes: AxNode[],
+  max = AX_MAX_REFS,
+  opts: { full?: boolean; prev?: AxDeltaBaseline | null } = {}
+): AxSnapshotPlan {
   const full = opts.full === true
   const byId = new Map<string, AxNode>()
 
@@ -351,6 +381,67 @@ export function planAxSnapshot(nodes: AxNode[], max = AX_MAX_REFS, opts: { full?
 
   const childrenOf = (node: AxNode): AxNode[] =>
     (node.childIds ?? []).map(id => byId.get(id)).filter((child): child is AxNode => Boolean(child))
+
+  // ── Фаза 5.1 (§2.5): дельта против baseline прошлого снимка. ──────────
+  // changedOrNew — узлы с новым/иным fingerprint; gone — ключи, которых
+  // дерево больше не содержит. Печать — только поддеревья с изменениями
+  // (+ структурные предки); счётчик unchanged — совпавшие узлы с ключом.
+  // full-снимок дельтой не режется: полный — значит полный.
+  const prev = opts.full ? null : (opts.prev ?? null)
+  const currentFingerprints = new Map<number, string>()
+  const changedOrNew = new Set<AxNode>()
+  let unchangedCount = 0
+
+  for (const node of nodes) {
+    const domId = node.backendDOMNodeId
+
+    if (typeof domId !== 'number') {
+      continue
+    }
+
+    const fingerprint = nodeFingerprint(node)
+
+    currentFingerprints.set(domId, fingerprint)
+
+    if (prev) {
+      if (prev.get(domId) === fingerprint) {
+        unchangedCount += 1
+      } else {
+        changedOrNew.add(node)
+      }
+    }
+  }
+
+  const gone: Array<{ name?: string; role?: string }> = []
+
+  if (prev) {
+    const seen = new Set(nodes.map(node => node.backendDOMNodeId).filter((id): id is number => typeof id === 'number'))
+
+    for (const [domId, fingerprint] of prev) {
+      if (!seen.has(domId)) {
+        gone.push({ role: fingerprint.split('|')[0] || undefined, name: fingerprint.split('|')[1] || undefined })
+      }
+    }
+  }
+
+  /** Дельта-контент поддерева: узел изменился ИЛИ потомок изменился. */
+  const deltaCache = new Map<AxNode, boolean>()
+
+  const subtreeChanged = (node: AxNode): boolean => {
+    const cached = deltaCache.get(node)
+
+    if (cached !== undefined) {
+      return cached
+    }
+
+    deltaCache.set(node, true)
+
+    const verdict = changedOrNew.has(node) || childrenOf(node).some(child => keeps(child) && subtreeChanged(child))
+
+    deltaCache.set(node, verdict)
+
+    return verdict
+  }
 
   // Оставлять ли поддерево: сам интересен (контрол — или, в full, текст) или
   // интересен потомок. Монотонно вверх: интересный потомок держит всех
@@ -393,9 +484,13 @@ export function planAxSnapshot(nodes: AxNode[], max = AX_MAX_REFS, opts: { full?
     liveCache.set(node, true)
 
     const verdict =
-      refOf.has(node) ||
+      (prev ? false : refOf.has(node)) ||
       (full && isTextRole(asString(node.role?.value))) ||
-      childrenOf(node).some(child => keeps(child) && subtreeHasContent(child))
+      // Фаза 5.1: в дельта-режиме контент поддерева = в нём есть ИЗМЕНЕНИЯ;
+      // неизменный реф не печатается (он в счётчике unchanged) — полный
+      // набор рефов при этом парковался в holder и продолжает работать.
+      (prev ? subtreeChanged(node) : childrenOf(node).some(child => keeps(child) && subtreeHasContent(child))) ||
+      (prev ? false : false)
 
     liveCache.set(node, verdict)
 
@@ -430,7 +525,13 @@ export function planAxSnapshot(nodes: AxNode[], max = AX_MAX_REFS, opts: { full?
   // Проход 2 (DFS): напечатать строки вложенно.
   const lines: string[] = []
   const elements: AxSnapshotPlan['elements'] = []
-  const refNodes: AxRefPlanEntry[] = []
+  // Парковка полная: ВСЕ ref-кандидаты дерева, не только напечатанные —
+  // в дельта-режиме скрытые неизменные рефы продолжают резолвиться, пока
+  // живы их узлы (снимок-дельта не убивает адресацию).
+  const refNodes: AxRefPlanEntry[] = [...refOf.entries()]
+    .filter(([node]) => typeof node.backendDOMNodeId === 'number')
+    .map(([node, ref]) => ({ backendDOMNodeId: node.backendDOMNodeId as number, index: Number(ref.slice(1)) - 1 }))
+    .sort((a, b) => a.index - b.index)
 
   /** Имя узла одной строкой (для дедупа текста-в-имя на кнопках). */
   const nameOf = (node: AxNode): string =>
@@ -451,11 +552,14 @@ export function planAxSnapshot(nodes: AxNode[], max = AX_MAX_REFS, opts: { full?
     // more»; структурная строка — только под напечатанным родителем и с
     // живым контентом в поддереве (реф; в full — и текст), иначе вложенность
     // осиротеет.
+    // Фаза 5.1: в дельта-режиме ref-узел печатается только при изменении
+    // (неизменный — в unchanged-счётчике, но его реф жив в holder).
+    const refVisible = !prev || subtreeChanged(node)
     const printed =
       !duplicatesParentName &&
       (isRoot
         ? false
-        : Boolean(ref) || (!node.ignored && parentPrinted && subtreeHasContent(node)))
+        : (Boolean(ref) && refVisible) || (!node.ignored && parentPrinted && subtreeHasContent(node)))
 
     if (printed) {
       const rendered = renderNode(node, ref)
@@ -464,7 +568,6 @@ export function planAxSnapshot(nodes: AxNode[], max = AX_MAX_REFS, opts: { full?
 
       if (ref && rendered.element && rendered.refNode) {
         elements.push(rendered.element)
-        refNodes.push(rendered.refNode)
       }
     }
 
@@ -494,7 +597,18 @@ export function planAxSnapshot(nodes: AxNode[], max = AX_MAX_REFS, opts: { full?
     lines.push(`- … (+${truncated} more; pass max to raise the cap)`)
   }
 
-  return { elements, refNodes, snapshot: lines.join('\n'), truncated }
+  if (prev) {
+    const goneLabels = gone.slice(0, 10).map(item => `${item.role ?? '?'}${item.name ? ` "${oneLine(item.name, 60)}"` : ''}`)
+    lines.push(`- … (delta: ${unchangedCount} unchanged hidden; ${gone.length} gone${goneLabels.length ? `: ${goneLabels.join(', ')}` : ''}; full=true for the complete snapshot)`)
+  }
+
+  return {
+    elements,
+    refNodes,
+    snapshot: lines.join('\n'),
+    truncated,
+    ...(prev ? { delta: { gone, unchanged: unchangedCount } } : {})
+  }
 }
 
 /** Сброс держателя под НОВЫЙ refspace (AX) до парковки. */
@@ -551,7 +665,7 @@ const COUNT_PARKED = `(function () {
  */
 export async function buildAxSnapshot(
   deps: AxSnapshotDeps,
-  opts: { full?: boolean; max?: number } = {}
+  opts: { full?: boolean; max?: number; prev?: AxDeltaBaseline | null } = {}
 ): Promise<AxSnapshotResult | undefined> {
   const tree = (await deps.send('Accessibility.getFullAXTree')) as { nodes?: AxNode[] } | undefined
   const nodes = Array.isArray(tree?.nodes) ? (tree as { nodes: AxNode[] }).nodes : []
@@ -560,7 +674,7 @@ export async function buildAxSnapshot(
     return undefined
   }
 
-  const plan = planAxSnapshot(nodes, opts.max ?? AX_MAX_REFS, opts.full ? { full: true } : {})
+  const plan = planAxSnapshot(nodes, opts.max ?? AX_MAX_REFS, opts.full ? { full: true } : { prev: opts.prev ?? null })
   // Фаза 5.0 (инцидент Ozon 24.11): антибот-челлендж живёт в StaticText-именах
   // — компактный yaml их не печатает, сканируем само дерево (+ yaml full).
   const challengeMarker =
@@ -604,5 +718,13 @@ export async function buildAxSnapshot(
     parked = counted.result.value
   }
 
-  return challengeMarker ? { ...plan, challenge: challengeMarker, parked } : { ...plan, parked }
+  const baseline: AxDeltaBaseline = new Map(
+    nodes
+      .filter(node => typeof node.backendDOMNodeId === 'number')
+      .map(node => [node.backendDOMNodeId as number, nodeFingerprint(node)])
+  )
+
+  return challengeMarker
+    ? { ...plan, challenge: challengeMarker, baseline, parked }
+    : { ...plan, baseline, parked }
 }

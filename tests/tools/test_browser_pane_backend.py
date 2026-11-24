@@ -592,3 +592,23 @@ def test_wait_for_registry_lambda_carries_pane_bridge():
 
     assert out["backend"] == "desktop-pane"
     assert bridge.payloads[-1]["url"] == "/done"
+
+
+def test_snapshot_adapts_delta_fields(monkeypatch):
+    """Фаза 5.1: дельта-поля (delta_unchanged/gone) едут моделью как есть."""
+    answer = v2(
+        "done",
+        result={
+            "snapshot": "- button \"В корзине\" [ref=e4]\n- … (delta: 41 unchanged hidden; 1 gone; full=true for the complete snapshot)",
+            "elements": [{"ref": "@e4"}],
+            "url": "https://shop.test/item",
+            "delta_unchanged": 41,
+            "gone": [{"role": "button", "name": "В корзину"}],
+        },
+    )
+    out = json.loads(pane.pane_snapshot(lambda p: answer))
+
+    assert out["success"] is True
+    assert out["delta_unchanged"] == 41
+    assert out["gone"] == [{"role": "button", "name": "В корзину"}]
+    assert "delta: 41 unchanged" in out["snapshot"]

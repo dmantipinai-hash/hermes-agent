@@ -248,6 +248,12 @@ def _adapt_snapshot_like(answer: Dict[str, Any]) -> Dict[str, Any]:
         if result.get(flag) or answer.get(flag):
             response[flag] = True
 
+    # Фаза 5.1: дельта — счётчик неизменных и список исчезнувших.
+    for key in ("delta_unchanged", "gone"):
+        value = result.get(key) if result.get(key) is not None else answer.get(key)
+        if value is not None:
+            response[key] = value
+
     if result.get("note") or answer.get("note"):
         response["note"] = result.get("note") or answer.get("note")
     if result.get("truncated"):
@@ -270,13 +276,13 @@ def _adapt_action(answer: Dict[str, Any]) -> Dict[str, Any]:
         "verdict": verdict,
     }
 
-    for key in ("url", "title", "snapshot", "truncated", "element_count", "waited_ms", "still_loading", "challenge"):
+    for key in ("url", "title", "snapshot", "truncated", "element_count", "waited_ms", "still_loading", "challenge", "delta_unchanged", "gone"):
         if answer.get(key) is not None:
             response[key] = answer[key]
 
     result = _snapshot_payload(answer)
 
-    for key in ("url", "title", "snapshot", "truncated", "note", "waited_ms", "still_loading", "challenge"):
+    for key in ("url", "title", "snapshot", "truncated", "note", "waited_ms", "still_loading", "challenge", "delta_unchanged", "gone"):
         if result.get(key) is not None and key not in response:
             response[key] = result[key]
 

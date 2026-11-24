@@ -122,8 +122,8 @@ test('planAxSnapshot: дословный формат живого сэмпла 
     { backendDOMNodeId: 103, index: 2 },
     { backendDOMNodeId: 104, index: 3 },
     { backendDOMNodeId: 105, index: 4 },
-    { backendDOMNodeId: 106, index: 6 },
-    { backendDOMNodeId: 107, index: 5 }
+    { backendDOMNodeId: 107, index: 5 },
+    { backendDOMNodeId: 106, index: 6 }
   ])
 
   expect(plan.truncated).toBe(0)
@@ -225,7 +225,7 @@ test('buildAxSnapshot: getFullAXTree → сброс держателя → па�
 
   expect(parks).toHaveLength(7)
   // каждый вызов: objectId из resolveNode + 0-based индекс аргументом
-  expect(parks.map(p => (p.params?.arguments as Array<{ value: number }>)[0]?.value)).toEqual([0, 1, 2, 3, 4, 6, 5])
+  expect(parks.map(p => (p.params?.arguments as Array<{ value: number }>)[0]?.value)).toEqual([0, 1, 2, 3, 4, 5, 6])
   expect(parks.every(p => String(p.params?.objectId ?? '').startsWith('obj-'))).toBe(true)
   expect(String(parks[0]?.params?.functionDeclaration ?? '')).toContain('nodes[index] = this')
 })
@@ -467,4 +467,76 @@ test('detectChallenge: маркеры антибота узнаются в лю�
   expect(detectChallenge('- heading "Кефир Простоквашино 930 г"')).toBeUndefined()
   expect(detectChallenge('- button "В корзину" [ref=e1]')).toBeUndefined()
   expect(detectChallenge('')).toBeUndefined()
+})
+
+// ── фаза 5.1 (§2.5): дельта-снимок ────────────────────────────────────────
+
+const SHOP_TREE: AxNode[] = [
+  { nodeId: 'r', role: { value: 'RootWebArea' }, childIds: ['a', 'b'] },
+  { nodeId: 'a', parentId: 'r', backendDOMNodeId: 1, role: { value: 'button' }, name: { value: 'В корзину' } },
+  { nodeId: 'b', parentId: 'r', backendDOMNodeId: 2, role: { value: 'button' }, name: { value: 'Отзывы' } }
+]
+
+function baselineOf(plan: ReturnType<typeof planAxSnapshot>): Map<number, string> {
+  // fingerprint'ы узлов — как их соберёт buildAxSnapshot
+  const nodes = SHOP_TREE.filter(n => typeof n.backendDOMNodeId === 'number')
+  const fp = new Map<number, string>()
+
+  for (const n of nodes) {
+    fp.set(n.backendDOMNodeId as number, `${String(n.role?.value ?? '')}|${String(n.name?.value ?? '')}||`)
+  }
+
+  return fp
+}
+
+test('delta: без prev снимок полный; с prev — только изменившееся + счётчики', () => {
+  const full = planAxSnapshot(SHOP_TREE, 120)
+
+  expect(full.snapshot).toContain('button "В корзину" [ref=e1]')
+  expect(full.snapshot).toContain('button "Отзывы" [ref=e2]')
+  expect(full.delta).toBeUndefined()
+
+  // страница изменилась: кнопка стала «В корзине», отзывы не тронуты
+  const changed: AxNode[] = [
+    { nodeId: 'r', role: { value: 'RootWebArea' }, childIds: ['a', 'b'] },
+    { nodeId: 'a', parentId: 'r', backendDOMNodeId: 1, role: { value: 'button' }, name: { value: 'В корзине' } },
+    { nodeId: 'b', parentId: 'r', backendDOMNodeId: 2, role: { value: 'button' }, name: { value: 'Отзывы' } }
+  ]
+  const prev = new Map<number, string>([
+    [1, 'button|В корзину||'],
+    [2, 'button|Отзывы||']
+  ])
+  const delta = planAxSnapshot(changed, 120, { prev })
+
+  expect(delta.snapshot).toContain('button "В корзине"')
+  expect(delta.snapshot).not.toContain('button "Отзывы"')
+  expect(delta.snapshot).toContain('delta:')
+  expect(delta.delta?.unchanged).toBe(1)
+  expect(delta.delta?.gone).toEqual([])
+  // парковка полная: оба рефа в holder, скрытый тоже
+  expect(delta.refNodes).toHaveLength(2)
+})
+
+test('delta: исчезнувшие узлы попадают в gone с ролью и именем', () => {
+  const prev = new Map<number, string>([
+    [1, 'button|В корзину||'],
+    [2, 'button|Отзывы||']
+  ])
+  const after: AxNode[] = [
+    { nodeId: 'r', role: { value: 'RootWebArea' }, childIds: ['a'] },
+    { nodeId: 'a', parentId: 'r', backendDOMNodeId: 1, role: { value: 'button' }, name: { value: 'В корзину' } }
+  ]
+  const delta = planAxSnapshot(after, 120, { prev })
+
+  expect(delta.delta?.gone).toEqual([{ name: 'Отзывы', role: 'button' }])
+  expect(delta.snapshot).toContain('gone')
+})
+
+test('delta: full=true отключает дельту — полный снимок с текстом', () => {
+  const prev = new Map<number, string>([[1, 'button|В корзину||']])
+  const plan = planAxSnapshot(SHOP_TREE, 120, { full: true, prev })
+
+  expect(plan.snapshot).toContain('button "В корзину" [ref=e1]')
+  expect(plan.snapshot).toContain('button "Отзывы" [ref=e2]')
+  expect(plan.delta).toBeUndefined()
 })

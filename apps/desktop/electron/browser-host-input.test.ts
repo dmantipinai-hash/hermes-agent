@@ -850,3 +850,72 @@ test('wait_for: без условия — отказ с подсказкой; re
   const byRef = await v2.runVerb({ kind: 'wait_for', ref: '@e7', timeout: 2000 } as CdpActAction)
   expect(byRef.verdict).toBe('done')
 })
+
+// ── фаза 5.1 (§2.5): дельта в ответе elements ──────────────────────────────
+
+test('elements: второй снимок — дельта (изменившееся + счётчики), full — полный', async () => {
+  let cartLabel = 'В корзину'
+  let baseline: Map<number, string> | null = null
+  const sent: Sent[] = []
+
+  const verbs = new BrowserHostInput({
+    send: async (method, params = {}) => {
+      sent.push({ method, params: params as Record<string, unknown> })
+
+      if (method === 'Accessibility.getFullAXTree') {
+        return {
+          nodes: [
+            { nodeId: 'r', role: { value: 'RootWebArea' }, childIds: ['a', 'b'] },
+            { nodeId: 'a', parentId: 'r', backendDOMNodeId: 1, role: { value: 'button' }, name: { value: cartLabel } },
+            { nodeId: 'b', parentId: 'r', backendDOMNodeId: 2, role: { value: 'button' }, name: { value: 'Отзывы' } }
+          ]
+        }
+      }
+
+      if (method === 'DOM.resolveNode') {
+        return { object: { objectId: 'obj' } }
+      }
+
+      if (method === 'Runtime.evaluate') {
+        const expression = String(params.expression ?? '')
+
+        if (expression.includes('location.href')) {
+          return { result: { value: JSON.stringify({ title: 't', url: 'https://shop.test/item' }) } }
+        }
+
+        if (expression.includes('__hermesActHolder.nodes')) {
+          return { result: { value: 2 } }
+        }
+      }
+
+      return {}
+    },
+    now: () => 0,
+    sleep: () => Promise.resolve(),
+    axBaseline: () => baseline,
+    setAxBaseline: next => {
+      baseline = next
+    }
+  })
+
+  const first = (await verbs.runVerb({ kind: 'elements' } as CdpActAction)).result as Record<string, unknown>
+
+  expect(first.snapshot).toContain('button "В корзину" [ref=e1]')
+  expect(first.snapshot).toContain('button "Отзывы"')
+  expect(first.delta_unchanged).toBeUndefined()
+
+  // клик сработал: кнопка сменила подпись, остальное не тронулось
+  cartLabel = 'В корзине'
+  const second = (await verbs.runVerb({ kind: 'elements' } as CdpActAction)).result as Record<string, unknown>
+
+  expect(second.snapshot).toContain('button "В корзине"')
+  expect(second.snapshot).not.toContain('button "Отзывы" [ref')
+  expect(second.delta_unchanged).toBe(1)
+  expect(second.gone).toEqual([])
+
+  // full — полный снимок без дельты
+  const whole = (await verbs.runVerb({ kind: 'elements', full: true } as CdpActAction)).result as Record<string, unknown>
+
+  expect(whole.snapshot).toContain('button "Отзывы"')
+  expect(whole.delta_unchanged).toBeUndefined()
+})
