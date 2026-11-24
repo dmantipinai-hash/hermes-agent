@@ -37,6 +37,7 @@ declare global {
       setMode(mode: 'auto' | 'confirm', scope?: 'site' | 'task'): void
       humanInput(event: { keyCode?: string; type: string }): boolean
       handBack(): void
+      bannerVisible(): boolean
       railWidth(): number
     }
     hermesDesktop?: { zoom?: { setPercent?: (percent: number) => void } }
@@ -206,6 +207,8 @@ type Scenario = (ctx: ScenarioContext) => Promise<ActionOutcome[]>
 interface ScenarioContext {
   act: (payload: Record<string, unknown>) => Promise<Record<string, unknown>>
   wit: <T = unknown>(expr: string) => Promise<T>
+  /** Фаза 4.2: видна ли плашка «Ты за рулём» в чате первичного окна. */
+  uiBanner: () => Promise<boolean>
   /** Фаза 4.0 (D): доверенный ввод человека (путь живого ввода, не CDP). */
   humanInput: (event: { keyCode?: string; type: string }) => Promise<boolean>
   /** Фаза 4.0 (D): вернуть руль агенту (тот же IPC, что кнопка «Вернуть»). */
@@ -789,7 +792,7 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
   // ── фаза 4.0 (D): «Дима взял руль» ──────────────────────────────────────
   // Зонд 15.10: sendInputEvent = путь живого ввода (input-event в main +
   // isTrusted в странице), CDP-мышь агента — эхо только внутри действия.
-  async takeover({ act, wit, humanInput, handBack }) {
+  async takeover({ act, wit, humanInput, handBack, uiBanner }) {
     const out: ActionOutcome[] = []
 
     // руль у агента — клик работает
@@ -861,6 +864,62 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
       detail: `verdict=${JSON.stringify(resumed).slice(0, 120)} clicks=${clicks2}`
     })
 
+    // ── фаза 4.2 (руль-UX): плашка в чате + автовозврат по бездействию ────
+    // Окно автовозврата в гейте сужено до 2 с (browser-host-ipc.ts).
+
+    // Плашка: takeover человека виден БОЛЬШОЙ кнопкой над композером —
+    // мелкую ↩ в адресной строке искать больше не нужно.
+    await humanInput({ type: 'keyDown', keyCode: 'z' })
+    await humanInput({ type: 'keyUp', keyCode: 'z' })
+    await new Promise(r => setTimeout(r, 200))
+    const bannerWhileDriving = await uiBanner()
+
+    out.push({
+      label: 'takeover shows the chat banner with the big hand-back button',
+      success: true,
+      witnessOk: bannerWhileDriving === true,
+      detail: `banner=${bannerWhileDriving} — push owner-changed долетел до чата`
+    })
+
+    // Продление: ввод человека сбрасывает окно — руль не уплывает под рукой.
+    await new Promise(r => setTimeout(r, 1000))
+    await humanInput({ type: 'keyDown', keyCode: 'z' })
+    await humanInput({ type: 'keyUp', keyCode: 'z' })
+    await new Promise(r => setTimeout(r, 1400))
+
+    const ownerAfterActivity = await act({ kind: 'elements' }).then(() => true).catch(() => false)
+    const stillHolds = (await uiBanner()) === true && ownerAfterActivity
+
+    out.push({
+      label: 'user input extends the idle window — active work keeps the wheel',
+      success: true,
+      witnessOk: stillHolds,
+      detail: `bannerAfterActivity=${await uiBanner()} — 1400 мс после последнего ввода (окно 2000)`
+    })
+
+    // Автовозврат: тишина дольше окна — руль у агента сам, плашка ушла,
+    // ближайший ответ агента несёт событие wheel_return.
+    let returned = false
+    let bannerAfterIdle = true
+
+    for (let i = 0; i < 20 && !returned; i++) {
+      await new Promise(r => setTimeout(r, 300))
+      bannerAfterIdle = await uiBanner()
+
+      if (!bannerAfterIdle) {
+        returned = true
+      }
+    }
+
+    const postReturn = await act({ kind: 'elements' })
+
+    out.push({
+      label: 'silence returns the wheel to the agent (idle auto-return)',
+      success: returned,
+      witnessOk: bannerAfterIdle === false && ((postReturn.events_since_last as Array<{ kind?: string }> | undefined) ?? []).some(e => e.kind === 'wheel_return'),
+      detail: `returned=${returned} banner=${bannerAfterIdle} verdict=${String(postReturn.verdict)}`
+    })
+
     return out
   }
 }
@@ -927,7 +986,8 @@ for (const cell of MATRIX) {
         act: payload => app.page.evaluate(p => window.__hermesE2E!.browserAct(p), payload),
         wit: expr => app.page.evaluate(e => window.__hermesE2E!.guestEval(e), expr),
         humanInput: event => app.page.evaluate(ev => window.__hermesE2E!.humanInput(ev), event),
-        handBack: () => void app.page.evaluate(() => window.__hermesE2E!.handBack())
+        handBack: () => void app.page.evaluate(() => window.__hermesE2E!.handBack()),
+        uiBanner: () => app.page.evaluate(() => window.__hermesE2E!.bannerVisible())
       }
 
       const outcomes = await SCENARIOS[cell.fixture](ctx)

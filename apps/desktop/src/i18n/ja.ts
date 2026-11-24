@@ -2604,6 +2604,8 @@ export const ja = defineLocale({
       guardAutoTask: '確認なしで操作（このタスク）',
       guardAutoSite: '確認なしで操作（このサイトで常に）',
       handWheelBack: 'ハンドルをエージェントに戻す',
+      wheelTakenOver: 'ハンドルはあなたの手に — エージェントは待機しつつページを読み続けます',
+      wheelTakenOverHint: '約45秒操作がないとハンドルは自動でエージェントに戻ります。クリックやキー入力ごとに延長されます',
       blankPageBody: '上のアドレス欄に入力するか、Hermes にページを開くよう頼んでください。',
       finishedRestarting: message =>
         `Hermes がプレビューサーバーの再起動を完了しました${message ? `: ${message}` : ''}`,

@@ -73,6 +73,7 @@ import {
   transcriptBackfillAvailable
 } from './transcript-backfill'
 import { advanceTranscriptWindow, type TranscriptWindowState } from './transcript-window'
+import { WheelTakeoverBanner } from './wheel-takeover-banner'
 
 interface ChatViewProps extends Omit<React.ComponentProps<'div'>, 'onSubmit'> {
   gateway: HermesGateway | null
@@ -646,6 +647,10 @@ export const ChatView = memo(function ChatView({
             anchors to the outer relative container instead: docked is absolute
             (identical placement), floating resolves against the viewport. Both
             states stay mounted here, so dock⇄float never remounts the editor. */}
+        {/* Фаза 4.2 (руль-UX): перехват руля виден БОЛЬШОЙ плашкой над
+            композером первичного чата — кнопку ↩ в адресной строке больше не
+            надо искать. Уходит сама (кнопка или автовозврат по бездействию). */}
+        {isPrimary && <WheelTakeoverBanner />}
         {showChatBar && (
           <Suspense fallback={<ChatBarFallback />}>
             <ChatBar

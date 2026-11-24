@@ -22,6 +22,14 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
       ipcRenderer.on('hermes:browser-host:execute', listener)
 
       return () => ipcRenderer.removeListener('hermes:browser-host:execute', listener)
+    },
+    // Фаза 4.2: push смены владельца вкладки (takeover / возврат / автовозврат
+    // по бездействию) — плашка «Вернуть руль» в чате живёт без поллинга.
+    onOwnerChanged: callback => {
+      const listener = (_event, payload) => callback(payload)
+      ipcRenderer.on('hermes:browser-host:owner-changed', listener)
+
+      return () => ipcRenderer.removeListener('hermes:browser-host:owner-changed', listener)
     }
   },
   e2e: { enabled: process.env.HERMES_DESKTOP_E2E === '1' },
