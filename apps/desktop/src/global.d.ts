@@ -34,6 +34,9 @@ declare global {
         onExecute: (
           callback: (request: { actionId: string; payload: Record<string, unknown> }) => void
         ) => () => void
+        onOwnerChanged?: (
+          callback: (payload: { auto?: boolean; from: string; owner: 'agent' | 'paused' | 'user'; tabId: string }) => void
+        ) => () => void
       }
       // Resolve a backend connection. Omit `profile` (or pass the primary) for
       // the window's backend; pass a named profile to lazily spawn/reuse that

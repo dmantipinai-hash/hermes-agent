@@ -2524,6 +2524,8 @@ export interface Translations {
       guardAutoTask: string
       guardAutoSite: string
       handWheelBack: string
+      wheelTakenOver: string
+      wheelTakenOverHint: string
       blankPageBody: string
       finishedRestarting: (message?: string) => string
       failedRestarting: (message: string) => string

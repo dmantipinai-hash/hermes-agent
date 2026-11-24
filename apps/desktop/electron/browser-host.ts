@@ -27,7 +27,7 @@ import { type SiteMode } from './browser-host-site-modes'
 /** One normalized browser event (§2.6), as actions and future listeners see it. */
 export interface BrowserHostEvent {
   seq: number
-  kind: 'crash' | 'detach' | 'dialog' | 'nav' | 'popup' | 'takeover'
+  kind: 'crash' | 'detach' | 'dialog' | 'nav' | 'popup' | 'takeover' | 'wheel_return'
   at: number
   /** Для dialog — текст сообщения; для nav/popup — URL. */
   message?: string
@@ -93,6 +93,12 @@ export interface BrowserHostDeps {
   partitionSession(): unknown
   /** Delivers the execution request to the registering window's renderer. */
   deliverExecute(hostWebContentsId: number, request: { actionId: string; payload: Record<string, unknown> }): void
+  /** Фаза 4.2 (руль-UX, предложение Локи 24.11): push о смене владельца
+   *  вкладки в окно-хост. Плашка «Вернуть руль» в чате и кнопка ↩ в баре
+   *  обновляются мгновенно; 2с-поллинг в preview-pane остаётся страховкой. */
+  notifyOwnerChange?(hostWebContentsId: number, payload: { auto?: boolean; from: string; owner: string; tabId: string }): void
+  /** Фаза 4.2: окно бездействия для автовозврата руля (юниты/e2e сужают). */
+  wheelIdleReturnMs?: number
   newActionId(): string
   now(): number
   setTimeout(fn: () => void, ms: number): unknown
@@ -101,6 +107,13 @@ export interface BrowserHostDeps {
 
 /** Бюджет действия в main — меньше 45 с шлюза, чтобы ответ успевал (§2.4). */
 export const BROWSER_HOST_ACTION_BUDGET_MS = 20_000
+
+/** Фаза 4.2 (руль-UX, предложение Локи 24.11): молчаливый человек за рулём —
+ *  руль сам возвращается агенту. Случайный клик больше не запирает агента до
+ *  ручного возврата: окно 45 с (Локи назвал 30–60) продлевается КАЖДЫМ
+ *  кликом/клавишей человека — активная работа руль не отпускает; скролл и
+ *  наведение не продлевают (они и рулем не считаются — чтение не ввод). */
+export const WHEEL_IDLE_RETURN_MS = 45_000
 
 /** Events kept per tab for `events_since_last`; responses carry at most 20. */
 const EVENT_RING = 50
@@ -147,6 +160,8 @@ interface GuestTab {
    *  читается глаголом console. */
   console: Array<{ text: string; type: string }>
   owner: 'agent' | 'paused' | 'user'
+  /** Фаза 4.2: таймер автовозврата руля (живёт, пока owner === 'user'). */
+  idleReturnHandle: unknown
   queue: QueueEntry[]
   running: QueueEntry | null
   events: BrowserHostEvent[]
@@ -230,6 +245,7 @@ export class BrowserHostCore {
       confirmedHosts: new Set<string>(),
       dialogOpen: null,
       console: [],
+      idleReturnHandle: null,
       owner: 'agent',
       queue: [],
       running: null,
@@ -256,6 +272,8 @@ export class BrowserHostCore {
       off()
     }
 
+    // Фаза 4.2: таймер автовозврата не должен выстрелить по мёртвой вкладке.
+    this.cancelWheelIdleReturn(tab)
     tab.unwire = []
     this.tabs.delete(tabId)
 
@@ -281,14 +299,19 @@ export class BrowserHostCore {
     }
   }
 
-  /** Phase-5 руль, механизм заводим сразу (§2.2). */
+  /** Phase-5 руль, механизм заводим сразу (§2.2). Фаза 4.2: ручная смена
+   *  владельца (кнопка «Вернуть руль», e2e handBack) гасит таймер
+   *  автовозврата и объявляет смену окну мгновенно. */
   setOwner(tabId: string, owner: 'agent' | 'paused' | 'user'): void {
     const tab = this.tabs.get(tabId)
 
     if (tab) {
       const from = tab.owner
+
       tab.owner = owner
+      this.cancelWheelIdleReturn(tab)
       this.journal(tab, { actor: 'system', event: 'owner', from, to: owner })
+      this.announceOwner(tab, from, {})
     }
   }
 
@@ -531,6 +554,7 @@ export class BrowserHostCore {
       confirmedHosts: new Set<string>(),
       dialogOpen: null,
       console: [],
+      idleReturnHandle: null,
       owner: 'agent',
       queue: [],
       running: null,
@@ -783,6 +807,64 @@ export class BrowserHostCore {
     }
   }
 
+  // ── фаза 4.2: автовозврат руля по бездействию ───────────────────────────
+
+  /** Перезапустить окно бездействия: каждый клик/клавиша человека продлевает
+   *  руль (активная работа не отпускает его); тишина дольше окна — руль
+   *  возвращается агенту сам, с журналом, событием и push в окно. */
+  private armWheelIdleReturn(tab: GuestTab): void {
+    this.cancelWheelIdleReturn(tab)
+
+    tab.idleReturnHandle = this.deps.setTimeout(() => {
+      tab.idleReturnHandle = null
+
+      // Человек мог вернуться рукой (кнопка/ввод) между планированием и
+      // выстрелом — тогда тишины нет и руль остаётся ему.
+      if (tab.owner !== 'user') {
+        return
+      }
+
+      tab.owner = 'agent'
+      tab.eventSeq += 1
+      tab.events.push({
+        seq: tab.eventSeq,
+        kind: 'wheel_return',
+        at: this.deps.now(),
+        message: 'idle auto-return — the wheel is back with the agent'
+      })
+
+      if (tab.events.length > EVENT_RING) {
+        tab.events.splice(0, tab.events.length - EVENT_RING)
+      }
+
+      this.journal(tab, { actor: 'system', event: 'owner', from: 'user', to: 'agent', message: 'idle auto-return' })
+      this.announceOwner(tab, 'user', { auto: true })
+    }, this.deps.wheelIdleReturnMs ?? WHEEL_IDLE_RETURN_MS)
+  }
+
+  private cancelWheelIdleReturn(tab: GuestTab): void {
+    if (tab.idleReturnHandle !== null && tab.idleReturnHandle !== undefined) {
+      this.deps.clearTimeout(tab.idleReturnHandle)
+    }
+
+    tab.idleReturnHandle = null
+  }
+
+  /** Фаза 4.2: push в окно-хост — плашка в чате и кнопка ↩ в баре живут
+   *  без поллинга. Сбой доставки не трогает состояние (поллинг страхует). */
+  private announceOwner(tab: GuestTab, from: string, opts: { auto?: boolean }): void {
+    try {
+      this.deps.notifyOwnerChange?.(tab.hostWebContentsId, {
+        auto: opts.auto,
+        from,
+        owner: tab.owner,
+        tabId: tab.tabId
+      })
+    } catch {
+      // Окно могло умереть — молча: поллинг в preview-pane додогонит.
+    }
+  }
+
   /** Одна запись двустороннего журнала (фаза 4.1-D): агент/человек/система/
    *  страница на общей шкале. Сбой журнала НЕ ломает действие. */
   private journal(
@@ -1001,6 +1083,14 @@ export class BrowserHostCore {
           input: String(input.type ?? ''),
           url: [...tab.events].reverse().find(e => e.url)?.url
         })
+
+        // Фаза 4.2: мгновенный push окну (плашка в чате) + окно бездействия.
+        this.announceOwner(tab, 'agent', {})
+        this.armWheelIdleReturn(tab)
+      } else {
+        // Фаза 4.2: человек за рулём работает — каждый ввод продлевает окно
+        // автовозврата (тишиной руль не удержать, активной работой — можно).
+        this.armWheelIdleReturn(tab)
       }
     })
 

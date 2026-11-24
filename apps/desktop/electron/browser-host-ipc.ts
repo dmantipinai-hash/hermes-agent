@@ -70,6 +70,18 @@ export function registerBrowserHostIpc(): BrowserHostCore {
 
       saveSiteModes(modes)
     },
+    // Фаза 4.2: push смены владельца в окно-хост — плашка «Вернуть руль» в
+    // чате и кнопка ↩ в баре обновляются мгновенно, без 2с-поллинга.
+    notifyOwnerChange: (hostWebContentsId, payload) => {
+      const host = webContents.fromId(hostWebContentsId)
+
+      if (host && !host.isDestroyed()) {
+        host.send('hermes:browser-host:owner-changed', payload)
+      }
+    },
+    // Фаза 4.2: e2e-гейт не ждёт 45 с — окно автовозврата в гейте сужено
+    // (2 с: шаг «продление вводом» должен успеть между двумя кликами).
+    ...(process.env.HERMES_DESKTOP_E2E === '1' ? { wheelIdleReturnMs: 2000 } : {}),
     setTimeout: (fn, ms) => setTimeout(fn, ms),
     clearTimeout: handle => clearTimeout(handle as Parameters<typeof clearTimeout>[0])
   })

@@ -893,3 +893,97 @@ test('коденрок: screenshot/console — read-глаголы при чуж
   assertEq(evalBlocked.verdict, 'failed')
   assertOk(String(evalBlocked.error).includes('user took the wheel'), 'eval — ввод, а не чтение')
 })
+
+// ── фаза 4.2 (руль-UX): автовозврат по бездействию + push владельца ────────
+
+/** Стенд с коротким окном автовозврата и записью push-уведомлений окна. */
+function wheelHarness(idleMs: number) {
+  const pushes: Array<{ auto?: boolean; from: string; owner: string }> = []
+  const { core, guest } = harness({
+    wheelIdleReturnMs: idleMs,
+    notifyOwnerChange: (_hostId, payload) => {
+      pushes.push({ auto: payload.auto, from: payload.from, owner: payload.owner })
+    }
+  })
+
+  return { core, guest, pushes }
+}
+
+const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
+
+test('фаза 4.2: молчаливый человек за рулём — руль сам возвращается агенту', async () => {
+  const { core, guest, pushes } = wheelHarness(30)
+
+  guest.__fire('input-event', { type: 'mouseDown' })
+  assertEq(core.getOwner('url:browser'), 'user', 'человек взял руль')
+  assertOk(pushes.some(p => p.owner === 'user' && p.from === 'agent'), 'takeover ушёл в окно мгновенно')
+
+  await wait(80)
+
+  assertEq(core.getOwner('url:browser'), 'agent', 'бездействие дольше окна вернуло руль')
+  assertOk(pushes.some(p => p.owner === 'agent' && p.auto === true), 'автовозврат помечен auto')
+
+  // Событие wheel_return доезжает агенту ближайшим ответом (не молчанием).
+  const reading = core.act({ actionId: 'wr1', payload: { kind: 'elements' } })
+  await tick()
+  core.actResult('wr1', { success: true, acted: 'read' })
+  const out = await reading
+
+  assertEq(
+    (out.events_since_last as Array<{ kind?: string }>).some(e => e.kind === 'wheel_return'),
+    true,
+    'агент узнаёт о возврате руля событием'
+  )
+})
+
+test('фаза 4.2: активная работа продлевает окно — каждый ввод человека сбрасывает таймер', async () => {
+  const { core, guest } = wheelHarness(60)
+
+  guest.__fire('input-event', { type: 'mouseDown' })
+  await wait(40)
+  guest.__fire('input-event', { type: 'keyDown' }) // продление
+  await wait(40)
+
+  assertEq(core.getOwner('url:browser'), 'user', '80 мс от первого ввода, но 40 от последнего — руль ещё у человека')
+
+  await wait(80)
+
+  assertEq(core.getOwner('url:browser'), 'agent', 'тишина после последнего ввода — руль вернулся')
+})
+
+test('фаза 4.2: ручной возврат кнопкой гасит таймер — двойного возврата нет', async () => {
+  const { core, guest, pushes } = wheelHarness(30)
+
+  guest.__fire('input-event', { type: 'mouseDown' })
+  core.setOwner('url:browser', 'agent')
+
+  await wait(80)
+
+  assertEq(core.getOwner('url:browser'), 'agent')
+  assertEq(
+    pushes.filter(p => p.owner === 'agent' && p.auto === true).length,
+    0,
+    'автовозврат не сработал после ручного — таймер погашен'
+  )
+
+  // Событий wheel_return тоже нет: руль вернула рука, не таймер.
+  const reading = core.act({ actionId: 'wr2', payload: { kind: 'elements' } })
+  await tick()
+  core.actResult('wr2', { success: true, acted: 'read' })
+  const out = await reading
+
+  assertEq(
+    (out.events_since_last as Array<{ kind?: string }>).some(e => e.kind === 'wheel_return'),
+    false
+  )
+})
+
+test('фаза 4.2: закрытие вкладки гасит таймер автовозврата', async () => {
+  const { core, guest } = wheelHarness(30)
+
+  guest.__fire('input-event', { type: 'mouseDown' })
+  core.unregister('url:browser')
+  await wait(80)
+
+  assertEq(core.getOwner('url:browser'), undefined, 'вкладка мертва — таймер не воскресил её')
+})

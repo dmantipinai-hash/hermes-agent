@@ -47,7 +47,22 @@ export async function refreshBrowserWheelOwner(): Promise<void> {
   $browserWheelOwner.set(owner ?? null)
 }
 
-/** Кнопка «Вернуть руль» — рука человека (тот же IPC, что e2e-хук handBack). */
+/** Фаза 4.2 (руль-UX): push из main о смене владельца — takeover, ручной
+ *  возврат и автовозврат по бездействию приходят в атом мгновенно. Плашка в
+ *  чате и кнопка ↩ в баре не ждут поллинга; сам поллинг (2 c, preview-pane)
+ *  остаётся страховкой на случай потерянного push. Идемпотентен. */
+export function subscribeBrowserWheelOwner(): () => void {
+  const off = window.hermesDesktop?.browserHost?.onOwnerChanged?.(payload => {
+    if (payload && typeof payload.owner === 'string' && payload.tabId === BROWSER_TAB) {
+      $browserWheelOwner.set(payload.owner)
+    }
+  })
+
+  return off ?? (() => {})
+}
+
+/** Кнопка «Вернуть руль» — рука человека (тот же IPC, что e2e-хук handBack).
+ *  Живой setOwner в main сам пришлёт owner-changed — атом обновится push'ом. */
 export async function handBrowserWheelBack(): Promise<void> {
   await window.hermesDesktop?.browserHost?.setOwner({ owner: 'agent', tabId: BROWSER_TAB })
   await refreshBrowserWheelOwner()

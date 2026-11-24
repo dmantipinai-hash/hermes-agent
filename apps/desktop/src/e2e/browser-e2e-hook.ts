@@ -57,6 +57,8 @@ export interface HermesE2EHook {
   humanInput(event: { keyCode?: string; type: string }): boolean
   /** Фаза 4.0 (D): вернуть руль агенту — тот же IPC, что кнопка «Вернуть». */
   handBack(): void
+  /** Фаза 4.2: видна ли плашка «Ты за рулём» в чате (push owner-changed). */
+  bannerVisible(): boolean
   /** The webview element's current rendered width, in host CSS px. */
   railWidth(): number
 }
@@ -153,6 +155,10 @@ export function installBrowserE2EHook(target: Window = window): void {
 
     handBack() {
       void target.hermesDesktop?.browserHost?.setOwner({ owner: 'agent', tabId: 'url:browser' })
+    },
+
+    bannerVisible() {
+      return target.document.querySelector('[data-wheel-takeover-banner]') !== null
     },
 
     setRailWidth(px) {

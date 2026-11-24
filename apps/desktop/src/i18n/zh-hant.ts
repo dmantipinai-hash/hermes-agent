@@ -2520,6 +2520,8 @@ export const zhHant = defineLocale({
       guardAutoTask: '直接操作（本次任務）',
       guardAutoSite: '直接操作（此網站始終）',
       handWheelBack: '把方向盤交還給代理',
+      wheelTakenOver: '方向盤在你手中 — 代理等待並繼續讀取頁面',
+      wheelTakenOverHint: '約 45 秒無操作後方向盤自動交還代理；你的每次點擊或按鍵都會延長時限',
       blankPageBody: '在上方輸入網址開始瀏覽，或請 Hermes 開啟頁面。',
       finishedRestarting: message => `Hermes 已完成預覽伺服器重新啟動${message ? `：${message}` : ''}`,
       failedRestarting: message => `伺服器重新啟動失敗：${message}`,

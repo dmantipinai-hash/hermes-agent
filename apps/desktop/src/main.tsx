@@ -20,6 +20,7 @@ import { HashRouter } from 'react-router'
 
 import App from './app'
 import { installBrowserHostExecutor } from './app/browser-host-executor'
+import { subscribeBrowserWheelOwner } from './app/chat/right-rail/browser-guard-mode'
 import { RootErrorBoundary } from './components/error-boundary'
 import { HapticsProvider } from './components/haptics-provider'
 import { RootTooltipProvider } from './components/ui/tooltip'
@@ -53,6 +54,11 @@ if (!winParam && window.hermesDesktop?.e2e?.enabled) {
 // исполняет их legacy-движком. No-op без моста (юнит-тесты, старый preload).
 if (!winParam) {
   installBrowserHostExecutor()
+
+  // Фаза 4.2 (руль-UX): push смены владельца браузерной вкладки — плашка
+  // «Вернуть руль» в чате и кнопка ↩ в баре обновляются мгновенно. Подписка
+  // живёт всё время жизни главного окна; off-функция тут не нужна.
+  subscribeBrowserWheelOwner()
 }
 
 if (winParam === 'hud') {
