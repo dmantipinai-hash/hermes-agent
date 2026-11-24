@@ -67,6 +67,7 @@ type FixtureName =
   | 'slow-load'
   | 'challenge'
   | 'caret'
+  | 'suggest'
 
 interface Cell {
   fixture: FixtureName
@@ -98,7 +99,8 @@ const ALL_FIXTURES: FixtureName[] = [
   'spa-list',
   'slow-load',
   'challenge',
-  'caret'
+  'caret',
+  'suggest'
 ]
 const ALL_ZOOMS = [80, 90, 100, 125]
 const ALL_WIDTHS = [360, 500, 1100]
@@ -178,7 +180,10 @@ const MUST_PASS = new Set<string>([
   'slow-load@90%x500',
   'challenge@90%x500',
   // Фаза 5.1: caret/append одним ходом (отчёт Локи: вставка в середину = 7 ходов).
-  'caret@90%x500'
+  'caret@90%x500',
+  // Рывок 5.1.1 (приёмка Локи, прогон 2): подсказки встали ПЕРЕД целью —
+  // реф цели из первого снимка держит номер, клик попадает в цель.
+  'suggest@90%x500'
 ])
 
 /** Пуст после фазы 2: дрейф-класс закрыт CDP-координатами. Оставлен как
@@ -856,6 +861,78 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
         detail: `verdict=${String(waited.verdict)} waited_ms=${String(waited.waited_ms)} err=${String(waited.error ?? '-')}`
       }
     ]
+  },
+
+  // ── рывок 5.1.1: стабильные рефы (приёмка Локи, прогон 2) ────────────────
+
+  // Кейс @e111: поле получило текст → раскрылись подсказки РАНЬШЕ цели →
+  // модель обновляет картину снимком-дельтой. До рывка номер цели сдвигался
+  // на число подсказок: клик по рефу из первого снимка уходил в подсказку с
+  // честным «done» (в проде 19:31:09 — ожидался «Михаил», ушло в «Андрей»).
+  async suggest({ act, wit }) {
+    const refOf = (snap: unknown, name: string): string | undefined =>
+      new RegExp(`^[ \\t]*- \\w+ "${name}" \\[ref=(e\\d+)\\]$`, 'm').exec(String(snap ?? ''))?.[1]
+
+    const first = await act({ kind: 'elements' })
+    const firstSnap = String(first.snapshot ?? '')
+    const field = refOf(firstSnap, 'Найти')
+    const target = refOf(firstSnap, 'Открыть Михаила')
+
+    const outcomes: ActionOutcome[] = [
+      {
+        label: 'suggest: первый снимок перечисляет поле поиска и цель',
+        success: true,
+        witnessOk: Boolean(field && target),
+        detail: `field=${String(field)} target=${String(target)} head=${JSON.stringify(firstSnap.slice(0, 420))}`
+      }
+    ]
+
+    if (!field || !target) {
+      return outcomes
+    }
+
+    const typed = await act({ kind: 'type', ref: `@${field}`, text: 'Толстой' })
+    const typedSnap = String(typed.snapshot ?? '')
+    const shown = await wit<boolean>('window.__e2e.shown')
+    const value = await wit<string>('window.__e2e.value')
+
+    outcomes.push({
+      label: 'suggest: ввод раскрыл подсказки — ответ type адресует их дельтой',
+      success: Boolean(typed.success),
+      witnessOk:
+        shown === true &&
+        value === 'Толстой' &&
+        (typedSnap.match(/- option "Толстой/g) ?? []).length === 5 &&
+        !typedSnap.includes('Открыть Михаила'),
+      detail: `shown=${String(shown)} value=${JSON.stringify(value)} options=${String((typedSnap.match(/- option "Толстой/g) ?? []).length)} verdict=${String(typed.verdict)} typedSnap=${JSON.stringify(typedSnap.slice(0, 500))}`
+    })
+
+    // за ней тишина: повторный снимок ничего не перепечатывает
+    const quiet = await act({ kind: 'elements' })
+    const quietRefs = (String(quiet.snapshot ?? '').match(/\[ref=e\d+\]/g) ?? []).length
+
+    outcomes.push({
+      label: 'suggest: повторный снимок по не изменившейся странице — пустая дельта',
+      success: true,
+      witnessOk: quietRefs === 0 && Number(quiet.delta_unchanged ?? 0) > 0,
+      detail: `delta_unchanged=${String(quiet.delta_unchanged ?? '-')} refs=${String(quietRefs)}`
+    })
+
+    const before = await wit<number>('window.__e2e.hits.length')
+    const pointed = await wit<string>(
+      `(function () { var el = (window.__hermesActHolder || {}).nodes[${Number(target.slice(1)) - 1}]; return el && el.id ? el.id : 'none' })()`
+    )
+    const clicked = await act({ kind: 'click', ref: `@${target}` })
+    const hits = await wit<string[]>(`window.__e2e.hits.slice(${before})`)
+
+    outcomes.push({
+      label: 'suggest: клик по рефу цели из ПЕРВОГО снимка (после подсказок) попадает в цель',
+      success: clicked.success === true,
+      witnessOk: pointed === 'mikhail' && hits.length === 1 && hits[0] === 'mikhail',
+      detail: `ref=@${target} pointed=${pointed} hits=${JSON.stringify(hits)} verdict=${String(clicked.verdict)} acted=${String(clicked.acted ?? '')}`
+    })
+
+    return outcomes
   },
 
   // Инцидент Ozon 24.11: антибот-оверлей = работа человека. Снимок обязан
