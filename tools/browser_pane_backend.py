@@ -116,7 +116,7 @@ def pane_act(action: str, bridge: Callable, **fields: Any) -> Dict[str, Any]:
 
     Бюджет и очередь — в main (BrowserHost); здесь только payload. Ключи
     поля — контракт рендерерного реле (gateway-event.ts): action/ref/
-    selector/text/key/submit/to/amount/max/confirmed/engine.
+    selector/text/key/submit/to/amount/max/confirmed/engine/full/probe.
     """
     payload: Dict[str, Any] = {"actionId": f"pane_{uuid.uuid4().hex[:12]}", "action": action}
     payload.update({k: v for k, v in fields.items() if v is not None})
@@ -179,12 +179,16 @@ def pane_navigate(url: str, bridge: Callable, label: str = "") -> str:
     stable_count = 0
 
     while time.monotonic() < deadline:
-        answer = pane_act("elements", bridge)
+        # Рывок 5.1.1 (приёмка Локи, прогон 2): каждое чтение — пробное. Все
+        # они полные и не двигают базу дельты: прежде второе чтение
+        # возвращало модели ПУСТУЮ дельту на устоявшейся странице (Заглавная
+        # Википедии, главная Ozon, корзина — 0 интерактивных элементов), а
+        # первый, полный снимок модель не видела вовсе.
+        answer = pane_act("elements", bridge, probe=True)
         last = answer
 
         if answer.get("success") or answer.get("verdict") == "done":
-            result = _snapshot_payload(answer)
-            answer_url = str(result.get("url") or answer.get("url") or "")
+            answer_url = str(_field(answer, "url") or "")
 
             if answer_url and answer_url == stable_url:
                 stable_count += 1
@@ -223,21 +227,29 @@ def pane_navigate(url: str, bridge: Callable, label: str = "") -> str:
     )
 
 
-def _snapshot_payload(answer: Dict[str, Any]) -> Dict[str, Any]:
+def _field(answer: Dict[str, Any], key: str) -> Any:
+    """Поле глагола из ответа v2.
+
+    CDP-глагол разворачивает свой результат на ВЕРХНИЙ уровень ответа
+    (wrapCdp: ``{...result, v, verdict, ...}``) — так шлёт прод. Вложенный
+    ``result`` — прежняя форма; при расхождении верхний уровень свежее.
+    До рывка 5.1.1 адаптер читал только ``result`` — ``element_count``
+    был всегда 0, что бы ни снимала панель.
+    """
     result = answer.get("result") if isinstance(answer.get("result"), dict) else {}
-    return result
+
+    return answer[key] if answer.get(key) is not None else result.get(key)
 
 
 def _adapt_snapshot_like(answer: Dict[str, Any]) -> Dict[str, Any]:
     """elements-ответ v2 → форма browser_navigate / browser_snapshot."""
-    result = _snapshot_payload(answer)
-    snapshot = result.get("snapshot") or answer.get("snapshot") or ""
-    elements = result.get("elements") or []
+    snapshot = _field(answer, "snapshot") or ""
+    elements = _field(answer, "elements") or []
     response: Dict[str, Any] = {
         "success": True,
         "backend": "desktop-pane",
-        "url": result.get("url") or answer.get("url"),
-        "title": result.get("title") or answer.get("title"),
+        "url": _field(answer, "url"),
+        "title": _field(answer, "title"),
         "snapshot": snapshot,
         "element_count": len(elements) if isinstance(elements, list) else 0,
     }
@@ -245,19 +257,14 @@ def _adapt_snapshot_like(answer: Dict[str, Any]) -> Dict[str, Any]:
     # Фаза 5.0: челлендж человека в снимке и недогруженность SPA едут
     # моделью как есть — по ним она выбирает handoff/wait_for, не повтор.
     for flag in ("challenge", "still_loading"):
-        if result.get(flag) or answer.get(flag):
+        if _field(answer, flag):
             response[flag] = True
 
     # Фаза 5.1: дельта — счётчик неизменных и список исчезнувших.
-    for key in ("delta_unchanged", "gone"):
-        value = result.get(key) if result.get(key) is not None else answer.get(key)
+    for key in ("delta_unchanged", "gone", "note", "truncated"):
+        value = _field(answer, key)
         if value is not None:
             response[key] = value
-
-    if result.get("note") or answer.get("note"):
-        response["note"] = result.get("note") or answer.get("note")
-    if result.get("truncated"):
-        response["truncated"] = result["truncated"]
 
     return response
 
@@ -276,18 +283,16 @@ def _adapt_action(answer: Dict[str, Any]) -> Dict[str, Any]:
         "verdict": verdict,
     }
 
-    for key in ("url", "title", "snapshot", "truncated", "element_count", "waited_ms", "still_loading", "challenge", "delta_unchanged", "gone"):
-        if answer.get(key) is not None:
-            response[key] = answer[key]
+    # Рывок 5.1.1: элементы едут на верхнем уровне ответа (см. _field) —
+    # раньше element_count у глаголов не было вовсе, у снимков — всегда 0.
+    elements = _field(answer, "elements")
+    for key in ("url", "title", "snapshot", "truncated", "waited_ms", "still_loading", "challenge", "delta_unchanged", "gone", "note"):
+        value = _field(answer, key)
+        if value is not None:
+            response[key] = value
 
-    result = _snapshot_payload(answer)
-
-    for key in ("url", "title", "snapshot", "truncated", "note", "waited_ms", "still_loading", "challenge", "delta_unchanged", "gone"):
-        if result.get(key) is not None and key not in response:
-            response[key] = result[key]
-
-    if result.get("elements") is not None:
-        response["element_count"] = len(result["elements"])
+    if isinstance(elements, list):
+        response["element_count"] = len(elements)
 
     for key in ("acted", "note", "reason", "error"):
         if answer.get(key) is not None:

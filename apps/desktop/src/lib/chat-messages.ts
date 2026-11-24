@@ -156,6 +156,9 @@ export type GatewayEventPayload = {
   // preview.act.request (фаза 5.1): browser_type append/caret.
   append?: boolean
   caret?: number
+  // preview.act.request (рывок 5.1.1): пробное чтение elements — navigate
+  // поллит страницу ради свежести, не сдвигая базу дельты.
+  probe?: boolean
   // message.reaction (agent reacting via the react_to_message tool) — the
   // durable messages.id, that row's full reaction list after the write, and
   // the row's role so a live (not-yet-round-tripped) message can be matched.

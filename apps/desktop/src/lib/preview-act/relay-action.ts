@@ -24,6 +24,8 @@ export type RelayPreviewActAction = Omit<PreviewActAction, 'kind'> & {
   /** Фаза 5.1: browser_type append (дописать в конец) / caret (позиция). */
   append?: boolean
   caret?: number
+  /** Рывок 5.1.1: пробное чтение elements (navigate) — без сдвига базы дельты. */
+  probe: boolean
 }
 
 /** Поля, которые реле пускает в main; всё прочее из payload — нет. */
@@ -40,6 +42,7 @@ export function previewActActionFromPayload(payload: GatewayEventPayload | undef
     key: p.key,
     kind: p.action ?? '',
     max: p.max,
+    probe: p.probe === true,
     ref: p.ref,
     selector: p.selector,
     submit: p.submit,

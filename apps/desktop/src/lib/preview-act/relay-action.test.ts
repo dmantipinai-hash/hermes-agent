@@ -18,6 +18,7 @@ test('контракт реле: verb-поля, confirmed, full/clear/text до�
     full: true,
     key: 'Enter',
     max: 1000,
+    probe: true,
     ref: '@e3',
     selector: '#q',
     submit: true,
@@ -36,6 +37,7 @@ test('контракт реле: verb-поля, confirmed, full/clear/text до�
     key: 'Enter',
     kind: 'eval',
     max: 1000,
+    probe: true,
     ref: '@e3',
     selector: '#q',
     submit: true,
@@ -58,4 +60,6 @@ test('контракт реле: отсутствующие поля — undefin
   expect(action.full).toBe(false)
   expect(action.clear).toBe(false)
   expect(action.confirmed).toBe(false)
+  // рывок 5.1.1: probe — только явный true (пробное чтение navigate)
+  expect(action.probe).toBe(false)
 })
