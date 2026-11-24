@@ -1,0 +1,56 @@
+<!doctype html>
+<!-- Фикстура рывка 5.1.1 (приёмка Локи 24.11, кейс @e111): поле поиска,
+     ввод текста раскрывает подсказки РАНЬШЕ кнопок-целей (в обходе AX-дерева
+     option-ы встают перед кнопками). До рывка рефы были позиционными: номер
+     цели сдвигался на число подсказок — клик по рефу из первого снимка уходил
+     в подсказку с честным «done» (в проде: ожидался «Михаил», ушло в
+     «Андрей»). Свидетели: window.__e2e.value / shown / hits. -->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { font: 14px system-ui; padding: 16px; }
+  #q { width: 280px; font: 16px system-ui; padding: 6px; }
+  #suggest { width: 296px; border: 1px solid #ccc; }
+  #suggest a { display: block; padding: 6px 10px; color: #1a0dab; cursor: pointer; text-decoration: none; }
+  button { margin: 12px 8px 0 0; padding: 8px 16px; font: 14px system-ui; }
+</style>
+</head>
+<body>
+<h1>Поиск по людям</h1>
+<input id="q" type="text" aria-label="Найти" autocomplete="off">
+<div id="suggest" role="listbox" aria-label="Подсказки" hidden></div>
+<div id="results">
+  <button id="mikhail" type="button">Открыть Михаила</button>
+  <button id="andrey" type="button">Открыть Андрея</button>
+</div>
+<script>
+  window.__e2e = { hits: [], value: '', shown: false };
+  var NAMES = [
+    'Толстой, Пётр Александрович',
+    'Толстой, Андрей Ильич',
+    'Толстой, Илья Львович',
+    'Толстой, Лев Николаевич',
+    'Толстой, Алексей Константинович'
+  ];
+  var box = document.getElementById('suggest');
+  NAMES.forEach(function (name, i) {
+    var a = document.createElement('a');
+    a.id = 'opt-' + i;
+    a.href = '#';
+    a.setAttribute('role', 'option');
+    a.textContent = name;
+    a.addEventListener('click', function (e) { e.preventDefault(); window.__e2e.hits.push('option:' + i); });
+    box.appendChild(a);
+  });
+  ['mikhail', 'andrey'].forEach(function (id) {
+    document.getElementById(id).addEventListener('click', function () { window.__e2e.hits.push(id); });
+  });
+  document.getElementById('q').addEventListener('input', function (e) {
+    window.__e2e.value = e.target.value;
+    window.__e2e.shown = e.target.value.length > 0;
+    box.hidden = !window.__e2e.shown;
+  });
+</script>
+</body>
+</html>
