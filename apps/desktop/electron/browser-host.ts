@@ -23,6 +23,7 @@ import {
   isPreviewPartitionSession
 } from './browser-host-policy'
 import { type SiteMode } from './browser-host-site-modes'
+import type { AxRefLedger } from './browser-host-snapshot'
 
 /** One normalized browser event (§2.6), as actions and future listeners see it. */
 export interface BrowserHostEvent {
@@ -117,6 +118,18 @@ export const WHEEL_IDLE_RETURN_MS = 45_000
 
 /** Events kept per tab for `events_since_last`; responses carry at most 20. */
 const EVENT_RING = 50
+
+/** Исторические глаголы: исполняет webContents, не CDP-движок ввода. */
+const NAV_VERBS = new Set(['back', 'forward', 'reload'])
+
+/** Рывок 5.1.1: сколько ждать смены адреса после исторического глагола,
+ *  чтобы ответ назвал страницу прибытия; чтение location — с коротким
+ *  потолком (открытый JS-диалог замораживает Runtime.evaluate). */
+const NAV_SETTLE_MS = 2500
+const NAV_SETTLE_POLL_MS = 100
+const NAV_READ_TIMEOUT_MS = 1500
+
+const LOCATION_READ = '(function () { return JSON.stringify({ url: location.href, title: document.title }) })()'
 const EVENTS_IN_RESPONSE = 20
 
 /** Кольцо консоли страницы на вкладку (коденрок-фидбек 20.10): глагол console
@@ -171,6 +184,9 @@ interface GuestTab {
   /** Фаза 5.1 (§2.5): fingerprint'ы последнего снимка — baseline дельты.
    *  null — снимков ещё не было (первый ответ полный). */
   axBaseline: Map<number, string> | null
+  /** Рывок 5.1.1: рефы документа — узел держит номер, пока жив. null —
+   *  в документе ещё не снимали (номера с e1). */
+  axRefs: AxRefLedger | null
   queue: QueueEntry[]
   running: QueueEntry | null
   events: BrowserHostEvent[]
@@ -256,6 +272,7 @@ export class BrowserHostCore {
       console: [],
       idleReturnHandle: null,
       axBaseline: null,
+      axRefs: null,
       networkIdleAt: 0,
       loadingSinceNav: false,
       owner: 'agent',
@@ -532,7 +549,13 @@ export class BrowserHostCore {
   actResult(actionId: string, result: null | Record<string, unknown>, error?: string): boolean {
     for (const tab of this.tabs.values()) {
       if (tab.running?.actionId === actionId) {
-        this.settle(tab, tab.running, error ? { verdict: 'failed', error } : { engine: result ?? {} })
+        const entry = tab.running
+
+        if (!error && result?.success === true && NAV_VERBS.has(String(entry.payload.kind ?? ''))) {
+          void this.settleAfterNavigation(tab, entry, result)
+        } else {
+          this.settle(tab, entry, error ? { verdict: 'failed', error } : { engine: result ?? {} })
+        }
 
         return true
       }
@@ -551,6 +574,59 @@ export class BrowserHostCore {
 
   // ── внутренности ────────────────────────────────────────────────────────
 
+  /** Рывок 5.1.1: исторический глагол отвечает тем, КУДА приехала страница.
+   *  Прежде ответ был одинаков без адреса («Page is loading — call elements»):
+   *  ядро схлопывало повторные back как дубликаты, и модель работала вслепую.
+   *  Адрес не сменился за потолок (тот же URL, кэш) — отвечаем как есть, с
+   *  текущим адресом. */
+  private async settleAfterNavigation(tab: GuestTab, entry: QueueEntry, result: Record<string, unknown>): Promise<void> {
+    let state: { url: string; title: string } | undefined
+
+    if (!tab.dialogOpen) {
+      const before = [...tab.events].reverse().find(e => e.url)?.url
+      const deadline = this.deps.now() + NAV_SETTLE_MS
+
+      state = await this.readLocation(tab)
+
+      while (!entry.settled && state && state.url === before && this.deps.now() < deadline) {
+        await new Promise<void>(resolve => this.deps.setTimeout(resolve, NAV_SETTLE_POLL_MS))
+
+        state = await this.readLocation(tab)
+      }
+    }
+
+    this.settle(tab, entry, {
+      engine: {
+        ...result,
+        ...(state
+          ? { url: state.url, title: state.title, waited_ms: Math.max(0, this.deps.now() - entry.startedAt) }
+          : {})
+      }
+    })
+  }
+
+  /** location/title основного мира; undefined — прочесть не удалось. */
+  private async readLocation(tab: GuestTab): Promise<{ url: string; title: string } | undefined> {
+    if (!tab.cdpSend || tab.dialogOpen) {
+      return undefined
+    }
+
+    try {
+      const read = tab.cdpSend('Runtime.evaluate', { expression: LOCATION_READ, returnByValue: true }).then(answer => {
+        const value = (answer as { result?: { value?: unknown } } | undefined)?.result?.value
+        const state = typeof value === 'string' ? (JSON.parse(value) as { url?: unknown; title?: unknown }) : undefined
+
+        return state && typeof state.url === 'string' ? { url: state.url, title: String(state.title ?? '') } : undefined
+      })
+
+      const timeout = new Promise<undefined>(resolve => this.deps.setTimeout(() => resolve(undefined), NAV_READ_TIMEOUT_MS))
+
+      return await Promise.race([read, timeout])
+    } catch {
+      return undefined
+    }
+  }
+
   /** Псевдо-вкладка окна-отправителя: без гостя (нет attach и событий), но с
    *  честной очередью — для гонки «действие раньше регистрации». */
   private createSenderTab(tabId: string, senderWebContentsId: number): GuestTab {
@@ -568,6 +644,7 @@ export class BrowserHostCore {
       console: [],
       idleReturnHandle: null,
       axBaseline: null,
+      axRefs: null,
       networkIdleAt: 0,
       loadingSinceNav: false,
       owner: 'agent',
@@ -631,7 +708,7 @@ export class BrowserHostCore {
       .then(async () => {
         const action = entry.payload as { engine?: string; kind?: string }
         const engine = action.engine ?? 'auto'
-        const navVerb = action.kind === 'back' || action.kind === 'forward' || action.kind === 'reload'
+        const navVerb = NAV_VERBS.has(String(action.kind ?? ''))
 
         // Фаза 4.0 (G3): открытый JS-диалог замораживает JS — любое действие
         // зависло бы до бюджета. Отказ мгновенный, из события; авто-ответ
@@ -697,6 +774,12 @@ export class BrowserHostCore {
               axBaseline: () => tab.axBaseline,
               setAxBaseline: baseline => {
                 tab.axBaseline = baseline
+              },
+              // Рывок 5.1.1: рефы документа живут на вкладке — снимок-дельта
+              // их не перенумеровывает (приёмка Локи: @e111 стал соседней ссылкой).
+              axRefs: () => tab.axRefs,
+              setAxRefs: ledger => {
+                tab.axRefs = ledger
               }
             })
 
@@ -1044,6 +1127,12 @@ export class BrowserHostCore {
     // Фаза 5.0: навигация начинается — almostIdle сбросит, когда SPA доехал.
     if (kind === 'nav') {
       tab.loadingSinceNav = true
+      // Рывок 5.1.1: это другой документ — рефы и база дельты прежнего не
+      // имеют силы: первый снимок нового документа полный, номера с начала.
+      // (did-navigate / Page.frameNavigated не приходят на same-document
+      // навигации — якорь и pushState дельту не рвут.)
+      tab.axBaseline = null
+      tab.axRefs = null
     }
 
     tab.eventSeq += 1

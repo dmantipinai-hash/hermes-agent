@@ -188,7 +188,7 @@ test('planAxSnapshot: кап — интересное за лимитом счи
       '- button "Go" [ref=e3]',
       '- link "A link" [ref=e4]',
       '- combobox [expanded=false, ref=e5]: a',
-      '- … (+2 more; pass max to raise the cap)'
+      '- … (+2 more; full=true raises the ref limit and adds page text)'
     ].join('\n')
   )
   expect(plan.truncated).toBe(2)
@@ -539,4 +539,215 @@ test('delta: full=true отключает дельту — полный сним
   expect(plan.snapshot).toContain('button "В корзину" [ref=e1]')
   expect(plan.snapshot).toContain('button "Отзывы" [ref=e2]')
   expect(plan.delta).toBeUndefined()
+})
+
+// ── рывок 5.1.1 (приёмка Локи, прогон 2): дельта после перехода ────────────
+
+function linkPage(linkCount: number): AxNode[] {
+  const tree: AxNode[] = [{ nodeId: 'r', role: { value: 'RootWebArea' }, childIds: [] }]
+  const ids: string[] = []
+
+  for (let i = 1; i <= linkCount; i += 1) {
+    const id = `l${i}`
+
+    ids.push(id)
+    tree.push({ nodeId: id, parentId: 'r', backendDOMNodeId: i, role: { value: 'link' }, name: { value: `Ссылка ${i}` } })
+  }
+
+  // поддерево БЕЗ рефов: контейнер → абзац → текст
+  tree[0].childIds = [...ids, 'g']
+  tree.push({ nodeId: 'g', parentId: 'r', role: { value: 'generic' }, childIds: ['p'] })
+  tree.push({ nodeId: 'p', parentId: 'g', role: { value: 'paragraph' }, childIds: ['st'] })
+  tree.push({ nodeId: 'st', parentId: 'p', backendDOMNodeId: 500, role: { value: 'StaticText' }, name: { value: 'текст страницы' } })
+
+  return tree
+}
+
+test('delta compact: после смены документа едут только узлы с рефами — не вся страница', () => {
+  // prev — база прежней страницы: всё дерево «new». Приёмка Локи: в ответе
+  // «Ордена» 331 напечатанная ссылка на 120 рефов, navigate «Вторая мировая»
+  // = 209 КБ — ссылки за лимитом и пустые структурные строки съедали ответ.
+  const prev = new Map<number, string>([[99, 'button|Go||']])
+  const plan = planAxSnapshot(linkPage(5), 2, { prev })
+
+  expect(plan.snapshot.match(/- link /g)).toHaveLength(2)
+  expect(plan.truncated).toBe(3)
+  expect(plan.snapshot).not.toContain('- generic')
+  expect(plan.snapshot).not.toContain('- paragraph')
+})
+
+test('полный compact: та же дисциплина без prev — рефы и их гнездо', () => {
+  const plan = planAxSnapshot(linkPage(5), 2)
+
+  expect(plan.snapshot.match(/- link /g)).toHaveLength(2)
+  expect(plan.snapshot).not.toContain('- generic')
+})
+
+test('delta compact: изменившийся текст скрыт, но посчитан в хвосте дельты', () => {
+  const before: AxNode[] = [
+    { nodeId: 'r', role: { value: 'RootWebArea' }, childIds: ['btn', 'p'] },
+    { nodeId: 'btn', parentId: 'r', backendDOMNodeId: 1, role: { value: 'button' }, name: { value: 'Корзина' } },
+    { nodeId: 'p', parentId: 'r', role: { value: 'paragraph' }, childIds: ['st'] },
+    { nodeId: 'st', parentId: 'p', backendDOMNodeId: 2, role: { value: 'StaticText' }, name: { value: 'Корзина пуста' } }
+  ]
+  const after = before.map(n => (n.nodeId === 'st' ? { ...n, name: { value: 'В корзине 3 товара' } } : n))
+  const prev = new Map<number, string>([
+    [1, 'button|Корзина||'],
+    [2, 'StaticText|Корзина пуста||']
+  ])
+
+  const plan = planAxSnapshot(after, 120, { prev })
+
+  expect(plan.snapshot).not.toContain('В корзине 3 товара')
+  expect(plan.delta?.textChanged).toBe(1)
+  expect(plan.snapshot).toContain('1 text node changed')
+
+  // ничего не менялось — счётчик нулевой и в хвост не едет
+  const quiet = planAxSnapshot(before, 120, { prev })
+
+  expect(quiet.delta?.textChanged).toBe(0)
+  expect(quiet.snapshot).not.toContain('text node')
+})
+
+test('хвост лимита честен: параметра max нет — лимит поднимает full=true', () => {
+  const plan = planAxSnapshot(linkPage(5), 2)
+
+  expect(plan.snapshot).not.toContain('pass max')
+  expect(plan.snapshot).toContain('+3 more')
+  expect(plan.snapshot).toContain('full=true')
+})
+
+// ── рывок 5.1.1: стабильные рефы (приёмка Локи: @e111 без навигации стал
+//    ссылкой «Петра Толстого»; в проде — click done по чужому узлу) ─────────
+
+/** Выдача поиска: поле, контейнер подсказок (пуст или N option), две кнопки.
+ *  Подсказки в обходе дерева стоят РАНЬШЕ кнопок — как dropdown Википедии. */
+function suggestPage(suggestions: number): AxNode[] {
+  const optionIds: string[] = []
+  const tree: AxNode[] = [
+    { nodeId: 'r', role: { value: 'RootWebArea' }, childIds: ['q', 'sug', 'list'] },
+    { nodeId: 'q', parentId: 'r', backendDOMNodeId: 10, role: { value: 'searchbox' }, name: { value: 'Найти' } },
+    { nodeId: 'sug', parentId: 'r', role: { value: 'listbox' }, childIds: optionIds },
+    { nodeId: 'list', parentId: 'r', role: { value: 'generic' }, childIds: ['mikhail', 'andrey'] },
+    { nodeId: 'mikhail', parentId: 'list', backendDOMNodeId: 21, role: { value: 'button' }, name: { value: 'Открыть Михаила' } },
+    { nodeId: 'andrey', parentId: 'list', backendDOMNodeId: 22, role: { value: 'button' }, name: { value: 'Открыть Андрея' } }
+  ]
+
+  for (let i = 1; i <= suggestions; i += 1) {
+    const id = `o${i}`
+
+    optionIds.push(id)
+    tree.push({ nodeId: id, parentId: 'sug', backendDOMNodeId: 100 + i, role: { value: 'option' }, name: { value: `Подсказка ${i}` } })
+  }
+
+  return tree
+}
+
+const refOfName = (plan: { elements: Array<{ label: string; ref: string }> }, name: string): string | undefined =>
+  plan.elements.find(e => e.label === name)?.ref
+
+test('refs: вставленные перед целью узлы не меняют номер цели', () => {
+  const first = planAxSnapshot(suggestPage(0))
+
+  expect(refOfName(first, 'Открыть Михаила')).toBe('@e2')
+
+  // поле получило текст — раскрылись подсказки; навигации не было
+  const second = planAxSnapshot(suggestPage(3), 120, { refs: first.refLedger })
+
+  expect(refOfName(second, 'Открыть Михаила')).toBe('@e2')
+  expect(refOfName(second, 'Открыть Андрея')).toBe('@e3')
+  // новым узлам — свежие номера поверх выданных
+  expect(refOfName(second, 'Подсказка 1')).toBe('@e4')
+  // в holder цель стоит на месте своего номера
+  expect(second.refNodes.find(n => n.backendDOMNodeId === 21)?.index).toBe(1)
+})
+
+test('refs: номер не переиспользуется — реф умершего узла не достаётся новому', () => {
+  const first = planAxSnapshot(suggestPage(0))
+  // «Андрей» ушёл из страницы, на его место в обходе встал новый узел
+  const reborn = suggestPage(0).map(n =>
+    n.nodeId === 'andrey' ? { ...n, backendDOMNodeId: 23, name: { value: 'Открыть Льва' } } : n
+  )
+
+  const second = planAxSnapshot(reborn, 120, { refs: first.refLedger })
+
+  expect(refOfName(second, 'Открыть Льва')).toBe('@e4')
+  expect(second.refLedger.byDomId.has(22)).toBe(false)
+})
+
+test('refs: при лимите изменившееся адресуемо раньше нетронутого', () => {
+  const buttonsPage = (rebuilt: boolean): AxNode[] => {
+    const tree: AxNode[] = [{ nodeId: 'r', role: { value: 'RootWebArea' }, childIds: ['b1', 'b2', 'b3', 'b4', 'b5'] }]
+
+    for (let i = 1; i <= 5; i += 1) {
+      const isNew = rebuilt && i >= 4
+
+      tree.push({
+        nodeId: `b${i}`,
+        parentId: 'r',
+        backendDOMNodeId: isNew ? 40 + i : i,
+        role: { value: 'button' },
+        name: { value: isNew ? `Обновлено ${i}` : `Кнопка ${i}` }
+      })
+    }
+
+    return tree
+  }
+
+  // первый снимок: лимит 3 — четвёртая и пятая за ним, без рефов
+  const first = planAxSnapshot(buttonsPage(false), 3)
+
+  expect(refOfName(first, 'Кнопка 3')).toBe('@e3')
+  expect(first.truncated).toBe(2)
+
+  // клик пересобрал кнопки 4 и 5 (новые узлы) — дельта обязана их адресовать
+  const prev = new Map<number, string>([
+    [1, 'button|Кнопка 1||'],
+    [2, 'button|Кнопка 2||'],
+    [3, 'button|Кнопка 3||']
+  ])
+  const second = planAxSnapshot(buttonsPage(true), 3, { prev, refs: first.refLedger })
+
+  expect(refOfName(second, 'Обновлено 4')).toBe('@e4')
+  expect(refOfName(second, 'Обновлено 5')).toBe('@e5')
+  // нетронутые уступили место: живых рефов не больше лимита, выживший номер не сдвинут
+  // (дельта его не печатает — он не изменился; номер смотрим в ledger)
+  expect(second.refLedger.byDomId.get(1)).toBe(1)
+  expect(second.refLedger.byDomId.has(2)).toBe(false)
+  expect(second.refNodes).toHaveLength(3)
+  expect(second.truncated).toBe(2)
+})
+
+test('buildAxSnapshot: ledger принимается обратно и едет в результате; парки по стабильным номерам', async () => {
+  let suggestions = 0
+  const parks: Array<{ objectId?: string; index?: number }> = []
+  const deps: AxSnapshotDeps = {
+    send: async (method, params = {}) => {
+      if (method === 'Accessibility.getFullAXTree') {
+        return { nodes: suggestPage(suggestions) }
+      }
+
+      if (method === 'DOM.resolveNode') {
+        return { object: { objectId: `obj-${(params as { backendNodeId: number }).backendNodeId}` } }
+      }
+
+      if (method === 'Runtime.callFunctionOn') {
+        parks.push({
+          objectId: String((params as { objectId?: string }).objectId ?? ''),
+          index: (params as { arguments: Array<{ value: number }> }).arguments[0]?.value
+        })
+      }
+
+      return {}
+    }
+  }
+
+  const first = await buildAxSnapshot(deps)
+
+  suggestions = 3
+  const second = await buildAxSnapshot(deps, { refs: first?.refLedger ?? null })
+
+  // до подсказок «Михаил» = e2 → после них тот же узел на том же индексе
+  expect(parks.filter(p => p.objectId === 'obj-21').map(p => p.index)).toEqual([1, 1])
+  expect(second?.refLedger.byDomId.get(101)).toBe(4)
 })

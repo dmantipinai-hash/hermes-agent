@@ -43,19 +43,33 @@ export interface AxRefPlanEntry {
   index: number
 }
 
+/** Рывок 5.1.1 (приёмка Локи, прогон 2): рефы документа. Ключ узла —
+ *  backendDOMNodeId (стабилен, пока узел жив в документе). Номер, выданный
+ *  узлу, не достаётся другому: `next` только растёт, а узел, вытесненный за
+ *  лимит, теряет реф навсегда — по нему резолвер отвечает честным «Unknown
+ *  element», а не кликает соседа. Сбрасывается при смене документа. */
+export interface AxRefLedger {
+  byDomId: Map<number, number>
+  next: number
+}
+
 export interface AxSnapshotPlan {
   /** Строки инвентаря для модели (elements-массив совместимого формата). */
   elements: Array<{ label: string; ref: string; role: string; value?: string }>
   /** Узлы под реф — драйвер паркует их в holder. ВСЕ кандидаты: парковка
    *  полная даже в дельта-режиме — старые рефы живут, пока живы узлы. */
   refNodes: AxRefPlanEntry[]
+  /** Рывок 5.1.1: рефы этого снимка — ledger для следующего. */
+  refLedger: AxRefLedger
   /** yaml-текст в формате headless browser_snapshot. */
   snapshot: string
   /** Сколько интересных узлов не влезло в cap. */
   truncated: number
   /** Фаза 5.1 (§2.5): дельта — сколько узлов не изменилось с прошлого
-   *  снимка (скрыты из yaml) и что исчезло. Отсутствует → снимок полный. */
-  delta?: { unchanged: number; gone: Array<{ name?: string; role?: string }> }
+   *  снимка (скрыты из yaml) и что исчезло. Отсутствует → снимок полный.
+   *  Рывок 5.1.1: textChanged — изменившиеся текстовые узлы, скрытые в
+   *  compact (текст печатает только full). */
+  delta?: { unchanged: number; gone: Array<{ name?: string; role?: string }>; textChanged: number }
 }
 
 export interface AxSnapshotResult extends AxSnapshotPlan {
@@ -355,11 +369,12 @@ function renderNode(node: AxNode, ref: string | undefined): Rendered {
  * elements-строки и узлы под реф. Поддерево без интересных узлов вырезается;
  * структурные контейнеры остаются как вложенность без рефа.
  *
- * Нумерация рефов — ПО УРОВНЯМ (BFS), а печать строк — DFS-вложенность:
- * так нумерует agent-browser (живой сэмпл: combobox e5 → checkbox e6 →
- * option e7, хотя option в дереве раньше чекбокса). Номера рефов
- * непрозрачны для модели — совпадение с headless снижает удивление при
- * сравнении бок-о-бок.
+ * Нумерация первого снимка документа — ПО УРОВНЯМ (BFS), а печать строк —
+ * DFS-вложенность: так нумерует agent-browser (живой сэмпл: combobox e5 →
+ * checkbox e6 → option e7, хотя option в дереве раньше чекбокса). Дальше
+ * номер принадлежит узлу и не меняется (см. AxRefLedger). Номера непрозрачны
+ * для модели — совпадение с headless снижает удивление при сравнении
+ * бок-о-бок.
  *
  * full (№3): полный снимок держит и текстовые узлы (StaticText/paragraph) —
  * паритет с полным `snapshot` headless; компактный режим (-c) текст не
@@ -368,7 +383,7 @@ function renderNode(node: AxNode, ref: string | undefined): Rendered {
 export function planAxSnapshot(
   nodes: AxNode[],
   max = AX_MAX_REFS,
-  opts: { full?: boolean; prev?: AxDeltaBaseline | null } = {}
+  opts: { full?: boolean; prev?: AxDeltaBaseline | null; refs?: AxRefLedger | null } = {}
 ): AxSnapshotPlan {
   const full = opts.full === true
   const byId = new Map<string, AxNode>()
@@ -410,6 +425,12 @@ export function planAxSnapshot(
         changedOrNew.add(node)
       }
     }
+  }
+
+  let textChanged = 0
+
+  if (prev) {
+    textChanged = [...changedOrNew].filter(node => isTextRole(asString(node.role?.value))).length
   }
 
   const gone: Array<{ name?: string; role?: string }> = []
@@ -483,43 +504,72 @@ export function planAxSnapshot(
 
     liveCache.set(node, true)
 
+    const isText = full && isTextRole(asString(node.role?.value))
+
     const verdict =
-      (prev ? false : refOf.has(node)) ||
-      (full && isTextRole(asString(node.role?.value))) ||
-      // Фаза 5.1: в дельта-режиме контент поддерева = в нём есть ИЗМЕНЕНИЯ;
-      // неизменный реф не печатается (он в счётчике unchanged) — полный
-      // набор рефов при этом парковался в holder и продолжает работать.
-      (prev ? subtreeChanged(node) : childrenOf(node).some(child => keeps(child) && subtreeHasContent(child))) ||
-      (prev ? false : false)
+      // Фаза 5.1: в дельта-режиме реф — контент только когда он изменился
+      // (неизменный скрыт в счётчике unchanged, но жив в holder и работает).
+      (refOf.has(node) && (!prev || subtreeChanged(node))) ||
+      // Рывок 5.1.1 (приёмка Локи, прогон 2): узел без рефа — контент, лишь
+      // когда под ним есть печатаемый реф (или, в full, изменившийся текст).
+      // Прежде в дельте контентом считалось ЛЮБОЕ изменение поддерева: после
+      // перехода вся страница «new» — компакт отвозил все ссылки за лимитом
+      // без рефов и пустые структурные строки (331 ссылка на 120 рефов).
+      (isText && (!prev || subtreeChanged(node))) ||
+      childrenOf(node).some(child => keeps(child) && subtreeHasContent(child))
 
     liveCache.set(node, verdict)
 
     return verdict
   }
 
-  // Проход 1 (BFS): раздать рефы интересным узлам по уровням.
-  const refOf = new Map<AxNode, string>()
-  let truncated = 0
-  let nextRef = 0
+  // Проход 1 (BFS): очередь узлов с живым поддеревом — порядок обхода.
   const queue: AxNode[] = roots.filter(keeps)
 
   for (let cursor = 0; cursor < queue.length; cursor++) {
-    const node = queue[cursor]
-
-    if (!node.ignored && refCandidate(node)) {
-      if (nextRef < max) {
-        nextRef += 1
-        refOf.set(node, `e${nextRef}`)
-      } else {
-        truncated += 1
-      }
-    }
-
-    for (const child of childrenOf(node)) {
+    for (const child of childrenOf(queue[cursor])) {
       if (keeps(child)) {
         queue.push(child)
       }
     }
+  }
+
+  // Рывок 5.1.1 (приёмка Локи, прогон 2): стабильные рефы. Прежде номер был
+  // ПОЗИЦИЕЙ в обходе — любой вставленный до цели узел (подсказки поиска,
+  // модалка) сдвигал номера: @e111 без всякой навигации превращался из поля
+  // поиска в соседнюю ссылку, и клик уходил в чужой узел с честным «done».
+  // Теперь узел держит номер, пока жив (ключ — backendDOMNodeId), а новые
+  // получают свежие сверху счётчика. При лимите место в первую очередь
+  // изменившимся — то, что показывает дельта, обязано быть адресуемым.
+  const saved = opts.refs ?? null
+  const ledger: AxRefLedger = { byDomId: new Map(), next: saved?.next ?? 0 }
+  const refOf = new Map<AxNode, string>()
+  let truncated = 0
+  const lanes: AxNode[][] = [[], [], [], []]
+
+  for (const node of queue) {
+    if (node.ignored || !refCandidate(node)) {
+      continue
+    }
+
+    const keptBefore = saved !== null && saved.byDomId.has(node.backendDOMNodeId as number)
+    const changed = prev !== null && changedOrNew.has(node)
+
+    lanes[keptBefore ? (changed ? 0 : 2) : changed ? 1 : 3].push(node)
+  }
+
+  for (const node of lanes.flat()) {
+    if (ledger.byDomId.size >= max) {
+      truncated += 1
+
+      continue
+    }
+
+    const domId = node.backendDOMNodeId as number
+    const number = saved?.byDomId.get(domId) ?? ++ledger.next
+
+    refOf.set(node, `e${number}`)
+    ledger.byDomId.set(domId, number)
   }
 
   // Проход 2 (DFS): напечатать строки вложенно.
@@ -594,20 +644,28 @@ export function planAxSnapshot(
   }
 
   if (truncated > 0) {
-    lines.push(`- … (+${truncated} more; pass max to raise the cap)`)
+    // Рывок 5.1.1: параметра max в схеме browser_snapshot нет — прежний
+    // хинт «pass max» советовал модели несуществующий вызов. Лимит (120
+    // против 1000) и текст страницы поднимает full=true.
+    lines.push(`- … (+${truncated} more; full=true raises the ref limit and adds page text)`)
   }
 
   if (prev) {
     const goneLabels = gone.slice(0, 10).map(item => `${item.role ?? '?'}${item.name ? ` "${oneLine(item.name, 60)}"` : ''}`)
-    lines.push(`- … (delta: ${unchangedCount} unchanged hidden; ${gone.length} gone${goneLabels.length ? `: ${goneLabels.join(', ')}` : ''}; full=true for the complete snapshot)`)
+    const textNote = textChanged > 0 ? `; ${textChanged} text node${textChanged === 1 ? '' : 's'} changed` : ''
+
+    lines.push(
+      `- … (delta: ${unchangedCount} unchanged hidden; ${gone.length} gone${goneLabels.length ? `: ${goneLabels.join(', ')}` : ''}${textNote}; full=true for the complete snapshot)`
+    )
   }
 
   return {
     elements,
     refNodes,
+    refLedger: ledger,
     snapshot: lines.join('\n'),
     truncated,
-    ...(prev ? { delta: { gone, unchanged: unchangedCount } } : {})
+    ...(prev ? { delta: { gone, unchanged: unchangedCount, textChanged } } : {})
   }
 }
 
@@ -665,7 +723,7 @@ const COUNT_PARKED = `(function () {
  */
 export async function buildAxSnapshot(
   deps: AxSnapshotDeps,
-  opts: { full?: boolean; max?: number; prev?: AxDeltaBaseline | null } = {}
+  opts: { full?: boolean; max?: number; prev?: AxDeltaBaseline | null; refs?: AxRefLedger | null } = {}
 ): Promise<AxSnapshotResult | undefined> {
   const tree = (await deps.send('Accessibility.getFullAXTree')) as { nodes?: AxNode[] } | undefined
   const nodes = Array.isArray(tree?.nodes) ? (tree as { nodes: AxNode[] }).nodes : []
@@ -674,7 +732,11 @@ export async function buildAxSnapshot(
     return undefined
   }
 
-  const plan = planAxSnapshot(nodes, opts.max ?? AX_MAX_REFS, opts.full ? { full: true } : { prev: opts.prev ?? null })
+  const plan = planAxSnapshot(
+    nodes,
+    opts.max ?? AX_MAX_REFS,
+    opts.full ? { full: true, refs: opts.refs ?? null } : { prev: opts.prev ?? null, refs: opts.refs ?? null }
+  )
   // Фаза 5.0 (инцидент Ozon 24.11): антибот-челлендж живёт в StaticText-именах
   // — компактный yaml их не печатает, сканируем само дерево (+ yaml full).
   const challengeMarker =

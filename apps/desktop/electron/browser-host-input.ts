@@ -17,7 +17,7 @@
 import { actInPage } from '../src/lib/preview-act/act-in-page'
 
 import { matchIntent } from './browser-host-policy'
-import { buildAxSnapshot } from './browser-host-snapshot'
+import { type AxRefLedger, buildAxSnapshot } from './browser-host-snapshot'
 
 export interface CdpActAction {
   kind: string
@@ -31,6 +31,9 @@ export interface CdpActAction {
   max?: number
   /** Глагол elements: полный снимок (с текстом узлов), контракт headless. */
   full?: boolean
+  /** Рывок 5.1.1: пробное чтение elements — полное и без сдвига базы дельты
+   *  (navigate читает страницу ради свежести; модели уходит последнее). */
+  probe?: boolean
   /** Глагол console: очистить буфер после чтения. */
   clear?: boolean
   /** Глагол wait_for (§2.4): подстрока в location.href. */
@@ -87,6 +90,9 @@ export interface CdpVerbDeps {
    *  снимок полный) и запись нового. */
   axBaseline?(): Map<number, string> | null
   setAxBaseline?(baseline: Map<number, string>): void
+  /** Рывок 5.1.1: рефы документа на вкладке и запись новых (AxRefLedger). */
+  axRefs?(): AxRefLedger | null
+  setAxRefs?(ledger: AxRefLedger): void
 }
 
 /** JS `KeyboardEvent.key` → параметры CDP-клавиши. Enter сохраняет text '\r' —
@@ -306,6 +312,26 @@ function setCaretScript(pos: number): string {
 
 const URL_SCRIPT = `(function () { return JSON.stringify({ url: location.href, title: document.title }) })()`
 
+/** Рывок 5.1.1: человекочитаемая форма URL. Ответы тула несут location.href
+ *  percent-encoded (кириллица — %D0…), а модель пишет как читает:
+ *  «Толстой,_Владимир_Ильич» — и wait_for таймаутил при фактическом
+ *  переходе (приёмка Локи, прогон 2). Битая кодировка — сравнение по сырому. */
+const decodeUrlForMatch = (url: string): string => {
+  try {
+    return decodeURIComponent(url).replace(/\+/g, ' ')
+  } catch {
+    return url
+  }
+}
+
+/** Рывок 5.1.1: текст страницы сравнивается без различия пробелов —
+ *  неразрывные (U+00A0: Заглавная Википедии — «в\\u00a0Википедию»), узкие,
+ *  переносы строк. Одна функция для обеих сторон: needle нормализует main,
+ *  innerText — страница (тело функции уезжает в eval как есть). */
+function normalizeWs(text: string): string {
+  return text.replace(/[\u00a0\u202f\u2007\u2060\ufeff]/g, ' ').replace(/\s+/g, ' ').trim()
+}
+
 export class BrowserHostInput {
   constructor(private readonly deps: CdpVerbDeps) {}
 
@@ -327,7 +353,7 @@ export class BrowserHostInput {
     const kind = action.kind
 
     if (kind === 'elements') {
-      const out = await this.inventory(action.max, action.full === true)
+      const out = await this.inventory(action.max, action.full === true, action.probe === true)
 
       return out
         ? { verdict: 'done', result: out }
@@ -530,22 +556,26 @@ export class BrowserHostInput {
     }
 
     if (mode === 'text') {
-      const needle = String(action.text)
+      const needle = normalizeWs(String(action.text))
 
       return waitLoop(() =>
         this.evalInPage<boolean>(
-          `(function () { try { return document.body && document.body.innerText.indexOf(${JSON.stringify(needle)}) !== -1 } catch (err) { return false } })()`
+          `(function () { try { var norm = (${normalizeWs.toString()}); return !!document.body && norm(document.body.innerText).indexOf(${JSON.stringify(needle)}) !== -1 } catch (err) { return false } })()`
         ).then(found => found === true)
       )
     }
 
     if (mode === 'url') {
       const needle = String(action.url)
+      const decodedNeedle = needle.replace(/\+/g, ' ')
 
       return waitLoop(async () => {
         const state = await this.evalInPage<{ url: string }>(URL_SCRIPT)
 
-        return Boolean(state?.url && state.url.indexOf(needle) !== -1)
+        return Boolean(
+          state?.url &&
+            (state.url.indexOf(needle) !== -1 || decodeUrlForMatch(state.url).indexOf(decodedNeedle) !== -1)
+        )
       })
     }
 
@@ -596,13 +626,17 @@ export class BrowserHostInput {
    * `snapshot` печатает текст, компактный `-c` — нет. Компактный снимок
    * панели уже паритетен; full раньше только поднимал кап рефов.
    */
-  private async inventory(max?: number, full = false): Promise<Record<string, unknown> | undefined> {
+  private async inventory(max?: number, full = false, probe = false): Promise<Record<string, unknown> | undefined> {
     try {
       // Фаза 5.1 (§2.5): по умолчанию ответ — ДЕЛЬТА против прошлого снимка
       // (первый на вкладке — полный); full=true — полный снимок с текстом.
       const ax = await buildAxSnapshot(
         { send: (method, params) => this.deps.send(method, params) },
-        { max, ...(full ? { full: true } : { prev: this.deps.axBaseline?.() ?? null }) }
+        {
+          max,
+          ...(full ? { full: true } : probe ? {} : { prev: this.deps.axBaseline?.() ?? null }),
+          refs: this.deps.axRefs?.() ?? null
+        }
       )
 
       if (ax) {
@@ -612,7 +646,15 @@ export class BrowserHostInput {
         // агент обязан позвать Диму, а не штурмовать eval-ом/computer-use.
         const challenge = ax.challenge
 
-        this.deps.setAxBaseline?.(ax.baseline)
+        // Рывок 5.1.1: пробное чтение базу дельты не двигает. navigate
+        // читает страницу дважды ради свежести — прежде каждое чтение
+        // сдвигало базу, и модели уезжало второе: пустая дельта на
+        // устоявшейся странице (Заглавная Википедии, Ozon — 0 элементов).
+        if (!probe) {
+          this.deps.setAxBaseline?.(ax.baseline)
+        }
+
+        this.deps.setAxRefs?.(ax.refLedger)
 
         return {
           success: true,

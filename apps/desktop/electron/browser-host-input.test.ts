@@ -6,6 +6,7 @@
 import { expect, test } from 'vitest'
 
 import { BrowserHostInput, type CdpActAction, type CdpVerbDeps } from './browser-host-input'
+import { type AxRefLedger } from './browser-host-snapshot'
 
 interface Sent {
   method: string
@@ -1036,4 +1037,174 @@ test('insert-режим без посадки — честный failed с им�
 
   expect(out.verdict).toBe('failed')
   expect(String(out.error ?? '')).toContain('append')
+})
+
+// ── рывок 5.1.1: ledger рефов живёт на вкладке ─────────────────────────────
+
+test('elements: ledger рефов ходит через вкладку — цель держит номер, когда перед ней встают узлы', async () => {
+  let suggestions = 0
+  let refs: AxRefLedger | null = null
+  let baseline: Map<number, string> | null = null
+  const parks: Array<{ objectId?: string; index?: number }> = []
+
+  const verbs = new BrowserHostInput({
+    send: async (method, params = {}) => {
+      if (method === 'Accessibility.getFullAXTree') {
+        const nodes: Array<Record<string, unknown>> = [
+          { nodeId: 'r', role: { value: 'RootWebArea' }, childIds: ['q', 'sug', 'list'] },
+          { nodeId: 'q', parentId: 'r', backendDOMNodeId: 10, role: { value: 'searchbox' }, name: { value: 'Найти' } },
+          { nodeId: 'sug', parentId: 'r', role: { value: 'listbox' }, childIds: [] },
+          { nodeId: 'list', parentId: 'r', role: { value: 'generic' }, childIds: ['mikhail'] },
+          // цель ГЛУБЖЕ контейнера подсказок: в обходе подсказки встают перед ней
+          { nodeId: 'mikhail', parentId: 'list', backendDOMNodeId: 21, role: { value: 'button' }, name: { value: 'Открыть Михаила' } }
+        ]
+
+        for (let i = 1; i <= suggestions; i += 1) {
+          ;(nodes[2].childIds as string[]).push(`o${i}`)
+          nodes.push({ nodeId: `o${i}`, parentId: 'sug', backendDOMNodeId: 100 + i, role: { value: 'option' }, name: { value: `Подсказка ${i}` } })
+        }
+
+        return { nodes }
+      }
+
+      if (method === 'DOM.resolveNode') {
+        return { object: { objectId: `obj-${(params as { backendNodeId: number }).backendNodeId}` } }
+      }
+
+      if (method === 'Runtime.callFunctionOn') {
+        parks.push({
+          objectId: String((params as { objectId?: string }).objectId ?? ''),
+          index: (params as { arguments: Array<{ value: number }> }).arguments[0]?.value
+        })
+      }
+
+      if (method === 'Runtime.evaluate' && String(params.expression ?? '').includes('location.href')) {
+        return { result: { value: JSON.stringify({ title: 't', url: 'https://wiki.test/Толстой' }) } }
+      }
+
+      return {}
+    },
+    now: () => 0,
+    sleep: () => Promise.resolve(),
+    axBaseline: () => baseline,
+    setAxBaseline: next => {
+      baseline = next
+    },
+    axRefs: () => refs,
+    setAxRefs: next => {
+      refs = next
+    }
+  })
+
+  const first = (await verbs.runVerb({ kind: 'elements' } as CdpActAction)).result as Record<string, unknown>
+
+  expect(first.snapshot).toContain('button "Открыть Михаила" [ref=e2]')
+
+  // ввод раскрыл подсказки РАНЬШЕ цели; снимок-дельта цель не печатает (она не изменилась)
+  suggestions = 3
+  const second = (await verbs.runVerb({ kind: 'elements' } as CdpActAction)).result as Record<string, unknown>
+
+  expect(String(second.snapshot)).not.toContain('Открыть Михаила')
+  expect(second.delta_unchanged).toBe(2)
+  // но её реф тот же и в holder она на своём месте — клик по @e2 попадает в неё
+  expect(parks.filter(p => p.objectId === 'obj-21').map(p => p.index)).toEqual([1, 1])
+})
+
+// ── рывок 5.1.1: пробные чтения navigate ───────────────────────────────────
+
+test('elements: пробное чтение (probe) полно и не двигает базу дельты — рефы пишет', async () => {
+  let refs: AxRefLedger | null = null
+  let baseline: Map<number, string> | null = new Map([[77, 'button|Прежняя страница||']])
+  let baselineWrites = 0
+
+  const verbs = new BrowserHostInput({
+    send: async (method, params = {}) => {
+      if (method === 'Accessibility.getFullAXTree') {
+        return {
+          nodes: [
+            { nodeId: 'r', role: { value: 'RootWebArea' }, childIds: ['a'] },
+            { nodeId: 'a', parentId: 'r', backendDOMNodeId: 1, role: { value: 'button' }, name: { value: 'Найти' } }
+          ]
+        }
+      }
+
+      if (method === 'DOM.resolveNode') {
+        return { object: { objectId: 'obj' } }
+      }
+
+      if (method === 'Runtime.evaluate' && String(params.expression ?? '').includes('location.href')) {
+        return { result: { value: JSON.stringify({ title: 't', url: 'https://wiki.test/' }) } }
+      }
+
+      return {}
+    },
+    now: () => 0,
+    sleep: () => Promise.resolve(),
+    axBaseline: () => baseline,
+    setAxBaseline: next => {
+      baselineWrites += 1
+      baseline = next
+    },
+    axRefs: () => refs,
+    setAxRefs: next => {
+      refs = next
+    }
+  })
+
+  // navigate читает страницу ради свежести: чтение полное, база дельты не тронута
+  const probe = (await verbs.runVerb({ kind: 'elements', probe: true } as CdpActAction)).result as Record<string, unknown>
+
+  expect(probe.snapshot).toContain('button "Найти" [ref=e1]')
+  expect(probe.delta_unchanged).toBeUndefined()
+  expect(baselineWrites).toBe(0)
+  expect(refs?.byDomId.get(1)).toBe(1)
+
+  // рабочее чтение — то, что уходит модели последним, — базу ставит
+  await verbs.runVerb({ kind: 'elements' } as CdpActAction)
+
+  expect(baselineWrites).toBe(1)
+})
+
+// ── рывок 5.1.1: wait_for против живых URL и текста (приёмка Локи) ─────────
+
+test('wait_for url: кириллица совпадает с percent-encoded location.href', async () => {
+  const href =
+    'https://ru.wikipedia.org/wiki/%D0%A2%D0%BE%D0%BB%D1%81%D1%82%D0%BE%D0%B9,_%D0%92%D0%BB%D0%B0%D0%B4%D0%B8%D0%BC%D0%B8%D1%80_%D0%98%D0%BB%D1%8C%D0%B8%D1%87'
+  const { verbs } = makeWaitingInput({ 'location.href': { url: href, title: 'Толстой, Владимир Ильич' } })
+
+  // модель пишет человекочитаемо — 19:26:10 сессии Локи: таймаут при фактическом переходе
+  const readable = await verbs.runVerb({ kind: 'wait_for', url: 'Толстой,_Владимир_Ильич', timeout: 1000 } as CdpActAction)
+
+  expect(readable.verdict).toBe('done')
+
+  // encoded-форма из ответа тула работает как прежде
+  const encoded = await verbs.runVerb({ kind: 'wait_for', url: '%D0%92%D0%BB%D0%B0%D0%B4%D0%B8%D0%BC%D0%B8%D1%80', timeout: 1000 } as CdpActAction)
+
+  expect(encoded.verdict).toBe('done')
+})
+
+test('wait_for url: пробел и плюс в запросе — одно и то же', async () => {
+  const { verbs } = makeWaitingInput({
+    'location.href': { url: 'https://www.ozon.ru/search/?text=%D0%B1%D0%BB%D0%B8%D0%BD%D1%87%D0%B8%D0%BA%D0%B8+%D0%BC%D0%BE%D1%80%D0%BE%D0%B7%D0%BA%D0%BE', title: 'Ozon' }
+  })
+  const out = await verbs.runVerb({ kind: 'wait_for', url: 'text=блинчики морозко', timeout: 1000 } as CdpActAction)
+
+  expect(out.verdict).toBe('done')
+})
+
+test('wait_for text: неразрывные пробелы и перенос строки не мешают подстроке', async () => {
+  // Заглавная Википедии: «Добро пожаловать в<span>\xa0</span>Википедию» —
+  // в innerText это «в\u00a0Википедию»; 19:24:28 и 19:24:45 у Локи — таймаут.
+  // скрипт условия исполняется НАСТОЯЩИЙ — на фейковом document страницы
+  const body = { innerText: 'Добро пожаловать в\u00a0Википедию,\nсвободную   энциклопедию, которую\nможет редактировать каждый' }
+  const { verbs } = makeWaitingInput({
+    innerText: (expression: string) => new Function('document', `return ${expression}`)({ body })
+  })
+  const out = await verbs.runVerb({ kind: 'wait_for', text: 'Добро пожаловать в Википедию', timeout: 1000 } as CdpActAction)
+
+  expect(out.verdict).toBe('done')
+
+  const absent = await verbs.runVerb({ kind: 'wait_for', text: 'Добро пожаловать в Гikipedia', timeout: 1000 } as CdpActAction)
+
+  expect(absent.verdict).toBe('failed')
 })
