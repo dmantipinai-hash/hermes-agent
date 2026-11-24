@@ -1042,3 +1042,110 @@ test('фаза 5.0: nav ставит still_loading, networkAlmostIdle снима
 
   assertEq((again as unknown as { still_loading?: boolean }).still_loading, true)
 })
+
+// ── рывок 5.1.1: смена документа сбрасывает дельту и рефы ──────────────────
+
+test('рывок 5.1.1: после смены документа снимок полный и номера с начала', async () => {
+  const messageListeners: Array<(...args: unknown[]) => void> = []
+  const guest = fakeGuest(11, 7)
+  // страница A: две ссылки; страница B: другая ссылка под тем же backendDOMNodeId
+  let nodes: Array<Record<string, unknown>> = []
+
+  const pageA = () => {
+    nodes = [
+      { nodeId: 'r', role: { value: 'RootWebArea' }, childIds: ['a1', 'a2'] },
+      { nodeId: 'a1', parentId: 'r', backendDOMNodeId: 1, role: { value: 'link' }, name: { value: 'A один' } },
+      { nodeId: 'a2', parentId: 'r', backendDOMNodeId: 2, role: { value: 'link' }, name: { value: 'A два' } }
+    ]
+  }
+
+  guest.debugger = {
+    attach() {},
+    detach() {},
+    on(event, listener) {
+      if (event === 'message') {
+        messageListeners.push(listener)
+      }
+    },
+    sendCommand: async (method: string, params?: Record<string, unknown>) => {
+      if (method === 'Accessibility.getFullAXTree') {
+        return { nodes }
+      }
+
+      if (method === 'DOM.resolveNode') {
+        return { object: { objectId: 'obj' } }
+      }
+
+      return {}
+    }
+  }
+  const core = new BrowserHostCore(
+    makeDeps({ webContentsFromId: id => (id === 11 ? guest : undefined), deliverExecute: () => {} })
+  )
+  core.register({ tabId: 'url:browser', webContentsId: 11 }, 7)
+  pageA()
+
+  type Answer = Record<string, unknown>
+  const read = async (id: string) => (await core.act({ actionId: id, payload: { kind: 'elements' } })) as unknown as Answer
+
+  const first = await read('d1')
+  const second = await read('d2')
+
+  assertEq(String(first.snapshot).includes('link "A один" [ref=e1]'), true, 'первый снимок страницы A полный')
+  assertEq(second.delta_unchanged, 2, 'второй снимок той же страницы — дельта')
+
+  // переход на другой документ: те же backendDOMNodeId — другие узлы
+  guest.__fire('did-navigate', 'https://x.test/B')
+  nodes = [
+    { nodeId: 'r', role: { value: 'RootWebArea' }, childIds: ['b2'] },
+    { nodeId: 'b2', parentId: 'r', backendDOMNodeId: 2, role: { value: 'link' }, name: { value: 'B два' } }
+  ]
+
+  const after = await read('d3')
+
+  assertEq(String(after.snapshot).includes('link "B два" [ref=e1]'), true, 'номера нового документа начинаются с e1 — рефы прежней страницы не протекли')
+  assertEq(after.delta_unchanged, undefined, 'первый снимок нового документа полный, не дельта')
+})
+
+// ── рывок 5.1.1: back отвечает, куда приехали ──────────────────────────────
+
+test('рывок 5.1.1: back несёт url и title страницы, куда приехали', async () => {
+  let reads = 0
+  const guest = fakeGuest(11, 7)
+
+  guest.debugger = {
+    attach() {},
+    detach() {},
+    on() {},
+    sendCommand: async (method: string) => {
+      if (method !== 'Runtime.evaluate') {
+        return {}
+      }
+
+      // первое чтение — страница ещё там; дальше — уже приехали
+      reads += 1
+
+      return reads === 1
+        ? { result: { value: JSON.stringify({ url: 'https://shop.test/item', title: 'Item' }) } }
+        : { result: { value: JSON.stringify({ url: 'https://shop.test/', title: 'Shop' }) } }
+    }
+  }
+  const core = new BrowserHostCore(
+    makeDeps({ webContentsFromId: id => (id === 11 ? guest : undefined), deliverExecute: () => {} })
+  )
+  core.register({ tabId: 'url:browser', webContentsId: 11 }, 7)
+  guest.__fire('did-navigate', 'https://shop.test/item')
+
+  const pending = core.act({ actionId: 'nav1', payload: { kind: 'back' } })
+  // ленивый attach завершается до того, как рендерер вообще получит глагол
+  await tick()
+
+  // рендерер исполнил history.back() и ответил прежней формой — без адреса
+  core.actResult('nav1', { acted: 'back', note: 'Page is loading — call elements to see what is on it.', success: true })
+
+  const out = (await pending) as unknown as Record<string, unknown>
+
+  assertEq(out.verdict, 'done', 'back исполнен')
+  assertEq(out.url, 'https://shop.test/', 'ответ называет страницу, куда приехали')
+  assertEq(out.title, 'Shop', 'и её заголовок')
+})
