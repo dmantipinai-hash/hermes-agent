@@ -33,6 +33,10 @@ export interface CdpActAction {
   full?: boolean
   /** Глагол console: очистить буфер после чтения. */
   clear?: boolean
+  /** Глагол wait_for (§2.4): подстрока в location.href. */
+  url?: string
+  /** Глагол wait_for: бюджет ожидания, мс (кап 15 с по плану). */
+  timeout?: number
   /** Фаза 4.0: повтор уровня 1 после разрешения человека — модель спросила,
    *  человек согласился, действие уходит снова с подтверждением. */
   confirmed?: boolean
@@ -71,6 +75,10 @@ export interface CdpVerbDeps {
    *  attach). Глагол console читает, clear — чистит. */
   consoleLog?(): Array<{ type: string; text: string }>
   clearConsole?(): void
+  /** Фаза 5.0 (§2.4): timestamp последнего networkAlmostIdle и «грузится ли
+   *  сейчас» — wait_for(idle) ждёт именно этого события. */
+  networkIdleAt?(): number
+  pageLoading?(): boolean
 }
 
 /** JS `KeyboardEvent.key` → параметры CDP-клавиши. Enter сохраняет text '\r' —
@@ -269,6 +277,12 @@ export class BrowserHostInput {
       return this.runConsoleRead(action)
     }
 
+    // Фаза 5.0 (§2.4): SPA (Ozon, YouTube) грузятся 1–3 с после клика — без
+    // ожидания агент снимает пустое состояние и тратит ход на повтор.
+    if (kind === 'wait_for') {
+      return this.runWaitFor(action)
+    }
+
     if (kind === 'back' || kind === 'forward' || kind === 'reload') {
       // Навигационные глаголы хост исполняет на webContents напрямую.
       return { verdict: 'done', note: `navigation verbs are handled by the host webContents` }
@@ -381,6 +395,95 @@ export class BrowserHostInput {
     }
   }
 
+  /** Фаза 5.0 (§2.4): wait_for(text|ref|url|idle, timeout≤15 с). Поллинг
+   *  250 мс; таймаут — честный failed с тем, чего ждали. Инцидент Ozon
+   *  24.11: агент ждал догадками и снимал пустое состояние. */
+  private async runWaitFor(action: CdpActAction): Promise<CdpVerbOutcome> {
+    const cap = 15_000
+    const timeout = Math.max(250, Math.min(action.timeout ?? 8_000, cap))
+    const started = this.deps.now()
+    const deadline = started + timeout
+    const mode = action.to === 'idle' ? 'idle' : action.text ? 'text' : action.url ? 'url' : action.ref ? 'ref' : undefined
+
+    if (!mode) {
+      return {
+        verdict: 'failed',
+        error: 'wait_for needs one of: text, url, ref, or to:"idle" (plus optional timeout in ms, max 15000)'
+      }
+    }
+
+    const waitLoop = async (check: () => Promise<boolean>): Promise<CdpVerbOutcome> => {
+      while (this.deps.now() < deadline) {
+        if (await check()) {
+          const state = await this.evalInPage<{ title: string; url: string }>(URL_SCRIPT)
+
+          return {
+            verdict: 'done',
+            acted: `waited for ${mode}`,
+            result: { waited_ms: this.deps.now() - started, url: state?.url, title: state?.title }
+          }
+        }
+
+        await this.deps.sleep(250)
+      }
+
+      return {
+        verdict: 'failed',
+        error: `timed out after ${timeout} ms waiting for ${mode}${
+          mode === 'text' ? ` "${String(action.text)}"` : mode === 'url' ? ` "${String(action.url)}"` : ''
+        } — the page may still be loading; take a fresh inventory before retrying`
+      }
+    }
+
+    if (mode === 'idle') {
+      // Уже спокойно (навигаций не было / almostIdle приходил) — не виснем.
+      if (this.deps.pageLoading?.() === false) {
+        const state = await this.evalInPage<{ title: string; url: string }>(URL_SCRIPT)
+
+        return {
+          verdict: 'done',
+          acted: 'the page is already idle',
+          result: { waited_ms: 0, url: state?.url, title: state?.title }
+        }
+      }
+
+      return waitLoop(async () => this.deps.pageLoading?.() === false)
+    }
+
+    if (mode === 'text') {
+      const needle = String(action.text)
+
+      return waitLoop(() =>
+        this.evalInPage<boolean>(
+          `(function () { try { return document.body && document.body.innerText.indexOf(${JSON.stringify(needle)}) !== -1 } catch (err) { return false } })()`
+        ).then(found => found === true)
+      )
+    }
+
+    if (mode === 'url') {
+      const needle = String(action.url)
+
+      return waitLoop(async () => {
+        const state = await this.evalInPage<{ url: string }>(URL_SCRIPT)
+
+        return Boolean(state?.url && state.url.indexOf(needle) !== -1)
+      })
+    }
+
+    // ref: узел жив в держателе текущего снимка (между снимками он протухает)
+    const refNum = Number(String(action.ref).replace(/^@?e/, ''))
+
+    if (!Number.isInteger(refNum) || refNum < 1) {
+      return { verdict: 'failed', error: `bad ref ${String(action.ref)} — use one from the last inventory` }
+    }
+
+    return waitLoop(() =>
+      this.evalInPage<boolean>(
+        `(function () { var n = (window.__hermesActHolder || {}).nodes; var el = n && n[${refNum - 1}]; return !!(el && el.isConnected) })()`
+      ).then(alive => alive === true)
+    )
+  }
+
   /** Глагол console (сиблинг №2): отдать накопленный буфер консоли вкладки. */
   private runConsoleRead(action: CdpActAction): CdpVerbOutcome {
     if (!this.deps.consoleLog) {
@@ -424,6 +527,9 @@ export class BrowserHostInput {
       if (ax) {
         const state = await this.evalInPage<{ url: string; title: string }>(URL_SCRIPT)
         const unparked = ax.refNodes.length - ax.parked
+        // Фаза 5.0 (инцидент Ozon 24.11): челлендж человека в дереве —
+        // агент обязан позвать Диму, а не штурмовать eval-ом/computer-use.
+        const challenge = ax.challenge
 
         return {
           success: true,
@@ -435,8 +541,19 @@ export class BrowserHostInput {
           elements: ax.elements,
           url: state?.url,
           title: state?.title,
-          ...(unparked > 0
-            ? { note: `${unparked} ref(s) could not be parked — call elements again before using refs` }
+          ...(challenge ? { challenge: true } : {}),
+          ...(unparked > 0 || challenge
+            ? {
+                note:
+                  [
+                    unparked > 0 ? `${unparked} ref(s) could not be parked — call elements again before using refs` : undefined,
+                    challenge
+                      ? 'human-verification challenge detected: stop trying to interact with it — ask the user to confirm it by hand (reading keeps working while they hold the wheel); do NOT escalate to computer-use'
+                      : undefined
+                  ]
+                    .filter(Boolean)
+                    .join('; ')
+              }
             : {}),
           ...(ax.truncated > 0 ? { truncated: ax.truncated } : {})
         }

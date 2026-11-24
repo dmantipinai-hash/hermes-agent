@@ -2315,6 +2315,37 @@ BROWSER_TOOL_SCHEMAS = [
             "required": []
         }
     },
+    {
+        "name": "browser_wait_for",
+        "description": "Wait for a page condition instead of re-snapshotting in a loop. SPA sites keep loading 1-3s after a click; one call waits for the text to appear, the URL to settle, a ref from the last snapshot to come back, or the network to go idle. Cheaper and more reliable than polling browser_snapshot. Requires browser_navigate first.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "description": "Wait until this substring appears in the visible page text"
+                },
+                "url": {
+                    "type": "string",
+                    "description": "Wait until the page URL contains this substring (useful after redirects and form submits)"
+                },
+                "ref": {
+                    "type": "string",
+                    "description": "Wait until this ref from the last snapshot is live again (desktop pane)"
+                },
+                "idle": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Wait until the page stops loading (network almost-idle)"
+                },
+                "timeout": {
+                    "type": "integer",
+                    "description": "Budget in milliseconds, max 15000 (default 8000)"
+                }
+            },
+            "required": []
+        }
+    },
 ]
 
 
@@ -3959,6 +3990,81 @@ def browser_press(key: str, task_id: Optional[str] = None, pane_bridge: Optional
             "error": result.get("error", f"Failed to press {key}")
         }
         return json.dumps(_copy_fallback_warning(response, result), ensure_ascii=False)
+
+
+def browser_wait_for(
+    text: Optional[str] = None,
+    url: Optional[str] = None,
+    ref: Optional[str] = None,
+    idle: bool = False,
+    timeout: Optional[int] = None,
+    task_id: Optional[str] = None,
+    pane_bridge: Optional[Callable] = None,
+) -> str:
+    """
+    Wait for a page condition instead of polling with snapshots.
+
+    SPA sites (Ozon, YouTube) keep loading 1-3 s after a click; snapshotting
+    the empty state wastes turns. One call covers: text appearing on the page,
+    the URL settling, an element from the last snapshot coming back, or the
+    network going idle.
+
+    Args:
+        text: Wait until this substring appears in the visible page text.
+        url: Wait until location.href contains this substring.
+        ref: Wait until this ref from the last snapshot is live again.
+        idle: Wait until the page stops loading (network almost-idle).
+        timeout: Budget in ms, max 15000 (default 8000).
+        task_id: Task identifier for session isolation.
+        pane_bridge: Desktop-pane bridge (фаза 4.1).
+
+    Returns:
+        JSON string with waited_ms/url/title, or an honest timeout error.
+    """
+    from tools.browser_pane_backend import pane_selected, pane_verb
+
+    if pane_selected(task_id or "default", pane_bridge):
+        fields: Dict[str, Any] = {"timeout": timeout}
+        if idle:
+            fields["to"] = "idle"
+        if text is not None:
+            fields["text"] = text
+        if url is not None:
+            fields["url"] = url
+        if ref is not None:
+            if not ref.startswith("@"):
+                ref = f"@{ref}"
+            fields["ref"] = ref
+        return pane_verb("wait_for", pane_bridge, fields, {"waited": True})
+
+    # headless: CLI wait покрывает url/fn/idle; ref живёт только в снимке CLI
+    # отдельной сессии — честный отказ вместо тихого чужого ожидания.
+    effective_task_id = _last_session_key(task_id or "default")
+
+    if idle:
+        result = _run_browser_command(effective_task_id, "wait", ["--load", "networkidle"])
+    elif url is not None:
+        result = _run_browser_command(effective_task_id, "wait", ["--url", url])
+    elif text is not None:
+        expr = f"document.body && document.body.innerText.indexOf({json.dumps(text)}) !== -1"
+        result = _run_browser_command(effective_task_id, "wait", ["--fn", expr])
+    elif ref is not None:
+        return json.dumps({
+            "success": False,
+            "error": "wait by ref is supported in the desktop pane; in headless wait for text or url instead",
+        }, ensure_ascii=False)
+    else:
+        return json.dumps({
+            "success": False,
+            "error": "wait_for needs one of: text, url, ref, or idle=true",
+        }, ensure_ascii=False)
+
+    if result.get("success"):
+        return json.dumps({"success": True, "waited": True}, ensure_ascii=False)
+    return json.dumps({
+        "success": False,
+        "error": result.get("error", "timed out waiting for the condition"),
+    }, ensure_ascii=False)
 
 
 def _blocked_private_page_action(effective_task_id: str, action: str) -> Optional[str]:
@@ -5658,6 +5764,17 @@ registry.register(
     handler=lambda args, **kw: browser_vision(question=args.get("question", ""), annotate=args.get("annotate", False), task_id=kw.get("task_id"), pane_bridge=kw.get("pane_bridge")),
     check_fn=check_browser_vision_requirements,
     emoji="👁️",
+)
+registry.register(
+    name="browser_wait_for",
+    toolset="browser",
+    schema=_BROWSER_SCHEMA_MAP["browser_wait_for"],
+    handler=lambda args, **kw: browser_wait_for(
+        text=args.get("text"), url=args.get("url"), ref=args.get("ref"),
+        idle=args.get("idle", False), timeout=args.get("timeout"),
+        task_id=kw.get("task_id"), pane_bridge=kw.get("pane_bridge")),
+    check_fn=check_browser_requirements,
+    emoji="⏳",
 )
 registry.register(
     name="browser_console",

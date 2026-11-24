@@ -18,6 +18,9 @@ export type RelayPreviewActAction = Omit<PreviewActAction, 'kind'> & {
   confirmed: boolean
   full: boolean
   kind: string
+  /** Фаза 5.0: wait_for — подстрока URL и бюджет ожидания (мс). */
+  timeout?: number
+  url?: string
 }
 
 /** Поля, которые реле пускает в main; всё прочее из payload — нет. */
@@ -36,6 +39,8 @@ export function previewActActionFromPayload(payload: GatewayEventPayload | undef
     selector: p.selector,
     submit: p.submit,
     text: p.text,
-    to: p.to as RelayPreviewActAction['to']
+    timeout: p.timeout,
+    to: p.to as RelayPreviewActAction['to'],
+    url: p.url
   }
 }

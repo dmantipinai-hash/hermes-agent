@@ -38,7 +38,9 @@ test('контракт реле: verb-поля, confirmed, full/clear/text до�
     selector: '#q',
     submit: true,
     text: 'document.body.innerText.length',
-    to: 'bottom'
+    timeout: undefined,
+    to: 'bottom',
+    url: undefined
   })
 })
 

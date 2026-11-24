@@ -987,3 +987,58 @@ test('фаза 4.2: закрытие вкладки гасит таймер ав
 
   assertEq(core.getOwner('url:browser'), undefined, 'вкладка мертва — таймер не воскресил её')
 })
+
+// ── фаза 5.0: lifecycle → still_loading в ответах ──────────────────────────
+
+test('фаза 5.0: nav ставит still_loading, networkAlmostIdle снимает', async () => {
+  const messageListeners: Array<(...args: unknown[]) => void> = []
+  const guest = fakeGuest(11, 7)
+
+  guest.debugger = {
+    attach() {},
+    detach() {},
+    on(event, listener) {
+      if (event === 'message') {
+        messageListeners.push(listener)
+      }
+    },
+    sendCommand: (method: string) => {
+      // eval-глагол: отвечает значением; AX-снимок молчит (не нужен)
+      if (method === 'Accessibility.getFullAXTree') {
+        return Promise.resolve({ nodes: [] })
+      }
+
+      return Promise.resolve({})
+    }
+  }
+  const core = new BrowserHostCore(
+    makeDeps({ webContentsFromId: id => (id === 11 ? guest : undefined), deliverExecute: () => {} })
+  )
+  core.register({ tabId: 'url:browser', webContentsId: 11 }, 7)
+
+  const fire = (method: string, params: Record<string, unknown>) => {
+    for (const fn of messageListeners) {
+      fn({}, method, params)
+    }
+  }
+
+  // навигация → страница «грузится»
+  guest.__fire('did-navigate', 'https://shop.test/item')
+
+  const during = await core.act({ actionId: 'sl1', payload: { kind: 'eval', text: '1' } })
+
+  assertEq((during as unknown as { still_loading?: boolean }).still_loading, true, 'снимок/eval по едущему SPA несёт still_loading')
+
+  // lifecycle доехал — флаг снят
+  fire('Page.lifecycleEvent', { name: 'networkAlmostIdle' })
+
+  const after = await core.act({ actionId: 'sl2', payload: { kind: 'eval', text: '1' } })
+
+  assertEq((after as unknown as { still_loading?: boolean }).still_loading, undefined, 'almostIdle снял флаг')
+
+  // повторная навигация снова поднимает
+  guest.__fire('did-navigate', 'https://shop.test/cart')
+  const again = await core.act({ actionId: 'sl3', payload: { kind: 'eval', text: '1' } })
+
+  assertEq((again as unknown as { still_loading?: boolean }).still_loading, true)
+})

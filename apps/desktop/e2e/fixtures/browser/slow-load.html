@@ -1,0 +1,26 @@
+<!doctype html>
+<!-- Фикстура фазы 5.0 (§2.4): SPA-задержка — контент приезжает через 1.2 с
+     после загрузки. wait_for(text) обязан дождаться, не снимая пустое
+     состояние. Свидетель: window.__e2e.lateInstalled. -->
+<html>
+<head><meta charset="utf-8"><style>body { font: 14px system-ui; padding: 16px; }</style></head>
+<body>
+<h1>Медленный каталог</h1>
+<button id="go">Показать ещё</button>
+<div id="late-slot"></div>
+<script>
+  window.__e2e = { lateInstalled: false };
+  setTimeout(function () {
+    var p = document.createElement('p');
+    p.id = 'late';
+    p.textContent = 'Поздний контент: кефир Простоквашино 930 г';
+    document.getElementById('late-slot').appendChild(p);
+    var b = document.createElement('button');
+    b.id = 'late-btn';
+    b.textContent = 'В корзину';
+    document.getElementById('late-slot').appendChild(b);
+    window.__e2e.lateInstalled = true;
+  }, 1200);
+</script>
+</body>
+</html>

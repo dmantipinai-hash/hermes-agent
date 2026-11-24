@@ -242,6 +242,12 @@ def _adapt_snapshot_like(answer: Dict[str, Any]) -> Dict[str, Any]:
         "element_count": len(elements) if isinstance(elements, list) else 0,
     }
 
+    # Фаза 5.0: челлендж человека в снимке и недогруженность SPA едут
+    # моделью как есть — по ним она выбирает handoff/wait_for, не повтор.
+    for flag in ("challenge", "still_loading"):
+        if result.get(flag) or answer.get(flag):
+            response[flag] = True
+
     if result.get("note") or answer.get("note"):
         response["note"] = result.get("note") or answer.get("note")
     if result.get("truncated"):
@@ -264,13 +270,13 @@ def _adapt_action(answer: Dict[str, Any]) -> Dict[str, Any]:
         "verdict": verdict,
     }
 
-    for key in ("url", "title", "snapshot", "truncated", "element_count"):
+    for key in ("url", "title", "snapshot", "truncated", "element_count", "waited_ms", "still_loading", "challenge"):
         if answer.get(key) is not None:
             response[key] = answer[key]
 
     result = _snapshot_payload(answer)
 
-    for key in ("url", "title", "snapshot", "truncated", "note"):
+    for key in ("url", "title", "snapshot", "truncated", "note", "waited_ms", "still_loading", "challenge"):
         if result.get(key) is not None and key not in response:
             response[key] = result[key]
 
