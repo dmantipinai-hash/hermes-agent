@@ -66,6 +66,7 @@ type FixtureName =
   | 'spa-list'
   | 'slow-load'
   | 'challenge'
+  | 'caret'
 
 interface Cell {
   fixture: FixtureName
@@ -96,7 +97,8 @@ const ALL_FIXTURES: FixtureName[] = [
   'shadow',
   'spa-list',
   'slow-load',
-  'challenge'
+  'challenge',
+  'caret'
 ]
 const ALL_ZOOMS = [80, 90, 100, 125]
 const ALL_WIDTHS = [360, 500, 1100]
@@ -174,7 +176,9 @@ const MUST_PASS = new Set<string>([
   'spa-list@90%x500',
   // Фаза 5.0: wait_for текста на доехавшем SPA + челлендж-хэндофф (Ozon 24.11).
   'slow-load@90%x500',
-  'challenge@90%x500'
+  'challenge@90%x500',
+  // Фаза 5.1: caret/append одним ходом (отчёт Локи: вставка в середину = 7 ходов).
+  'caret@90%x500'
 ])
 
 /** Пуст после фазы 2: дрейф-класс закрыт CDP-координатами. Оставлен как
@@ -871,6 +875,51 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
         success: true,
         witnessOk: String(inv.snapshot ?? '').includes('button "Я не робот"'),
         detail: `snapHasVerify=${String(inv.snapshot ?? '').includes('Я не робот')}`
+      }
+    ]
+  },
+
+  // ── фаза 5.1: caret/append — вставка и дописывание одним ходом ────────────
+  async 'caret'({ act, wit }) {
+    const inv = await act({ kind: 'elements' })
+    const snap = String(inv.snapshot ?? '')
+    const refLine = /^[ \t]*- textbox [^\n]*\[ref=(e\d+)\]/m.exec(snap)
+
+    if (!refLine) {
+      return [
+        {
+          label: 'caret: the field carries a ref',
+          success: false,
+          witnessOk: false,
+          detail: `no textbox ref in snapshot: ${snap.slice(0, 160)}`
+        }
+      ]
+    }
+
+    // вставка в середину: AA BB + "XX" на позиции 3 → AA XXBB
+    const mid = await act({ kind: 'type', ref: `@${refLine[1]}`, text: 'XX', caret: 3 })
+    const afterMid = await wit<string>('window.__e2e.value')
+
+    // дописать в конец: AA XXBB + "!" → AA XXBB!
+    const app = await act({ kind: 'type', ref: `@${refLine[1]}`, text: '!', append: true })
+    const afterAppend = await wit<string>('window.__e2e.value')
+
+    return [
+      {
+        label: 'caret insert lands at the position in one call',
+        success: mid.verdict === 'done',
+        witnessOk: afterMid === 'AA XXBB',
+        detail: `verdict=${String(mid.verdict)} value=${JSON.stringify(afterMid)} err=${String(mid.error ?? '-')} diag=${JSON.stringify(
+          await wit<{ active: string; sel: number; val: string }>(
+            '(function () { var f = document.getElementById("field"); return { active: document.activeElement.id || document.activeElement.tagName, sel: f.selectionStart, val: f.value } })()'
+          )
+        )}`
+      },
+      {
+        label: 'append lands at the end in one call',
+        success: app.verdict === 'done',
+        witnessOk: afterAppend === 'AA XXBB!',
+        detail: `verdict=${String(app.verdict)} value=${JSON.stringify(afterAppend)}`
       }
     ]
   },

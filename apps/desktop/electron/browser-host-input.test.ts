@@ -919,3 +919,121 @@ test('elements: второй снимок — дельта (изменившее
   expect(whole.snapshot).toContain('button "Отзывы"')
   expect(whole.delta_unchanged).toBeUndefined()
 })
+
+// ── фаза 5.1: баг №5 (сверка по живому ДО failed) + append/caret ───────────
+
+/** Стенд runType: мок Runtime.evaluate по маркерам скриптов. */
+function makeTypingInput(behaviour: {
+  anywhereFound?: boolean
+  firstExact?: boolean
+  repaired?: { success: boolean }
+}) {
+  const sent: Sent[] = []
+  const verbs = new BrowserHostInput({
+    send: async (method, params = {}) => {
+      sent.push({ method, params: params as Record<string, unknown> })
+
+      if (method === 'Input.dispatchKeyEvent' || method === 'Input.insertText' || method === 'Input.dispatchMouseEvent') {
+        return {}
+      }
+
+      const expression = String(params.expression ?? '')
+
+      if (expression.includes('"kind":"locate"')) {
+        return {
+          result: {
+            value: JSON.stringify({
+              acted: 'looking at textbox "Search"',
+              point: { x: 10, y: 10 },
+              selector: '#search',
+              success: true,
+              typable: true,
+              url: 'http://test/'
+            })
+          }
+        }
+      }
+
+      if (expression.includes('wasFocused')) {
+        return { result: { value: JSON.stringify({ wasFocused: true, nowFocused: true }) } }
+      }
+
+      if (expression.includes('querySelectorAll')) {
+        return { result: { value: JSON.stringify({ found: behaviour.anywhereFound === true }) } }
+      }
+
+      if (expression.includes('setSelectionRange')) {
+        return { result: { value: JSON.stringify({ ok: true }) } }
+      }
+
+      if (expression.includes('el.value.length')) {
+        return { result: { value: 5 } }
+      }
+
+      if (expression.includes('isContentEditable')) {
+        return { result: { value: JSON.stringify({ exact: behaviour.firstExact !== false, value: 'x' }) } }
+      }
+
+      if (expression.includes('__hermesAct') || expression.includes('"kind":"type"')) {
+        return { result: { value: JSON.stringify(behaviour.repaired ?? { success: false }) } }
+      }
+
+      if (expression.includes('location.href')) {
+        return { result: { value: JSON.stringify({ url: 'http://test/', title: 't' }) } }
+      }
+
+      return {}
+    },
+    now: () => 0,
+    sleep: () => Promise.resolve()
+  })
+
+  return { sent, verbs }
+}
+
+test('баг №5: прицел протух, текст жив в пересозданном узле — done по живой сверке', async () => {
+  const { verbs } = makeTypingInput({ anywhereFound: true, firstExact: false })
+
+  const out = await verbs.runVerb({ kind: 'type', selector: '#search', text: 'Толстой 1828' } as CdpActAction)
+
+  expect(out.verdict).toBe('done')
+  expect(String(out.note ?? '')).toContain('verified against the live page')
+})
+
+test('баг №5: текста нигде нет и репар промахнул — честный failed', async () => {
+  const { verbs } = makeTypingInput({ anywhereFound: false, firstExact: false, repaired: { success: false } })
+
+  const out = await verbs.runVerb({ kind: 'type', selector: '#search', text: 'nope' } as CdpActAction)
+
+  expect(out.verdict).toBe('failed')
+  expect(String(out.error ?? '')).toContain('does not hold')
+})
+
+test('append: каретка в конец без selectAll, landed по endsWith', async () => {
+  const { sent, verbs } = makeTypingInput({ anywhereFound: false, firstExact: true })
+
+  const out = await verbs.runVerb({ kind: 'type', selector: '#search', text: '!', append: true } as CdpActAction)
+
+  expect(out.verdict).toBe('done')
+  const keyCommands = sent.filter(s => s.method === 'Input.dispatchKeyEvent' && s.params.commands)
+  // append не делает selectAll; каретка — eval-Selection в конец поля
+  expect(keyCommands).toEqual([])
+  expect(sent.some(s => String(s.params.expression ?? '').includes('setSelectionRange'))).toBe(true)
+})
+
+test('caret=3: вставка в позицию, landed по includes', async () => {
+  const { verbs } = makeTypingInput({ anywhereFound: false, firstExact: true })
+
+  const out = await verbs.runVerb({ kind: 'type', selector: '#search', text: 'b', caret: 3 } as CdpActAction)
+
+  expect(out.verdict).toBe('done')
+})
+
+test('insert-режим без посадки — честный failed с именем режима', async () => {
+  const { verbs } = makeTypingInput({ anywhereFound: false, firstExact: false })
+
+  const out = await verbs.runVerb({ kind: 'type', selector: '#search', text: 'x', append: true } as CdpActAction)
+
+  expect(out.verdict).toBe('failed')
+  expect(String(out.error ?? '')).toContain('append')
+})

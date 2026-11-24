@@ -37,6 +37,10 @@ export interface CdpActAction {
   url?: string
   /** Глагол wait_for: бюджет ожидания, мс (кап 15 с по плану). */
   timeout?: number
+  /** Фаза 5.1: browser_type append — дописать в конец БЕЗ очистки поля. */
+  append?: boolean
+  /** Фаза 5.1: browser_type caret — вставка в позицию N без очистки. */
+  caret?: number
   /** Фаза 4.0: повтор уровня 1 после разрешения человека — модель спросила,
    *  человек согласился, действие уходит снова с подтверждением. */
   confirmed?: boolean
@@ -203,17 +207,54 @@ const HIT_ON_TARGET_SCRIPT = `(function () {
   return JSON.stringify({ on: on, trusted: w.__hermesHit ? w.__hermesHit.trusted : undefined });
 })()`
 
-/** landedExact: значение ЦЕЛИ ровно равно ожидаемому тексту. */
-function landedExactScript(text: string): string {
+/** Режим сверки landed-значения: замена / дописать в конец / вставка. */
+export type LandedMode = 'exact' | 'endsWith' | 'includes'
+
+const landedCheck = (actual: string, text: string, mode: LandedMode): boolean =>
+  mode === 'exact' ? actual === text : mode === 'endsWith' ? actual.endsWith(text) : actual.includes(text)
+
+/** landed: значение ЦЕЛИ в заданном режиме (exact — полная замена,
+ *  endsWith — append, includes — вставка в середину). */
+function landedExactScript(text: string, mode: LandedMode = 'exact'): string {
   return `(function () {
   var h = (window.__hermesActHolder || {});
   var el = h.aimed;
+  var text = ${JSON.stringify(text)};
+  var mode = ${JSON.stringify(mode)};
+  function check(v) { return mode === 'exact' ? v === text : mode === 'endsWith' ? v.slice(-text.length) === text : v.indexOf(text) !== -1 }
   var exact = !el ? undefined :
-    typeof el.value === 'string' ? el.value === ${JSON.stringify(text)} :
-    el.isContentEditable ? String(el.textContent || '') === ${JSON.stringify(text)} : undefined;
+    typeof el.value === 'string' ? check(el.value) :
+    el.isContentEditable ? check(String(el.textContent || '')) : undefined;
   return JSON.stringify({ exact: exact, value: el && typeof el.value === 'string' ? el.value : undefined });
 })()`
 }
+
+/** Фаза 5.1 (баг №5, Wikipedia-кейс Локи 24.11): сверка по СВЕЖЕМУ
+ *  состоянию страницы ДО failed-вердикта. Виджет пересоздал поле — прицел
+ *  (и его селектор) протух, а текст ЖИВЁТ в новом узле. Ищем по всему
+ *  документу поле, чьё значение отвечает режиму; найдено = landed. */
+const LANDED_ANYWHERE_SCRIPT = `
+  (function () {
+  var text = TEXT_PLACEHOLDER;
+  var mode = MODE_PLACEHOLDER;
+  function check(v) { return mode === 'exact' ? v === text : mode === 'endsWith' ? v.slice(-text.length) === text : v.indexOf(text) !== -1 }
+  function scan(root) {
+    var els = root.querySelectorAll('input, textarea, [contenteditable=""], [contenteditable="true"]');
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      var v = typeof el.value === 'string' ? el.value : String(el.textContent || '');
+      if (v && check(v)) { return true }
+      if (el.shadowRoot && scan(el.shadowRoot)) { return true }
+    }
+    return false;
+  }
+  return JSON.stringify({ found: scan(document) });
+})()`
+
+function landedAnywhereScript(text: string, mode: LandedMode): string {
+  return LANDED_ANYWHERE_SCRIPT.replace('TEXT_PLACEHOLDER', JSON.stringify(text)).replace('MODE_PLACEHOLDER', JSON.stringify(mode))
+}
+
 
 const FOCUS_SCRIPT = `(function () {
   var h = (window.__hermesActHolder || {});
@@ -228,6 +269,40 @@ const HOVER_HELD_SCRIPT = `(function () {
   var el = h.aimed;
   return JSON.stringify({ held: el && el.matches ? el.matches(':hover') : undefined });
 })()`
+
+/** Фаза 5.1: установка каретки для append/caret — живой Selection поля
+ *  (input/textarea — setSelectionRange; contenteditable — Range по первому
+ *  текстовому узлу); вставка посимвольными keyDown идёт у этой каретки. */
+const SET_CARET_SCRIPT = `
+  (function () {
+  var h = (window.__hermesActHolder || {});
+  var el = h.aimed;
+  var pos = POS_PLACEHOLDER;
+  if (!el) { return JSON.stringify({ ok: false }) }
+  if (typeof el.value === 'string') {
+    try { el.setSelectionRange(pos, pos); return JSON.stringify({ ok: true }) } catch (err) {}
+    return JSON.stringify({ ok: false });
+  }
+  try {
+    var walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null);
+    var node = walker.nextNode();
+    var sel = window.getSelection();
+    var range = document.createRange();
+    if (!node) { range.setStart(el, 0); range.setEnd(el, 0) }
+    else {
+      var len = (node.textContent || '').length;
+      range.setStart(node, Math.min(pos, len));
+      range.setEnd(node, Math.min(pos, len));
+    }
+    sel.removeAllRanges();
+    sel.addRange(range);
+    return JSON.stringify({ ok: true });
+  } catch (err) { return JSON.stringify({ ok: false }) }
+})()`
+
+function setCaretScript(pos: number): string {
+  return SET_CARET_SCRIPT.replace('POS_PLACEHOLDER', String(Math.max(0, Math.floor(pos))))
+}
 
 const URL_SCRIPT = `(function () { return JSON.stringify({ url: location.href, title: document.title }) })()`
 
@@ -896,6 +971,11 @@ export class BrowserHostInput {
 
     const target = String(located.acted ?? '').replace(/^looking at /, '')
     const notes: string[] = []
+    // Фаза 5.1: режим сверки — полная замена (умолчание), append (дописать
+    // в конец) или caret (вставка в позицию). Режим решает и подготовку
+    // поля: замена — selectAll, вставка — установка каретки.
+    const landedMode: LandedMode = action.append === true ? 'endsWith' : action.caret !== undefined ? 'includes' : 'exact'
+    const insertMode = landedMode !== 'exact'
 
     await this.glideTo(located.point)
     await this.cdpClick(located.point)
@@ -917,16 +997,43 @@ export class BrowserHostInput {
       notes.push('focus assisted by script')
     }
 
-    // Select-all командой редактирования (спайк 14.10: хорды не работают
-    // ни через sendInputEvent, ни через CDP-модификаторы; команда — да).
-    await this.deps.send('Input.dispatchKeyEvent', { type: 'keyDown', commands: ['selectAll'] })
-    await this.deps.send('Input.dispatchKeyEvent', { type: 'keyUp' })
-    await this.deps.sleep(KEY_MS)
+    if (insertMode) {
+      // Фаза 5.1: каретка — скриптом по selection (живой Selection поля),
+      // вставка — ПОСИМВОЛЬНЫМИ keyDown с text (путь, которым работает
+      // browser_press в панели; Input.insertText без предшествующего
+      // selectAll-контекста в webview вставку не открывает — живой прогон).
+      const caretPos =
+        action.caret !== undefined
+          ? action.caret
+          : await this.evalInPage<number>(
+              `(function () { var el = (window.__hermesActHolder || {}).aimed; return typeof el.value === 'string' ? el.value.length : String(el.textContent || '').length })()`
+            ).then(len => Number(len ?? 0))
+      const caretSet = await this.evalInPage<{ ok: boolean }>(setCaretScript(Number(caretPos) || 0))
 
-    await this.deps.send('Input.insertText', { text })
+      if (caretSet && !caretSet.ok) {
+        return { verdict: 'failed', acted: `typed into ${target}`, error: 'could not place the caret in that field' }
+      }
+    } else {
+      // Select-all командой редактирования (спайк 14.10: хорды не работают
+      // ни через sendInputEvent, ни через CDP-модификаторы; команда — да).
+      await this.deps.send('Input.dispatchKeyEvent', { type: 'keyDown', commands: ['selectAll'] })
+      await this.deps.send('Input.dispatchKeyEvent', { type: 'keyUp' })
+      await this.deps.sleep(KEY_MS)
+    }
+
+    if (insertMode) {
+      // Посимвольно keyDown+text — как browser_press, который в панели
+      // вставляет надёжно; каждый символ вставляется у живой каретки.
+      for (const ch of text) {
+        await this.cdpKey(ch)
+      }
+    } else {
+      await this.deps.send('Input.insertText', { text })
+    }
+
     await this.deps.sleep(100)
 
-    let landed = await this.evalInPage<{ exact?: boolean; value?: string }>(landedExactScript(text))
+    let landed = await this.evalInPage<{ exact?: boolean; value?: string }>(landedExactScript(text, landedMode))
 
     if (landed?.exact === false) {
       // Страница могла ПЕРЕСОЗДАТЬ поле между вводом и чтением (поисковые
@@ -943,7 +1050,7 @@ export class BrowserHostInput {
       const reLocated = reselector ? await this.locate({ kind: 'locate', selector: reselector }) : undefined
 
       if (reLocated?.success) {
-        const reLanded = await this.evalInPage<{ exact?: boolean; value?: string }>(landedExactScript(text))
+        const reLanded = await this.evalInPage<{ exact?: boolean; value?: string }>(landedExactScript(text, landedMode))
 
         if (reLanded?.exact !== false) {
           landed = reLanded
@@ -954,21 +1061,49 @@ export class BrowserHostInput {
         }
       }
 
+      // Баг №5 (Wikipedia-кейс Локи 24.11): прицел и его селектор протухли,
+      // а текст ЖИВ — виджет пересоздал поле. Сверка по СВЕЖЕМУ состоянию
+      // страницы ДО failed: любое поле с нашим текстом = посадка удалась.
       if (landed?.exact === false) {
+        const anywhere = await this.evalInPage<{ found: boolean }>(landedAnywhereScript(text, landedMode))
+
+        if (anywhere?.found === true) {
+          landed = { exact: true, value: landed.value }
+          notes.push('the page rebuilt the field; the text holds in the recreated node (verified against the live page)')
+        }
+      }
+
+      if (landed?.exact === false && !insertMode) {
         // Полу-посадка (вставка у каретки и т.п.) — замена in-page, как в
         // раундах 10–11 у legacy-пути: контракт type = замена.
         const repaired = await this.engineAct({ kind: 'type', ref: action.ref, selector: reselector, text })
 
-        if (!repaired?.success) {
-          return {
-            verdict: 'failed',
-            acted: `typed into ${target}`,
-            error: `the keystrokes landed but the field does not hold exactly the text (got ${JSON.stringify(landed.value ?? '')})`,
-            result: repaired
-          }
-        }
+        if (repaired?.success) {
+          notes.push('text landed at the caret; replaced through the in-page engine')
+        } else {
+          // Последняя сверка перед failed: репар по протухшему рефу/селектору
+          // мог промахнуть в пересозданный узел.
+          const lastCall = await this.evalInPage<{ found: boolean }>(landedAnywhereScript(text, landedMode))
 
-        notes.push('text landed at the caret; replaced through the in-page engine')
+          if (lastCall?.found !== true) {
+            return {
+              verdict: 'failed',
+              acted: `typed into ${target}`,
+              error: `the keystrokes landed but the field does not hold the text in ${landedMode} mode (got ${JSON.stringify(landed.value ?? '')})`,
+              result: repaired
+            }
+          }
+
+          notes.push('the page rebuilt the field; verified against the live page after the in-page repair')
+        }
+      }
+
+      if (landed?.exact === false && insertMode) {
+        return {
+          verdict: 'failed',
+          acted: `typed into ${target}`,
+          error: `the text did not land in ${action.append === true ? 'append' : 'caret'} mode (got ${JSON.stringify(landed.value ?? '')})`
+        }
       }
     }
 

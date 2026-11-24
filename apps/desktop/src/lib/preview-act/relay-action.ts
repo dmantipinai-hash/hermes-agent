@@ -21,6 +21,9 @@ export type RelayPreviewActAction = Omit<PreviewActAction, 'kind'> & {
   /** Фаза 5.0: wait_for — подстрока URL и бюджет ожидания (мс). */
   timeout?: number
   url?: string
+  /** Фаза 5.1: browser_type append (дописать в конец) / caret (позиция). */
+  append?: boolean
+  caret?: number
 }
 
 /** Поля, которые реле пускает в main; всё прочее из payload — нет. */
@@ -29,6 +32,8 @@ export function previewActActionFromPayload(payload: GatewayEventPayload | undef
 
   return {
     amount: p.amount,
+    append: p.append === true,
+    caret: typeof p.caret === 'number' ? p.caret : undefined,
     clear: p.clear === true,
     confirmed: p.confirmed === true,
     full: p.full === true,
