@@ -28,6 +28,8 @@ test('контракт реле: verb-поля, confirmed, full/clear/text до�
 
   expect(action).toEqual({
     amount: 500,
+    append: false,
+    caret: undefined,
     clear: true,
     confirmed: true,
     full: true,

@@ -2221,6 +2221,15 @@ BROWSER_TOOL_SCHEMAS = [
                 "confirmed": {
                     "type": "boolean",
                     "description": "Desktop pane mode: resend with confirmed=true after the user approved this level-1 action; it executes and will not ask again for this site."
+                },
+                "append": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Append to the current value instead of replacing it (desktop pane; headless does a full replace)"
+                },
+                "caret": {
+                    "type": "integer",
+                    "description": "Insert at this position (0 = start) without clearing the field — one call instead of arrow-key walks (desktop pane)"
                 }
             },
             "required": ["ref", "text"]
@@ -3767,7 +3776,7 @@ def browser_click(ref: str, task_id: Optional[str] = None, pane_bridge: Optional
         return json.dumps(_copy_fallback_warning(response, result), ensure_ascii=False)
 
 
-def browser_type(ref: str, text: str, task_id: Optional[str] = None, pane_bridge: Optional[Callable] = None, confirmed: Optional[bool] = None) -> str:
+def browser_type(ref: str, text: str, task_id: Optional[str] = None, pane_bridge: Optional[Callable] = None, confirmed: Optional[bool] = None, append: bool = False, caret: Optional[int] = None) -> str:
     """
     Type text into an input field.
 
@@ -3793,10 +3802,15 @@ def browser_type(ref: str, text: str, task_id: Optional[str] = None, pane_bridge
             ref = f"@{ref}"
         # В панель текст уходит как есть (ввод уже за полов 4.0); в ответ —
         # редактированный для отображения, как у CLI-пути.
+        fields: Dict[str, Any] = {"ref": ref, "text": text, "confirmed": confirmed}
+        if append:
+            fields["append"] = True
+        if caret is not None:
+            fields["caret"] = int(caret)
         return pane_verb(
             "type",
             pane_bridge,
-            {"ref": ref, "text": text, "confirmed": confirmed},
+            fields,
             {"typed": display_text, "element": ref},
         )
 
@@ -5720,7 +5734,7 @@ registry.register(
     name="browser_type",
     toolset="browser",
     schema=_BROWSER_SCHEMA_MAP["browser_type"],
-    handler=lambda args, **kw: browser_type(ref=args.get("ref", ""), text=args.get("text", ""), task_id=kw.get("task_id"), pane_bridge=kw.get("pane_bridge"), confirmed=args.get("confirmed")),
+    handler=lambda args, **kw: browser_type(ref=args.get("ref", ""), text=args.get("text", ""), task_id=kw.get("task_id"), pane_bridge=kw.get("pane_bridge"), confirmed=args.get("confirmed"), append=args.get("append", False), caret=args.get("caret")),
     check_fn=check_browser_requirements,
     emoji="⌨️",
 )
