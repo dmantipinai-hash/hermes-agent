@@ -759,14 +759,44 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
     if (nextRef) {
       const click = await act({ kind: 'click', ref: `@${nextRef[1]}` })
       const page = await wit<number>('window.__e2e.page')
-      const after = await act({ kind: 'elements' })
-      const afterSnap = String(after.snapshot ?? '')
+      // Фаза 5.1: обычный elements — ДЕЛЬТА против клик-ответа (почти всё
+      // unchanged); полная картина страницы — full=true.
+      const afterFull = String((await act({ kind: 'elements', full: true })).snapshot ?? '')
 
       out.push({
         label: 'SPA pagination: click by ref switches the client-rendered page',
         success: Boolean(click.success),
-        witnessOk: page === 2 && afterSnap.includes('heading "DeltaForce"') && !afterSnap.includes('heading "TraderAI"'),
-        detail: `page=${page} click=${JSON.stringify(click).slice(0, 120)} freshHasDelta=${afterSnap.includes('DeltaForce')} freshHasTrader=${afterSnap.includes('TraderAI')}`
+        witnessOk: page === 2 && afterFull.includes('heading "DeltaForce"') && !afterFull.includes('heading "TraderAI"'),
+        detail: `page=${page} fullHasDelta=${afterFull.includes('DeltaForce')} fullHasTrader=${afterFull.includes('TraderAI')}`
+      })
+
+      // Фаза 5.1 (§2.5): клик-ответ — ДЕЛЬТА: новые карточки видны, старые
+      // ушли в gone-список, неизменные скрыты счётчиком. Прежний полный
+      // снимок Ozon-карточки весил ~64 КБ на каждый ход.
+      const clickResult = click as { delta_unchanged?: number; gone?: Array<{ name?: string }>; snapshot?: string }
+      const deltaSnap = String(clickResult.snapshot ?? '')
+      const goneNames = (clickResult.gone ?? []).map(g => String(g.name ?? ''))
+
+      out.push({
+        label: 'click answer is a delta: new cards in, old cards gone, unchanged counted',
+        success: true,
+        witnessOk:
+          deltaSnap.includes('DeltaForce') &&
+          goneNames.some(n => n.includes('TraderAI')) &&
+          (clickResult.delta_unchanged ?? -1) >= 0,
+        detail: `delta_unchanged=${String(clickResult.delta_unchanged)} gone=${JSON.stringify(clickResult.gone ?? []).slice(0, 120)} snapLen=${deltaSnap.length}`
+      })
+
+      // Дельта против только что снятого full: ничего не изменилось —
+      // следующая ДЕЛЬТА почти пуста (только счётчик unchanged).
+      const quiet = await act({ kind: 'elements' })
+      const quietResult = quiet as { delta_unchanged?: number; snapshot?: string }
+
+      out.push({
+        label: 'idle page delta is near-empty (unchanged counter only)',
+        success: true,
+        witnessOk: (quietResult.delta_unchanged ?? -1) > 0 && !String(quietResult.snapshot ?? '').includes('DeltaForce'),
+        detail: `delta_unchanged=${String(quietResult.delta_unchanged)} snapLen=${String(quietResult.snapshot ?? '').length}`
       })
     }
 

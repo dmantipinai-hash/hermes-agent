@@ -79,6 +79,10 @@ export interface CdpVerbDeps {
    *  сейчас» — wait_for(idle) ждёт именно этого события. */
   networkIdleAt?(): number
   pageLoading?(): boolean
+  /** Фаза 5.1 (§2.5): baseline прошлого снимка на вкладке (null → первый
+   *  снимок полный) и запись нового. */
+  axBaseline?(): Map<number, string> | null
+  setAxBaseline?(baseline: Map<number, string>): void
 }
 
 /** JS `KeyboardEvent.key` → параметры CDP-клавиши. Enter сохраняет text '\r' —
@@ -519,9 +523,11 @@ export class BrowserHostInput {
    */
   private async inventory(max?: number, full = false): Promise<Record<string, unknown> | undefined> {
     try {
+      // Фаза 5.1 (§2.5): по умолчанию ответ — ДЕЛЬТА против прошлого снимка
+      // (первый на вкладке — полный); full=true — полный снимок с текстом.
       const ax = await buildAxSnapshot(
         { send: (method, params) => this.deps.send(method, params) },
-        { max, ...(full ? { full: true } : {}) }
+        { max, ...(full ? { full: true } : { prev: this.deps.axBaseline?.() ?? null }) }
       )
 
       if (ax) {
@@ -530,6 +536,8 @@ export class BrowserHostInput {
         // Фаза 5.0 (инцидент Ozon 24.11): челлендж человека в дереве —
         // агент обязан позвать Диму, а не штурмовать eval-ом/computer-use.
         const challenge = ax.challenge
+
+        this.deps.setAxBaseline?.(ax.baseline)
 
         return {
           success: true,
@@ -542,6 +550,7 @@ export class BrowserHostInput {
           url: state?.url,
           title: state?.title,
           ...(challenge ? { challenge: true } : {}),
+          ...(ax.delta ? { delta_unchanged: ax.delta.unchanged, gone: ax.delta.gone.slice(0, 10) } : {}),
           ...(unparked > 0 || challenge
             ? {
                 note:
