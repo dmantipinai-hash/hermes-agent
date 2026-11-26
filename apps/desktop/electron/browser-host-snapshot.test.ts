@@ -751,3 +751,240 @@ test('buildAxSnapshot: ledger принимается обратно и едет 
   expect(parks.filter(p => p.objectId === 'obj-21').map(p => p.index)).toEqual([1, 1])
   expect(second?.refLedger.byDomId.get(101)).toBe(4)
 })
+
+// ── рывок 5.2, часть 2 (А): кликабельные узлы без роли ─────────────────────
+// Живой зонд Ozon 26.11: строка адреса — div с cursor:pointer и своим
+// click-слушателем, в AX — generic БЕЗ имени и свойств; календарь Ozon
+// Travel — 72 ячейки-дни и 13 вкладок месяцев, все generic + курс-рука.
+// Кандидатов на страницу даёт ценз DOM (clickableCensus), планировщик лишь
+// принимает карту «узел AX → подпись».
+
+const OZON_HEADER: AxNode[] = [
+  { nodeId: 'root', role: { value: 'RootWebArea' }, childIds: ['banner'] },
+  { nodeId: 'banner', parentId: 'root', backendDOMNodeId: 10, role: { value: 'banner' }, childIds: ['addr', 'cart'] },
+  { nodeId: 'addr', parentId: 'banner', backendDOMNodeId: 336, role: { value: 'generic' }, childIds: ['addrText'] },
+  { nodeId: 'addrText', parentId: 'addr', backendDOMNodeId: 18, role: { value: 'StaticText' }, name: { value: 'Москва, ул. Ленина' } },
+  { nodeId: 'cart', parentId: 'banner', backendDOMNodeId: 339, role: { value: 'link' }, name: { value: 'Корзина' } }
+]
+
+/** Календарь Ozon Travel: N ячеек-дней, каждая generic с текстом-потомком. */
+const calendarPage = (days: number): AxNode[] => {
+  const tree: AxNode[] = [{ nodeId: 'root', role: { value: 'RootWebArea' }, childIds: [] }]
+
+  for (let day = 1; day <= days; day += 1) {
+    tree[0].childIds!.push(`day${day}`)
+    tree.push({ nodeId: `day${day}`, parentId: 'root', backendDOMNodeId: 1000 + day, role: { value: 'generic' }, childIds: [`t${day}`] })
+    tree.push({ nodeId: `t${day}`, parentId: `day${day}`, backendDOMNodeId: 2000 + day, role: { value: 'StaticText' }, name: { value: String(day) } })
+  }
+
+  return tree
+}
+
+const DAYS_CLICKABLE = (days: number): Map<number, string> =>
+  new Map(Array.from({ length: days }, (_, i) => [1001 + i, String(i + 1)]))
+
+/** Baseline дельты для спокойного календаря (fingerprint'ы как у драйвера). */
+const calendarBaseline = (days: number): Map<number, string> =>
+  new Map(
+    calendarPage(days)
+      .filter(node => typeof node.backendDOMNodeId === 'number')
+      .map(node => [
+        node.backendDOMNodeId as number,
+        node.role?.value === 'generic' ? 'generic|||' : `StaticText|${String(node.name?.value ?? '')}||`
+      ])
+  )
+
+test('clickable: строка адреса Ozon — generic получает реф и подпись; без ценза снимок как прежде', () => {
+  // как прежде: узел без роли не адресуется — его текст в компакт не печатается
+  const blind = planAxSnapshot(OZON_HEADER)
+
+  expect(blind.snapshot).toBe(['- banner', '  - link "Корзина" [ref=e1]'].join('\n'))
+
+  const plan = planAxSnapshot(OZON_HEADER, 120, { clickable: new Map([[336, 'Москва, ул. Ленина']]) })
+
+  expect(plan.snapshot).toBe(['- banner', '  - generic "Москва, ул. Ленина" [ref=e1]', '  - link "Корзина" [ref=e2]'].join('\n'))
+  expect(plan.elements).toEqual([
+    { label: 'Москва, ул. Ленина', ref: '@e1', role: 'generic' },
+    { label: 'Корзина', ref: '@e2', role: 'link' }
+  ])
+  // парковка та же, что у кнопок: узел ляжет в holder.nodes[0]
+  expect(plan.refNodes).toEqual([
+    { backendDOMNodeId: 336, index: 0 },
+    { backendDOMNodeId: 339, index: 1 }
+  ])
+})
+
+test('clickable: у узла с собственным именем AX подпись ценза его не подменяет', () => {
+  // ячейка LayoutTable несёт имя «28» — его и печатаем
+  const tree: AxNode[] = [
+    { nodeId: 'root', role: { value: 'RootWebArea' }, childIds: ['cell'] },
+    { nodeId: 'cell', parentId: 'root', backendDOMNodeId: 77, role: { value: 'LayoutTableCell' }, name: { value: '28' } }
+  ]
+
+  const plan = planAxSnapshot(tree, 120, { clickable: new Map([[77, '28 ноября, суббота']]) })
+
+  expect(plan.snapshot).toBe('- LayoutTableCell "28" [ref=e1]')
+})
+
+test('clickable: бюджет — на спокойном первом снимке промо-рефов не больше 24; полный снимок бюджета не знает', () => {
+  const calm = planAxSnapshot(calendarPage(30), 120, { clickable: DAYS_CLICKABLE(30) })
+
+  expect(calm.refNodes).toHaveLength(24)
+  expect(calm.truncated).toBe(6)
+  // хвост честен: лимит поднимает full=true
+  expect(calm.snapshot).toContain('+6 more; full=true raises the ref limit')
+
+  const full = planAxSnapshot(calendarPage(30), 1000, { clickable: DAYS_CLICKABLE(30), full: true })
+
+  expect(full.refNodes).toHaveLength(30)
+  expect(full.truncated).toBe(0)
+})
+
+test('clickable: только что открывшийся календарь адресуется целиком — изменившееся идёт без бюджета', () => {
+  // на странице уже был снимок (в базе кнопка «Поиск»): 30 новых ячеек — дельта
+  const opened = planAxSnapshot(calendarPage(30), 120, { clickable: DAYS_CLICKABLE(30), prev: new Map([[999, 'button|Поиск||']]) })
+
+  expect(opened.refNodes).toHaveLength(30)
+  expect(opened.snapshot).toContain('- generic "27" [ref=e27]')
+})
+
+test('clickable: выданный промо-реф жив, пока жив узел — бюджет не снимает его на следующем снимке', () => {
+  const opened = planAxSnapshot(calendarPage(30), 120, { clickable: DAYS_CLICKABLE(30), prev: new Map([[999, 'button|Поиск||']]) })
+  const quiet = planAxSnapshot(calendarPage(30), 120, { clickable: DAYS_CLICKABLE(30), prev: calendarBaseline(30), refs: opened.refLedger })
+
+  expect(quiet.refNodes).toHaveLength(30)
+  // номер тот же: узел 27-го дня стоит на своём индексе
+  expect(opened.refNodes.find(n => n.backendDOMNodeId === 1027)?.index).toBe(quiet.refNodes.find(n => n.backendDOMNodeId === 1027)?.index)
+  // и в спокойной дельте он не перепечатан
+  expect(quiet.snapshot).not.toContain('[ref=e27]')
+})
+
+test('clickable: настоящая роль, текст и ignored-узлы промоушен не удваивают и не поднимают', () => {
+  const tree: AxNode[] = [
+    { nodeId: 'root', role: { value: 'RootWebArea' }, childIds: ['btn', 'txt', 'hidden', 'real'] },
+    { nodeId: 'btn', parentId: 'root', backendDOMNodeId: 1, role: { value: 'button' }, name: { value: 'В корзину' } },
+    { nodeId: 'txt', parentId: 'root', backendDOMNodeId: 2, role: { value: 'StaticText' }, name: { value: 'просто текст' } },
+    { nodeId: 'hidden', parentId: 'root', backendDOMNodeId: 3, role: { value: 'generic' }, ignored: true, name: { value: 'спрятан' } },
+    { nodeId: 'real', parentId: 'root', backendDOMNodeId: 4, role: { value: 'generic' } }
+  ]
+  const clickable = new Map([
+    [1, 'кнопка'],
+    [2, 'текст'],
+    [3, 'спрятан'],
+    [4, 'Настоящий кандидат']
+  ])
+
+  const plan = planAxSnapshot(tree, 120, { clickable })
+
+  expect(plan.snapshot).toBe(['- button "В корзину" [ref=e1]', '- generic "Настоящий кандидат" [ref=e2]'].join('\n'))
+  expect(plan.truncated).toBe(0)
+})
+
+test('clickable: full-снимок не печатает текст-дубль подписи промо-узла', () => {
+  const plan = planAxSnapshot(OZON_HEADER, 1000, { clickable: new Map([[336, 'Москва, ул. Ленина']]), full: true })
+
+  expect(plan.snapshot).toContain('- generic "Москва, ул. Ленина" [ref=e1]')
+  expect(plan.snapshot).not.toContain('StaticText "Москва, ул. Ленина"')
+})
+
+// ── драйвер: ценз DOM → сверка с AX → промо-узел парковится как остальные ──
+
+interface CensusPage {
+  cands: Array<{ d: number; tag: string; label: string }>
+  total: number
+}
+
+function censusDeps(page: CensusPage, opts: { docNodes?: number[]; described?: Record<number, { backendNodeId: number; nodeName: string }>; censusFails?: boolean } = {}) {
+  const calls: Array<{ method: string; params?: Record<string, unknown> }> = []
+  const docNodes = opts.docNodes ?? Array.from({ length: page.total }, (_, i) => 100 + i)
+  const described: Record<number, { backendNodeId: number; nodeName: string }> = opts.described ?? {
+    101: { backendNodeId: 336, nodeName: 'DIV' }
+  }
+
+  const send: AxSnapshotDeps['send'] = async (method, params = {}) => {
+    calls.push({ method, params })
+
+    if (method === 'Accessibility.getFullAXTree') {
+      return { nodes: OZON_HEADER }
+    }
+
+    if (method === 'Runtime.evaluate' && String(params.expression ?? '').includes('querySelectorAll')) {
+      if (opts.censusFails) {
+        throw new Error('context destroyed')
+      }
+
+      return { result: { value: JSON.stringify(page) } }
+    }
+
+    if (method === 'DOM.getDocument') {
+      return { root: { nodeId: 1 } }
+    }
+
+    if (method === 'DOM.querySelectorAll') {
+      return { nodeIds: docNodes }
+    }
+
+    if (method === 'DOM.describeNode') {
+      return { node: described[Number((params as { nodeId: number }).nodeId)] }
+    }
+
+    if (method === 'DOM.resolveNode') {
+      return { object: { objectId: `obj-${(params as { backendNodeId: number }).backendNodeId}` } }
+    }
+
+    return {}
+  }
+
+  return { deps: { send } as AxSnapshotDeps, calls }
+}
+
+test('buildAxSnapshot: кликабельный generic из ценза получает реф, подпись и парковку', async () => {
+  const { deps, calls } = censusDeps({ total: 3, cands: [{ d: 1, tag: 'DIV', label: 'Москва, ул. Ленина' }] })
+
+  const out = await buildAxSnapshot(deps)
+
+  expect(out?.snapshot).toContain('- generic "Москва, ул. Ленина" [ref=e1]')
+  expect(out?.refNodes).toEqual([
+    { backendDOMNodeId: 336, index: 0 },
+    { backendDOMNodeId: 339, index: 1 }
+  ])
+  // сверка шла по индексу ценза → nodeId 101 → backendNodeId узла
+  expect(calls.find(c => c.method === 'DOM.describeNode')?.params).toEqual({ nodeId: 101 })
+  expect(calls.filter(c => c.method === 'DOM.resolveNode').map(c => c.params?.backendNodeId)).toEqual([336, 339])
+  expect(out?.parked).toBe(2)
+})
+
+test('buildAxSnapshot: DOM сдвинулся между цензом и сверкой — промоушен честно пропускается', async () => {
+  // ценз видел 3 элемента, DOM.querySelectorAll — уже 2: индексам верить нельзя
+  const { deps, calls } = censusDeps({ total: 3, cands: [{ d: 1, tag: 'DIV', label: 'Адрес' }] }, { docNodes: [100, 101] })
+
+  const out = await buildAxSnapshot(deps)
+
+  expect(out?.snapshot).toBe(['- banner', '  - link "Корзина" [ref=e1]'].join('\n'))
+  expect(calls.some(c => c.method === 'DOM.describeNode')).toBe(false)
+})
+
+test('buildAxSnapshot: тег на индексе не совпал — кандидат пропущен, снимок цел', async () => {
+  const { deps } = censusDeps({ total: 3, cands: [{ d: 1, tag: 'DIV', label: 'Адрес' }] }, { described: { 101: { backendNodeId: 336, nodeName: 'SPAN' } } })
+
+  const out = await buildAxSnapshot(deps)
+
+  expect(out?.snapshot).not.toContain('ref=e2')
+  expect(out?.refNodes).toEqual([{ backendDOMNodeId: 339, index: 0 }])
+})
+
+test('buildAxSnapshot: ценз упал (навигация, чужой мир) — снимок строится как прежде', async () => {
+  const { deps } = censusDeps({ total: 3, cands: [{ d: 1, tag: 'DIV', label: 'Адрес' }] }, { censusFails: true })
+
+  const out = await buildAxSnapshot(deps)
+
+  expect(out?.snapshot).toBe(['- banner', '  - link "Корзина" [ref=e1]'].join('\n'))
+})
+
+test('buildAxSnapshot: кандидатов нет — лишних раунд-трипов DOM-домен не получает', async () => {
+  const { deps, calls } = censusDeps({ total: 3, cands: [] })
+
+  await buildAxSnapshot(deps)
+
+  expect(calls.some(c => c.method === 'DOM.getDocument' || c.method === 'DOM.querySelectorAll' || c.method === 'DOM.describeNode')).toBe(false)
+})
