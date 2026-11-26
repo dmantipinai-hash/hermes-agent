@@ -75,6 +75,11 @@ function makeDeps(overrides: Partial<BrowserHostDeps> = {}): BrowserHostDeps {
     now: () => Date.now(),
     setTimeout: (fn, ms) => setTimeout(fn, ms),
     clearTimeout: handle => clearTimeout(handle as Parameters<typeof clearTimeout>[0]),
+    // Рывок 5.2, часть 2 (Б): окна settle по умолчанию — четверть секунды и
+    // больше; стенду хватит коротких, тесты окна задают свои.
+    settleQuietMs: 15,
+    settleMinMs: 15,
+    settleMaxMs: 600,
     ...overrides
   }
 }
@@ -1355,4 +1360,230 @@ test('фаза 5.2: back отвечает непустым title — загол�
 
   assertEq(out.url, 'https://ru.wikipedia.org/wiki/Вторая_мировая_война')
   assertEq(out.title, 'Вторая мировая война — Википедия', 'приёмка Локи 26.11: title в back-ответе был пустым')
+})
+
+// ── рывок 5.2, часть 2 (Б): ответ действия дожидается реакции страницы ─────
+// Приёмки Локи 26.11 (прогоны 3–4): модалка Ozon приходит через 1–2 с ПОСЛЕ
+// ответа клика — дельта её не видела, агент решал «клик не сработал» и уходил
+// в разведку. Живой зонд: реакция на клик — сетевая цепочка API → дозагрузка
+// → DOM. Отвечаем, когда страница затихла, а не через фиксированные 80 мс.
+
+/** Стенд: страница с кнопкой и «поздней» модалкой; сеть и мутации — руками.
+ *  Реакция страницы начинается с момента РЕАЛЬНОГО клика (released()), а не
+ *  вызова act: до клика — ленивый attach и подъезд указателя. */
+function settleHarness(opts: { quietMs: number; maxMs: number; minMs?: number }): {
+  core: BrowserHostCore
+  fire(method: string, params: Record<string, unknown>): void
+  openModal(): void
+  mutate(): void
+  at(method: string, nth?: number): number
+  count(method: string): number
+  released(): Promise<void>
+  /** Момент mouseReleased — клик реально ушёл в гостя (0 — ещё не ушёл). */
+  releasedAt(): number
+} {
+  const messageListeners: Array<(...args: unknown[]) => void> = []
+  const guest = fakeGuest(11, 7)
+  const calls: Array<{ method: string; at: number; params?: Record<string, unknown> }> = []
+  let modalOpen = false
+  let mutations = 0
+
+  guest.debugger = {
+    attach() {},
+    detach() {},
+    on(event, listener) {
+      if (event === 'message') {
+        messageListeners.push(listener)
+      }
+    },
+    sendCommand: async (method: string, params?: Record<string, unknown>) => {
+      calls.push({ method, at: Date.now(), params })
+
+      if (method === 'Accessibility.getFullAXTree') {
+        return {
+          nodes: [
+            { nodeId: 'r', role: { value: 'RootWebArea' }, childIds: modalOpen ? ['b', 'm'] : ['b'] },
+            { nodeId: 'b', parentId: 'r', backendDOMNodeId: 1, role: { value: 'button' }, name: { value: 'В корзину' } },
+            ...(modalOpen ? [{ nodeId: 'm', parentId: 'r', backendDOMNodeId: 2, role: { value: 'button' }, name: { value: 'Выбрать адрес' } }] : [])
+          ]
+        }
+      }
+
+      if (method === 'DOM.resolveNode') {
+        return { object: { objectId: 'obj' } }
+      }
+
+      if (method === 'Runtime.evaluate') {
+        const expression = String(params?.expression ?? '')
+
+        if (expression.includes('"kind":"locate"')) {
+          return { result: { value: JSON.stringify({ acted: 'looking at button "В корзину"', point: { x: 10, y: 10 }, success: true, url: 'https://shop.test/' }) } }
+        }
+
+        if (expression.includes('__hermesHitEl')) {
+          return { result: { value: JSON.stringify({ on: true, trusted: true }) } }
+        }
+
+        if (expression.includes('querySelectorAll')) {
+          return { result: { value: JSON.stringify({ total: 0, cands: [] }) } }
+        }
+
+        if (expression.includes('__hermesMut')) {
+          return { result: { value: mutations } }
+        }
+
+        if (expression.includes('location.href')) {
+          return { result: { value: JSON.stringify({ url: 'https://shop.test/', title: 'Shop' }) } }
+        }
+
+        return { result: { value: true } }
+      }
+
+      return {}
+    }
+  }
+  const core = new BrowserHostCore(
+    makeDeps({
+      webContentsFromId: id => (id === 11 ? guest : undefined),
+      deliverExecute: () => {},
+      settleQuietMs: opts.quietMs,
+      settleMinMs: opts.minMs ?? 0,
+      settleMaxMs: opts.maxMs
+    })
+  )
+  core.register({ tabId: 'url:browser', webContentsId: 11 }, 7)
+
+  const releasedAt = (): number =>
+    calls.find(c => c.method === 'Input.dispatchMouseEvent' && c.params?.type === 'mouseReleased')?.at ?? 0
+
+  return {
+    core,
+    fire(method, params) {
+      for (const fn of messageListeners) {
+        fn({}, method, params)
+      }
+    },
+    openModal: () => {
+      modalOpen = true
+    },
+    mutate: () => {
+      mutations += 1
+    },
+    at: (method, nth = 0) => calls.filter(c => c.method === method)[nth]?.at ?? 0,
+    count: method => calls.filter(c => c.method === method).length,
+    releasedAt,
+    released: async () => {
+      while (!releasedAt()) {
+        await wait(5)
+      }
+    }
+  }
+}
+
+const CLICK_CART = { kind: 'click', ref: '@e1', confirmed: true }
+
+test('рывок 5.2-2: ответ клика дожидается сетевой реакции — поздняя модалка в дельте самого клика', async () => {
+  const h = settleHarness({ quietMs: 40, maxMs: 3000 })
+
+  const pending = h.core.act({ actionId: 'c1', payload: CLICK_CART })
+
+  // клик реально ушёл; страница сразу пошла за модалкой в API — и вставила её через ~350 мс
+  await h.released()
+  await wait(10)
+  h.fire('Network.requestWillBeSent', { requestId: 'r1', type: 'Fetch', request: { url: 'https://shop.test/api/modal' } })
+  await wait(350)
+  h.openModal()
+  h.fire('Network.loadingFinished', { requestId: 'r1' })
+
+  const out = (await pending) as unknown as { verdict: string; snapshot: string; note?: string }
+
+  assertEq(out.verdict, 'done', 'клик исполнен')
+  assertEq(String(out.snapshot).includes('button "Выбрать адрес" [ref=e2]'), true, 'модалка, пришедшая спустя 350 мс, — в ответе клика')
+  assertOk(h.at('Accessibility.getFullAXTree') - h.releasedAt() >= 350, 'инвентарь снят после реакции, а не через 80 мс')
+  assertEq(out.note?.includes('still reacting') ?? false, false, 'страница утихла — предупреждения нет')
+})
+
+test('рывок 5.2-2: спокойная страница отвечает по окну тишины, без лишнего ожидания', async () => {
+  const h = settleHarness({ quietMs: 40, maxMs: 3000 })
+
+  const started = Date.now()
+  const out = (await h.core.act({ actionId: 'c2', payload: CLICK_CART })) as unknown as { verdict: string; note?: string }
+
+  assertEq(out.verdict, 'done')
+  assertOk(h.at('Accessibility.getFullAXTree') - h.releasedAt() >= 35, 'инвентарь — не раньше окна тишины')
+  assertOk(Date.now() - started < 1500, 'и не по потолку: мёртвый клик не стоит 2,5 с')
+  assertEq(out.note, undefined)
+})
+
+test('рывок 5.2-2: страница не утихает — ответ по потолку с честным предупреждением', async () => {
+  const h = settleHarness({ quietMs: 40, maxMs: 260 })
+
+  // каждое чтение счётчика видит новую мутацию: анимация дёргает DOM без пауз
+  const pending = h.core.act({ actionId: 'c3', payload: CLICK_CART })
+  const started = Date.now()
+
+  for (let i = 0; i < 20; i += 1) {
+    await wait(20)
+    h.mutate()
+  }
+
+  const out = (await pending) as unknown as { verdict: string; note?: string }
+
+  assertEq(out.verdict, 'done')
+  assertOk(Date.now() - started >= 240, 'ждали до потолка')
+  assertEq(String(out.note ?? '').includes('still reacting'), true, `note предупреждает: ${String(out.note)}`)
+})
+
+test('рывок 5.2-2: long-poll, начавшийся до действия, и картинки тишину не нарушают', async () => {
+  const h = settleHarness({ quietMs: 40, maxMs: 1500 })
+
+  h.fire('Network.requestWillBeSent', { requestId: 'poll', type: 'Fetch', request: { url: 'https://shop.test/longpoll' } })
+
+  const pending = h.core.act({ actionId: 'c4', payload: CLICK_CART })
+  const started = Date.now()
+
+  await h.released()
+  await wait(10)
+  h.fire('Network.requestWillBeSent', { requestId: 'img', type: 'Image', request: { url: 'https://shop.test/lazy.png' } })
+
+  const out = (await pending) as unknown as { verdict: string; note?: string }
+
+  assertEq(out.verdict, 'done')
+  assertOk(Date.now() - started < 600, 'ни long-poll, ни ленивая картинка не держат ответ')
+  assertEq(out.note, undefined)
+})
+
+test('рывок 5.2-2: реакция только по DOM — мутация после клика тоже отодвигает инвентарь', async () => {
+  // окно тишины 200 мс: мутация на 100-й мс после клика — внутри окна, но
+  // позже прежних фиксированных 80 мс (старый движок снял бы дельту впустую)
+  const h = settleHarness({ quietMs: 200, maxMs: 3000 })
+
+  const pending = h.core.act({ actionId: 'c5', payload: CLICK_CART })
+
+  await h.released()
+  await wait(100)
+  h.openModal()
+  h.mutate()
+
+  const out = (await pending) as unknown as { verdict: string; snapshot: string }
+
+  assertEq(String(out.snapshot).includes('button "Выбрать адрес" [ref=e2]'), true, 'модалка без сети — тоже в ответе клика')
+})
+
+test('рывок 5.2-2: мёртвый клик отвечает не раньше минимального окна — реакция по таймеру тоже видна', async () => {
+  // окно тишины короткое (40 мс), минимальное окно — 300: страница тиха сразу,
+  // но окно по таймеру на 250-й мс обязано попасть в ответ клика
+  const h = settleHarness({ quietMs: 40, minMs: 300, maxMs: 3000 })
+
+  const pending = h.core.act({ actionId: 'c6', payload: CLICK_CART })
+
+  await h.released()
+  await wait(250)
+  h.openModal()
+  h.mutate()
+
+  const out = (await pending) as unknown as { verdict: string; snapshot: string }
+
+  assertEq(String(out.snapshot).includes('button "Выбрать адрес" [ref=e2]'), true, 'окно, вставленное по таймеру на 250-й мс, — в ответе клика')
+  assertOk(h.at('Accessibility.getFullAXTree') - h.releasedAt() >= 300, 'инвентарь не раньше минимального окна')
 })

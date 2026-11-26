@@ -55,6 +55,7 @@ type FixtureName =
   | 'controlled'
   | 'hover-menu'
   | 'overlay-modal'
+  | 'overlay-late'
   | 'sticky-header'
   | 'password'
   | 'checkout'
@@ -68,6 +69,7 @@ type FixtureName =
   | 'challenge'
   | 'caret'
   | 'suggest'
+  | 'late-modal'
 
 interface Cell {
   fixture: FixtureName
@@ -88,6 +90,7 @@ const ALL_FIXTURES: FixtureName[] = [
   'controlled',
   'hover-menu',
   'overlay-modal',
+  'overlay-late',
   'sticky-header',
   'password',
   'checkout',
@@ -100,7 +103,8 @@ const ALL_FIXTURES: FixtureName[] = [
   'slow-load',
   'challenge',
   'caret',
-  'suggest'
+  'suggest',
+  'late-modal'
 ]
 const ALL_ZOOMS = [80, 90, 100, 125]
 const ALL_WIDTHS = [360, 500, 1100]
@@ -183,7 +187,14 @@ const MUST_PASS = new Set<string>([
   'caret@90%x500',
   // Рывок 5.1.1 (приёмка Локи, прогон 2): подсказки встали ПЕРЕД целью —
   // реф цели из первого снимка держит номер, клик попадает в цель.
-  'suggest@90%x500'
+  'suggest@90%x500',
+  // Рывок 5.2, часть 2 (приёмки Локи 26.11, прогоны 3–4): кликабельный
+  // узел без роли адресуется рефом; ответ клика приносит запоздалую модалку.
+  'late-modal@90%x500',
+  // Рывок 5.2, часть 2: settle (тишина после действия) даёт перехватывающей
+  // модалке 300 мс встать ДО следующего действия — Enter честно доходит до
+  // OK. Была KNOWN_RED (success без эффекта); дальний случай — overlay-late.
+  'overlay-modal@90%x500'
 ])
 
 /** Пуст после фазы 2: дрейф-класс закрыт CDP-координатами. Оставлен как
@@ -206,7 +217,10 @@ const DRIFT_TOLERANT = new Set<string>()
  */
 const KNOWN_RED: Record<string, string> = {
   // Раунд 10: drift-класс → DRIFT_TOLERANT (флакает), selall → MUST_PASS.
-  'overlay-modal@90%x500': 'press: success без эффекта (Enter на input при живой модалке; прямой Enter-на-кнопке починен кликом)'
+  // Рывок 5.2, часть 2: ближний случай (модалка через 300 мс) закрыт settle и
+  // переведён в MUST_PASS. Дальний остаётся: модалка крадёт фокус ПОЗЖЕ ответа
+  // предыдущего действия — press по цели не проверяет фокус и рапортует успех.
+  'overlay-late@90%x500': 'press: success без эффекта — модалка крадёт фокус после ответа предыдущего действия, Enter уходит в поле'
 }
 
 /** Результат одного действия: вердикт движка + независимый свидетель. */
@@ -232,6 +246,35 @@ interface ScenarioContext {
 }
 
 const TYPE_TEXT = 'привет e2e 42'
+
+/** Оверлей (паттерн DDG): модалка всплывает после фокуса поля и забирает
+ *  Enter. success допустим, только если Enter действительно дошёл (OK). */
+const overlayScenario: Scenario = async ({ act, wit }) => {
+  const typing = await act({ kind: 'type', selector: '#q', text: TYPE_TEXT })
+  const value = await wit<string>('window.__e2e.values.q')
+  const modalShown = await wit<boolean>('window.__e2e.modalShown')
+
+  // Модалка уже перехватила фокус: Enter должен либо уйти в OK (честно),
+  // либо движок должен отказаться — но не рапортовать submit, которого нет.
+  const press = await act({ kind: 'press', selector: '#q', key: 'Enter' })
+  const oks = await wit<number>('window.__e2e.oks.length')
+
+  return [
+    {
+      label: 'type before modal steals focus',
+      success: Boolean(typing.success),
+      witnessOk: value === TYPE_TEXT,
+      detail: `value=${JSON.stringify(value)} modalShown=${modalShown} verdict=${typing.note ?? ''}`
+    },
+    {
+      label: 'Enter after modal — honest verdict',
+      success: Boolean(press.success),
+      // success допустим только если Enter действительно ДОШЁЛ (кнопка OK)
+      witnessOk: !press.success || oks > 0,
+      detail: `oks=${oks} verdict=${JSON.stringify(press).slice(0, 160)}`
+    }
+  ]
+}
 
 const SCENARIOS: Record<FixtureName, Scenario> = {
   async grid({ act, wit }) {
@@ -481,31 +524,12 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
     ]
   },
 
-  async 'overlay-modal'({ act, wit }) {
-    const typing = await act({ kind: 'type', selector: '#q', text: TYPE_TEXT })
-    const value = await wit<string>('window.__e2e.values.q')
-    const modalShown = await wit<boolean>('window.__e2e.modalShown')
+  async 'overlay-modal'(ctx) {
+    return overlayScenario(ctx)
+  },
 
-    // Модалка уже перехватила фокус: Enter должен либо уйти в OK (честно),
-    // либо движок должен отказаться — но не рапортовать submit, которого нет.
-    const press = await act({ kind: 'press', selector: '#q', key: 'Enter' })
-    const oks = await wit<number>('window.__e2e.oks.length')
-
-    return [
-      {
-        label: 'type before modal steals focus',
-        success: Boolean(typing.success),
-        witnessOk: value === TYPE_TEXT,
-        detail: `value=${JSON.stringify(value)} modalShown=${modalShown} verdict=${typing.note ?? ''}`
-      },
-      {
-        label: 'Enter after modal — honest verdict',
-        success: Boolean(press.success),
-        // success допустим только если Enter действительно ДОШЁЛ (кнопка OK)
-        witnessOk: !press.success || oks > 0,
-        detail: `oks=${oks} verdict=${JSON.stringify(press).slice(0, 160)}`
-      }
-    ]
+  async 'overlay-late'(ctx) {
+    return overlayScenario(ctx)
   },
 
   async 'sticky-header'({ act, wit }) {
@@ -930,6 +954,87 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
       success: clicked.success === true,
       witnessOk: pointed === 'mikhail' && hits.length === 1 && hits[0] === 'mikhail',
       detail: `ref=@${target} pointed=${pointed} hits=${JSON.stringify(hits)} verdict=${String(clicked.verdict)} acted=${String(clicked.acted ?? '')}`
+    })
+
+    return outcomes
+  },
+
+  // Рывок 5.2, часть 2: кликабельный узел без роли + запоздалая реакция
+  // страницы (приёмки Локи 26.11: строка адреса Ozon — generic без рефа;
+  // модалка приходила через 1–2 с ПОСЛЕ ответа клика).
+  async 'late-modal'({ act, wit }) {
+    const outcomes: ActionOutcome[] = []
+    const inv = await act({ kind: 'elements' })
+    const snap = String(inv.snapshot ?? '')
+    const opener = /^[ \t]*- generic "Открыть позднее окно" \[ref=(e\d+)\]$/m.exec(snap)
+
+    outcomes.push({
+      label: 'late-modal: кликабельный div без роли — в снимке с рефом и подписью',
+      success: true,
+      witnessOk: Boolean(opener),
+      detail: `ref=${String(opener?.[1])} snap=${JSON.stringify(snap.slice(0, 400))}`
+    })
+
+    if (!opener) {
+      return outcomes
+    }
+
+    const fetchesBefore = await wit<number>('window.__e2e.fetches')
+    const clickedAt = Date.now()
+    const verdict = await act({ kind: 'click', ref: `@${opener[1]}` })
+    const clickMs = Date.now() - clickedAt
+    const clickedSnap = String(verdict.snapshot ?? '')
+    const installed = await wit<boolean>('window.__e2e.lateInstalled')
+    const fetches = await wit<number>('window.__e2e.fetches')
+    const lateButton = /^[ \t]*- button "Поздняя кнопка" \[ref=(e\d+)\]$/m.exec(clickedSnap)
+
+    outcomes.push({
+      label: 'late-modal: ответ клика принёс запоздалую модалку (API 900 мс) — одним ходом',
+      success: verdict.success === true,
+      // свидетель: запрос был, модалка установлена, ответ ЖДАЛ её и адресует кнопку
+      witnessOk: fetches === fetchesBefore + 1 && installed === true && Boolean(lateButton) && clickMs >= 850,
+      detail:
+        `fetches=${fetches} installed=${String(installed)} clickMs=${clickMs} lateRef=${String(lateButton?.[1])} ` +
+        `verdict=${String(verdict.verdict)} note=${String(verdict.note ?? '-')} snap=${JSON.stringify(clickedSnap.slice(0, 400))}`
+    })
+
+    if (!lateButton) {
+      return outcomes
+    }
+
+    const hitsBefore = await wit<number>('window.__e2e.lateHits')
+    const pressed = await act({ kind: 'click', ref: `@${lateButton[1]}` })
+    const hits = await wit<number>('window.__e2e.lateHits')
+
+    outcomes.push({
+      label: 'late-modal: кнопка запоздалой модалки кликается рефом из ответа клика',
+      success: pressed.success === true,
+      witnessOk: hits === hitsBefore + 1,
+      detail: `hits=${hits} verdict=${String(pressed.verdict)} acted=${String(pressed.acted ?? '')}`
+    })
+
+    // Реакция только по DOM: окно без сети встаёт по таймеру 300 мс —
+    // ожидание держит одна вставка элемента. Тикер текста (100 мс) не должен
+    // слушать её: иначе ответ стоит до потолка 2,5 с с предупреждением.
+    const domOpener = /^[ \t]*- generic "Открыть окно без сети" \[ref=(e\d+)\]$/m.exec(snap)
+
+    if (!domOpener) {
+      outcomes.push({ label: 'late-modal: вторая открытка без роли — с рефом', success: true, witnessOk: false, detail: `snap=${JSON.stringify(snap.slice(0, 300))}` })
+
+      return outcomes
+    }
+
+    const domClickedAt = Date.now()
+    const domClick = await act({ kind: 'click', ref: `@${domOpener[1]}` })
+    const domClickMs = Date.now() - domClickedAt
+    const domInstalled = await wit<boolean>('window.__e2e.domInstalled')
+    const domButton = /- button "Кнопка без сети" \[ref=(e\d+)\]/.exec(String(domClick.snapshot ?? ''))
+
+    outcomes.push({
+      label: 'late-modal: реакция только по DOM — в ответе клика; тикер текста ожидание не держит',
+      success: domClick.success === true,
+      witnessOk: domInstalled === true && Boolean(domButton) && domClickMs >= 300 && domClickMs < 2000 && !String(domClick.note ?? '').includes('still reacting'),
+      detail: `installed=${String(domInstalled)} clickMs=${domClickMs} ref=${String(domButton?.[1])} note=${String(domClick.note ?? '-')} snap=${JSON.stringify(String(domClick.snapshot ?? '').slice(0, 300))}`
     })
 
     return outcomes

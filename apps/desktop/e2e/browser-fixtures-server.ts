@@ -25,6 +25,20 @@ export interface BrowserFixturesServer {
 
 export function startBrowserFixtures(): Promise<BrowserFixturesServer> {
   const server = http.createServer((req, res) => {
+    // Рывок 5.2, часть 2: медленный API для late-modal — реакция страницы
+    // приходит через `ms` после запроса (модалка Ozon: API → дозагрузка → DOM).
+    if ((req.url ?? '').startsWith('/api/slow')) {
+      const asked = Number(new URL(req.url ?? '', 'http://127.0.0.1').searchParams.get('ms') ?? 500)
+      const ms = Math.min(Number.isFinite(asked) && asked > 0 ? asked : 500, 3000)
+
+      setTimeout(() => {
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+        res.end(JSON.stringify({ title: 'Выберите адрес', ms }))
+      }, ms)
+
+      return
+    }
+
     const file = (req.url ?? '/').split('?')[0].replace(/^\//, '') || 'grid.html'
     const fsPath = path.join(FIXTURES_DIR, path.normalize(file))
 

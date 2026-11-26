@@ -16,17 +16,27 @@ interface Sent {
 function makeInput(
   page: Record<string, unknown>,
   cdp: Record<string, unknown> = {},
-  deps: { confirmGate?: CdpVerbDeps['confirmGate']; dialogOpen?: CdpVerbDeps['dialogOpen'] } = {}
+  deps: {
+    confirmGate?: CdpVerbDeps['confirmGate']
+    dialogOpen?: CdpVerbDeps['dialogOpen']
+    /** Рывок 5.2, часть 2 (Б): settle ядра, часы и крючок отправки — для
+     *  тестов порядка «ввод → ожидание → инвентарь». */
+    waitForSettle?: CdpVerbDeps['waitForSettle']
+    now?: () => number
+    onSend?: (sent: Sent[]) => void
+  } = {}
 ) {
   const sent: Sent[] = []
 
   const verbs = new BrowserHostInput({
     confirmGate: deps.confirmGate,
     dialogOpen: deps.dialogOpen,
+    waitForSettle: deps.waitForSettle,
     // send: CDP-команды; Runtime.evaluate отвечает состоянием «страницы»,
     // прочие методы — по карте cdp (фаза 3: AX-снимок и парковка).
     send: async (method, params = {}) => {
       sent.push({ method, params: params as Record<string, unknown> })
+      deps.onSend?.(sent)
 
       if (method in cdp) {
         const answer = cdp[method]
@@ -52,7 +62,7 @@ function makeInput(
 
       return {}
     },
-    now: () => 0,
+    now: deps.now ?? (() => 0),
     sleep: () => Promise.resolve()
   })
 
@@ -1248,4 +1258,70 @@ test('eval в read-only режиме (чужой руль): чистое чте�
   await verbs.runVerb({ kind: 'eval', text: 'document.title' } as CdpActAction)
 
   expect(evals.at(-1)?.throwOnSideEffect).toBeUndefined()
+})
+
+
+// ── рывок 5.2, часть 2 (Б): settle перед инвентарём входных глаголов ───────
+// Модалка Ozon приходила через 1–2 с ПОСЛЕ ответа клика (дельта снималась
+// через 80 мс). Глагол ждёт реакцию страницы (делает ядро) и только потом
+// снимает дельту; `since` — момент ДО отправки ввода.
+
+test('settle: клик ждёт реакцию страницы МЕЖДУ вводом и инвентарём; since — до ввода', async () => {
+  let clock = 1
+  let settleSince = -1
+  let sentAtSettle = -1
+  const { sent, verbs } = makeInput(
+    LOCATE_OK,
+    {},
+    {
+      now: () => clock,
+      // страница ответила на клик уже после того, как ввод ушёл
+      onSend: list => {
+        if (list.some(s => s.params.type === 'mouseReleased')) {
+          clock = 50
+        }
+      },
+      waitForSettle: async since => {
+        settleSince = since
+        sentAtSettle = sent.length
+
+        return { busy: false, waitedMs: 1 }
+      }
+    }
+  )
+
+  const out = await verbs.runVerb({ kind: 'click', selector: '#go' } as CdpActAction)
+
+  expect(out.verdict).toBe('done')
+  expect(out.note).toBeUndefined()
+
+  const methods = sent.map(s => `${s.method}:${String(s.params.type ?? s.params.expression ?? '')}`)
+  const before = methods.slice(0, sentAtSettle)
+  const after = methods.slice(sentAtSettle)
+
+  expect(before).toContain('Input.dispatchMouseEvent:mouseReleased')
+  expect(before.some(m => m.startsWith('Accessibility.getFullAXTree'))).toBe(false)
+  expect(after.some(m => m.startsWith('Accessibility.getFullAXTree'))).toBe(true)
+  // since взят ДО ввода: после mouseReleased часы уже ушли вперёд
+  expect(settleSince).toBeLessThan(50)
+})
+
+test('settle: страница не утихла — ответ клика и нажатия несёт предупреждение', async () => {
+  const busy = { waitForSettle: async () => ({ busy: true, waitedMs: 2500 }) }
+
+  const click = await makeInput(LOCATE_OK, {}, busy).verbs.runVerb({ kind: 'click', selector: '#go' } as CdpActAction)
+  const press = await makeInput(LOCATE_OK, {}, busy).verbs.runVerb({ kind: 'press', selector: '#go', key: 'ArrowDown' } as CdpActAction)
+
+  expect(click.verdict).toBe('done')
+  expect(click.note).toContain('still reacting')
+  expect(press.note).toContain('still reacting')
+  // и говорит, что делать дальше
+  expect(click.note).toContain('browser_wait_for')
+})
+
+test('settle: без зависимости (юниты, legacy) глагол отвечает как прежде', async () => {
+  const out = await makeInput(LOCATE_OK).verbs.runVerb({ kind: 'click', selector: '#go' } as CdpActAction)
+
+  expect(out.verdict).toBe('done')
+  expect(out.note).toBeUndefined()
 })
