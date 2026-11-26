@@ -1,0 +1,68 @@
+<!doctype html>
+<!-- Рывок 5.2, часть 2 (А+Б): кликабельный узел БЕЗ роли + запоздалая реакция
+     страницы (приёмки Локи 26.11, прогоны 3–4). Открытка — div с
+     cursor:pointer: в AX это generic без имени и свойств, как строка адреса
+     Ozon. Снимок обязан дать ей реф и подпись. Клик идёт за API на 900 мс и
+     лишь потом вставляет модалку (как адрес-модалка Ozon через 1–2 с) —
+     ответ клика обязан принести её в дельте, а не пустоту «клик не сработал».
+     Свидетели: window.__e2e.fetches / lateInstalled / lateHits.
+     Вторая открытка — окно БЕЗ сети по таймеру 300 мс: реакцию держит только
+     DOM-мутация (вставка элемента). Тикер меняет текст каждые 100 мс — тишина
+     settle его слышать не должна, иначе каждое действие стояло бы до потолка.
+     Свидетели: window.__e2e.domInstalled / domHits. -->
+<html>
+<head><meta charset="utf-8">
+<style>
+  body { font: 14px system-ui; padding: 16px; }
+  #opener-dom { display: inline-block; margin-top: 260px; padding: 8px 12px; border: 1px solid #888; border-radius: 6px; cursor: pointer; }
+  #opener { display: inline-block; padding: 8px 12px; border: 1px solid #888; border-radius: 6px; cursor: pointer; }
+  #late-modal { position: fixed; left: 60px; top: 60px; width: 320px; padding: 16px; background: #fff; border: 2px solid #333; z-index: 1000; }
+</style></head>
+<body>
+<h1>Поздняя модалка</h1>
+<p>Открытка ниже — узел без роли: в AX это generic.</p>
+<div id="opener"><span>Открыть позднее окно</span></div>
+<div id="opener-dom"><span>Открыть окно без сети</span></div>
+<p>Счётчик: <span id="ticker">0</span></p>
+<div id="slot"></div>
+<script>
+  window.__e2e = { fetches: 0, lateInstalled: false, lateHits: 0, domInstalled: false, domHits: 0 };
+  var tick = 0;
+  setInterval(function () { tick += 1; document.getElementById('ticker').textContent = String(tick); }, 100);
+  document.getElementById('opener-dom').addEventListener('click', function () {
+    setTimeout(function () {
+      var modal = document.createElement('div');
+      modal.id = 'dom-modal';
+      modal.setAttribute('role', 'dialog');
+      modal.setAttribute('aria-label', 'Окно без сети');
+      var button = document.createElement('button');
+      button.id = 'dom-btn';
+      button.textContent = 'Кнопка без сети';
+      button.addEventListener('click', function () { window.__e2e.domHits += 1; });
+      modal.appendChild(button);
+      document.getElementById('slot').appendChild(modal);
+      window.__e2e.domInstalled = true;
+    }, 300);
+  });
+  document.getElementById('opener').addEventListener('click', function () {
+    window.__e2e.fetches += 1;
+    fetch('/api/slow?ms=900').then(function (r) { return r.json() }).then(function (data) {
+      var modal = document.createElement('div');
+      modal.id = 'late-modal';
+      modal.setAttribute('role', 'dialog');
+      modal.setAttribute('aria-label', 'Адрес доставки');
+      var title = document.createElement('h2');
+      title.textContent = data.title;
+      modal.appendChild(title);
+      var button = document.createElement('button');
+      button.id = 'late-btn';
+      button.textContent = 'Поздняя кнопка';
+      button.addEventListener('click', function () { window.__e2e.lateHits += 1; });
+      modal.appendChild(button);
+      document.getElementById('slot').appendChild(modal);
+      window.__e2e.lateInstalled = true;
+    });
+  });
+</script>
+</body>
+</html>

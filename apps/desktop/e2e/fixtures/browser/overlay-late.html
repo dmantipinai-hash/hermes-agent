@@ -1,0 +1,48 @@
+<!doctype html>
+<!-- Рывок 5.2, часть 2: тот же паттерн DDG, что overlay-modal, но модалка
+     всплывает через 1500 мс после фокуса — ПОЗЖЕ ответа предыдущего действия
+     (settle ждёт реакцию до 2,5 с лишь пока страница активна). Enter по цели
+      уходит в поле, эффекта нет — движок обязан сказать «фокус ушёл», а
+     рапортует успех. Известно-красная клетка: дефект класса press закреплён
+     здесь, ближний случай (300 мс) закрыт settle и переведён в MUST_PASS. -->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { font: 14px monospace; padding: 24px; }
+  input { font: 18px monospace; display: block; margin: 14px 0; width: 60%; }
+  #modal {
+    display: none; position: fixed; inset: 0; background: rgba(0,0,0,.4);
+    z-index: 10; align-items: center; justify-content: center;
+  }
+  #modal.on { display: flex; }
+  #modal .card { background: #fff; padding: 24px; border-radius: 8px; }
+</style>
+</head>
+<body>
+<h3>overlay-modal fixture</h3>
+<input id="q" placeholder="запрос">
+<div id="modal"><div class="card">
+  <p>Подтвердите действие</p>
+  <button id="ok">OK</button>
+</div></div>
+<script>
+  window.__e2e = { values: {}, modalShown: false, intercepted: [], oks: [] };
+  const q = document.getElementById('q');
+  const modal = document.getElementById('modal');
+  q.addEventListener('input', () => { window.__e2e.values.q = q.value; });
+  q.addEventListener('focus', () => {
+    setTimeout(() => {
+      modal.classList.add('on');
+      window.__e2e.modalShown = true;
+      document.getElementById('ok').focus();
+    }, 1500);
+  });
+  // Оверлей перехватывает любые клики мимо карточки — как настоящая модалка.
+  modal.addEventListener('pointerdown', (e) => {
+    if (e.target === modal) window.__e2e.intercepted.push({ x: e.clientX, y: e.clientY });
+  });
+  document.getElementById('ok').addEventListener('click', () => window.__e2e.oks.push(1));
+</script>
+</body>
+</html>

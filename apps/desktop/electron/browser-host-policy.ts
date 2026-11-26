@@ -59,7 +59,10 @@ export const BROWSER_HOST_CDP_ATTACH = [
   'Page.enable',
   'Page.setLifecycleEventsEnabled',
   'DOM.enable',
-  'Accessibility.enable'
+  'Accessibility.enable',
+  // Рывок 5.2, часть 2 (Б): события старта/завершения запросов — база
+  // тишины после действия (модалка Ozon приходит после API, не мгновенно).
+  'Network.enable'
 ] as const
 
 /** Фаза 4.0 (G2', ТЗ Астерикса): reason необратимого действия для verdict

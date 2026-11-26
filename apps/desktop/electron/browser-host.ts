@@ -103,6 +103,11 @@ export interface BrowserHostDeps {
   /** Фаза 5.2: окно тишины и потолок ожидания (юниты/e2e сужают). */
   wheelQuietMs?: number
   wheelWaitMaxMs?: number
+  /** Рывок 5.2, часть 2 (Б): окно тишины страницы после действия, минимальное
+   *  окно наблюдения и потолок (юниты/e2e сужают). */
+  settleQuietMs?: number
+  settleMinMs?: number
+  settleMaxMs?: number
   newActionId(): string
   now(): number
   setTimeout(fn: () => void, ms: number): unknown
@@ -153,6 +158,62 @@ const NAV_READ_TIMEOUT_MS = 1500
 const NAV_TITLE_MIN_WAIT_MS = 400
 
 const LOCATION_READ = '(function () { return JSON.stringify({ url: location.href, title: document.title }) })()'
+
+/** Рывок 5.2, часть 2 (Б): ответ действия дожидается реакции страницы.
+ *  Приёмки Локи 26.11: модалка Ozon приходит через 1–2 с ПОСЛЕ ответа клика
+ *  (дельта снималась через фиксированные 80 мс), агент решал «клик не
+ *  сработал» и уходил в разведку. Живой зонд: реакция — сетевая цепочка
+ *  API → дозагрузка → DOM. Отвечаем, когда страница затихла на столько
+ *  миллисекунд: ни одного запроса в полёте и ни одной DOM-мутации. */
+export const SETTLE_QUIET_MS = 250
+
+/** Минимальное окно наблюдения после ввода: ответ не уходит раньше, даже
+ *  если страница уже тиха. Реакция не всегда сетевая — окно по таймеру
+ *  (скелет → кэш, отложенный дропдаун) на 250–400 мс выпадала из окна тишины
+ *  (поймано гейтом, late-modal: ответ на 316 мс, окно на 300-й). Цена —
+ *  мёртвый клик отвечает на ~0,3 с дольше. */
+export const SETTLE_MIN_MS = 400
+
+/** Потолок ожидания: страница не утихает (анимации, long-poll, бесконечная
+ *  лента) — ответ уходит с предупреждением, а не висит. */
+export const SETTLE_MAX_MS = 2500
+const SETTLE_POLL_MS = 60
+
+/** Типы запросов, которые несёт реакция на действие. Картинки-ленивки,
+ *  шрифты, маяки и медиа тишину не нарушают: иначе прокрутка длинной
+ *  страницы держала бы ответ до потолка. */
+const SETTLE_NETWORK_TYPES = new Set(['XHR', 'Fetch', 'Script', 'Stylesheet', 'Document'])
+
+/** Счётчик DOM-мутаций основного мира: вставка и удаление ЭЛЕМЕНТОВ —
+ *  модалка, список, карточка. Observer живёт до смены документа и ставится при
+ *  первом чтении. Атрибуты и текст не считаем: классы и стили дёргают
+ *  анимации, текст — тикеры (таймер плеера, котировки) чаще окна тишины, и
+ *  тогда каждое действие стояло бы до потолка. Текстовая реакция после API
+ *  и так держится запросом в полёте, синхронная — самим окном. */
+const MUTATION_READ = `(function () {
+  var m = window.__hermesMut;
+  if (!m) {
+    m = window.__hermesMut = { n: 0 };
+    try {
+      new MutationObserver(function (mutations) {
+        for (var i = 0; i < mutations.length; i += 1) {
+          var changed = mutations[i];
+          if (addedElement(changed.addedNodes) || addedElement(changed.removedNodes)) {
+            m.n += 1;
+            return;
+          }
+        }
+      }).observe(document.documentElement || document, { subtree: true, childList: true });
+    } catch (err) {}
+  }
+  return m.n;
+  function addedElement(list) {
+    for (var i = 0; list && i < list.length; i += 1) {
+      if (list[i].nodeType === 1) { return true }
+    }
+    return false;
+  }
+})()`
 const EVENTS_IN_RESPONSE = 20
 
 /** Кольцо консоли страницы на вкладку (коденрок-фидбек 20.10): глагол console
@@ -209,6 +270,10 @@ interface GuestTab {
   /** Навигация была, almostIdle после неё не приходил — SPA ещё грузится:
    *  ответы действий несут still_loading: true, wait_for(idle) ждёт. */
   loadingSinceNav: boolean
+  /** Рывок 5.2, часть 2 (Б): запросы реакции в полёте (requestId → момент
+   *  старта) и момент последнего их события — база тишины после действия. */
+  inflight: Map<string, number>
+  netEventAt: number
   /** Фаза 5.1 (§2.5): fingerprint'ы последнего снимка — baseline дельты.
    *  null — снимков ещё не было (первый ответ полный). */
   axBaseline: Map<number, string> | null
@@ -306,6 +371,8 @@ export class BrowserHostCore {
       axRefs: null,
       networkIdleAt: 0,
       loadingSinceNav: false,
+      inflight: new Map(),
+      netEventAt: 0,
       owner: 'agent',
       queue: [],
       running: null,
@@ -651,6 +718,90 @@ export class BrowserHostCore {
     })
   }
 
+  /**
+   * Рывок 5.2, часть 2 (Б): дождаться реакции страницы на ввод, отправленный
+   * в момент `since` (глагол берёт его ДО отправки — запрос реакции стартует
+   * через миллисекунды после клика). Тишина — SETTLE_QUIET_MS без запросов в
+   * полёте (только начавшихся после `since`: long-poll страницы не держит
+   * ответ) и без DOM-мутаций — и не раньше SETTLE_MIN_MS от ввода (реакция
+   * по таймеру). Потолок SETTLE_MAX_MS — страница не утихает: `busy: true`,
+   * ответ уходит с предупреждением. Действие, уже отвеченное по бюджету,
+   * ожидание не тянет.
+   */
+  private async waitForSettle(tab: GuestTab, entry: QueueEntry, since: number): Promise<{ busy: boolean; waitedMs: number }> {
+    const quietMs = this.deps.settleQuietMs ?? SETTLE_QUIET_MS
+    const earliest = since + (this.deps.settleMinMs ?? SETTLE_MIN_MS)
+    const deadline = since + (this.deps.settleMaxMs ?? SETTLE_MAX_MS)
+    let lastActivityAt = since
+    let lastMutations = await this.readMutations(tab)
+
+    while (!entry.settled) {
+      if (this.deps.now() >= deadline) {
+        return { busy: true, waitedMs: this.deps.now() - since }
+      }
+
+      await new Promise<void>(resolve => this.deps.setTimeout(resolve, SETTLE_POLL_MS))
+
+      if (entry.settled) {
+        break
+      }
+
+      let active = false
+
+      for (const startedAt of tab.inflight.values()) {
+        if (startedAt >= since) {
+          active = true
+        }
+      }
+
+      if (tab.netEventAt >= since) {
+        lastActivityAt = Math.max(lastActivityAt, tab.netEventAt)
+      }
+
+      const mutations = await this.readMutations(tab)
+
+      // Изменившийся счётчик — мутация; пропавший (документ сменился — у
+      // нового свой) — тоже перемена. Страница, не отвечавшая ни разу, тишины не нарушает.
+      if (mutations !== lastMutations) {
+        lastMutations = mutations
+        active = true
+      }
+
+      if (active) {
+        lastActivityAt = Math.max(lastActivityAt, this.deps.now())
+      }
+
+      const at = this.deps.now()
+
+      if (at - lastActivityAt >= quietMs && at >= earliest) {
+        return { busy: false, waitedMs: at - since }
+      }
+    }
+
+    return { busy: false, waitedMs: this.deps.now() - since }
+  }
+
+  /** Счётчик DOM-мутаций страницы (MUTATION_READ); undefined — страница не
+   *  ответила (открытый диалог, контекст уничтожен). */
+  private async readMutations(tab: GuestTab): Promise<number | undefined> {
+    if (!tab.cdpSend || tab.dialogOpen) {
+      return undefined
+    }
+
+    try {
+      const answer = await withTimeout(
+        tab.cdpSend('Runtime.evaluate', { expression: MUTATION_READ, returnByValue: true }),
+        NAV_READ_TIMEOUT_MS,
+        'mutations'
+      )
+      const value = (answer as { result?: { value?: unknown } } | undefined)?.result?.value
+
+      return typeof value === 'number' ? value : undefined
+    } catch {
+      return undefined
+    }
+  }
+
   /** location/title основного мира; undefined — прочесть не удалось. */
   private async readLocation(tab: GuestTab): Promise<{ url: string; title: string } | undefined> {
     if (!tab.cdpSend || tab.dialogOpen) {
@@ -694,6 +845,8 @@ export class BrowserHostCore {
       axRefs: null,
       networkIdleAt: 0,
       loadingSinceNav: false,
+      inflight: new Map(),
+      netEventAt: 0,
       owner: 'agent',
       queue: [],
       running: null,
@@ -827,7 +980,10 @@ export class BrowserHostCore {
               axRefs: () => tab.axRefs,
               setAxRefs: ledger => {
                 tab.axRefs = ledger
-              }
+              },
+              // Рывок 5.2, часть 2 (Б): перед инвентарём глагол ждёт, пока
+              // страница отреагирует на ввод (сеть + DOM) — см. waitForSettle.
+              waitForSettle: since => this.waitForSettle(tab, entry, since)
             })
 
             const outcome = await verbs.runVerb(action as Parameters<typeof verbs.runVerb>[0])
@@ -902,6 +1058,25 @@ export class BrowserHostCore {
             tab.networkIdleAt = this.deps.now()
             tab.loadingSinceNav = false
           }
+        } else if (method === 'Network.requestWillBeSent') {
+          // Рывок 5.2, часть 2 (Б): запрос начался. Редирект того же запроса
+          // присылает requestWillBeSent снова — старт не пересоздаём.
+          const request = params as { requestId?: string; type?: string } | undefined
+
+          if (request?.requestId && SETTLE_NETWORK_TYPES.has(String(request.type ?? ''))) {
+            if (!tab.inflight.has(request.requestId)) {
+              tab.inflight.set(request.requestId, this.deps.now())
+            }
+
+            tab.netEventAt = this.deps.now()
+          }
+        } else if (method === 'Network.loadingFinished' || method === 'Network.loadingFailed') {
+          // Запрос реакции завершился — после него страница обычно меняется.
+          const finished = (params as { requestId?: string } | undefined)?.requestId
+
+          if (finished && tab.inflight.delete(finished)) {
+            tab.netEventAt = this.deps.now()
+          }
         } else if (method === 'Page.javascriptDialogOpening') {
           const dlg = params as { message?: string; type?: string } | undefined
 
@@ -951,7 +1126,20 @@ export class BrowserHostCore {
 
       // Electron 40: sendCommand — promise-форма, колбэк молчит (спайк 14.10)
       for (const method of BROWSER_HOST_CDP_ATTACH) {
-        await withTimeout(dbg.sendCommand(method, method === 'Page.setLifecycleEventsEnabled' ? { enabled: true } : {}), 3000, method)
+        await withTimeout(
+          dbg.sendCommand(
+            method,
+            method === 'Page.setLifecycleEventsEnabled'
+              ? { enabled: true }
+              : // Рывок 5.2, часть 2 (Б): тела ответов не нужны — только события
+                // старта/завершения; буферы выключены, память страницы не растёт.
+                method === 'Network.enable'
+                ? { maxTotalBufferSize: 0, maxResourceBufferSize: 0 }
+                : {}
+          ),
+          3000,
+          method
+        )
       }
 
       tab.cdpSend = (method: string, params: Record<string, unknown> = {}) =>

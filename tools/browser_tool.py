@@ -2173,7 +2173,7 @@ BROWSER_TOOL_SCHEMAS = [
     },
     {
         "name": "browser_snapshot",
-        "description": "Get a text-based snapshot of the current page's accessibility tree. Returns interactive elements with ref IDs (like @e1, @e2) for browser_click and browser_type. DELTA by default (desktop pane): after the first snapshot each answer carries only what changed since the previous one (delta_unchanged counter, gone list, hidden unchanged refs keep working); ref IDs are stable — an element keeps its ref across snapshots until it leaves the page, so a ref from an earlier answer still works after unrelated parts of the page change; pass full=true for the complete snapshot with page text — use it when you need the full context, not after every action. Snapshots over 15000 chars are truncated or LLM-summarized; when that happens the complete snapshot is saved to a file and the output includes its path so you can page through the rest with read_file. Requires browser_navigate first. Note: browser_navigate already returns a snapshot — use this to refresh after interactions that change the page.",
+        "description": "Get a text-based snapshot of the current page's accessibility tree. Returns interactive elements with ref IDs (like @e1, @e2) for browser_click and browser_type. DELTA by default (desktop pane): after the first snapshot each answer carries only what changed since the previous one (delta_unchanged counter, gone list, hidden unchanged refs keep working); ref IDs are stable — an element keeps its ref across snapshots until it leaves the page, so a ref from an earlier answer still works after unrelated parts of the page change; pass full=true for the complete snapshot with page text — use it when you need the full context, not after every action. Snapshots over 15000 chars are truncated or LLM-summarized; when that happens the complete snapshot is saved to a file and the output includes its path so you can page through the rest with read_file. Requires browser_navigate first. Note: browser_navigate already returns a snapshot — use this to refresh after interactions that change the page. Desktop pane: clickable elements that have no ARIA role (address lines, calendar days, custom chips) get refs too — they appear as generic \"…\" [ref=eN]; click them like buttons.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -2188,7 +2188,7 @@ BROWSER_TOOL_SCHEMAS = [
     },
     {
         "name": "browser_click",
-        "description": "Click on an element identified by its ref ID from the snapshot (e.g., '@e5'). The ref IDs are shown in square brackets in the snapshot output. Requires browser_navigate and browser_snapshot to be called first. If the user is driving the page, the click waits until they stop (a few seconds) instead of failing right away.",
+        "description": "Click on an element identified by its ref ID from the snapshot (e.g., '@e5'). The ref IDs are shown in square brackets in the snapshot output. Requires browser_navigate and browser_snapshot to be called first. If the user is driving the page, the click waits until they stop (a few seconds) instead of failing right away. Desktop pane: the response waits for the page's immediate reaction (network and DOM, up to ~2.5 s), so the delta already shows what the click opened; a 'still reacting' note means the page had not settled — wait or take a fresh snapshot before retrying.",
         "parameters": {
             "type": "object",
             "properties": {

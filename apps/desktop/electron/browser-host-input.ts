@@ -96,7 +96,17 @@ export interface CdpVerbDeps {
   /** Рывок 5.1.1: рефы документа на вкладке и запись новых (AxRefLedger). */
   axRefs?(): AxRefLedger | null
   setAxRefs?(ledger: AxRefLedger): void
+  /** Рывок 5.2, часть 2 (Б): дождаться реакции страницы на ввод, отправленный
+   *  в момент `since` (запросы в полёте + DOM-мутации). Ставит ядро; без него
+   *  (юниты, legacy) инвентарь снимается сразу. */
+  waitForSettle?(since: number): Promise<{ busy: boolean; waitedMs: number }>
 }
+
+/** Рывок 5.2, часть 2 (Б): страница не утихла за потолок — дельта в ответе
+ *  может быть неполной. Модель обязана это знать, а не решать «клик не сработал». */
+export const SETTLE_BUSY_NOTE =
+  'the page is still reacting (network or DOM busy) — this delta may be incomplete; ' +
+  'wait with browser_wait_for (text/url/idle) or take a fresh snapshot before retrying the action'
 
 /** JS `KeyboardEvent.key` → параметры CDP-клавиши. Enter сохраняет text '\r' —
  *  он активирует нативные кнопки и сабмитит формы (поведение Puppeteer). */
@@ -720,6 +730,14 @@ export class BrowserHostInput {
     return this.evalInPage(locateScript(action))
   }
 
+  /** Рывок 5.2, часть 2 (Б): перед инвентарём — тишина страницы после ввода
+   *  (введённого в момент `since`). Не утихла за потолок — предупреждение. */
+  private async settleNote(since: number): Promise<string | undefined> {
+    const settle = await this.deps.waitForSettle?.(since)
+
+    return settle?.busy ? SETTLE_BUSY_NOTE : undefined
+  }
+
   /** Фаза 4.0, пол (G1+G2'): цель уровня 2 → handoff БЕЗ отправки ввода.
    *  «Агент готовит — человек фиксирует»: довели до кнопки, подсветили
    *  (holder.aimed уже стоит для оверлея), отдали модели «проверьте». */
@@ -946,8 +964,11 @@ export class BrowserHostInput {
 
     const target = String(located.acted ?? '').replace(/^looking at /, '')
     await this.glideTo(located.point)
+
+    // Рывок 5.2, часть 2 (Б): момент ДО отправки ввода — от него ядро знает,
+    // какие запросы в полёте начала реакция на этот клик.
+    let inputAt = this.deps.now()
     await this.cdpClick(located.point)
-    await this.deps.sleep(80)
 
     const openedDialog = this.dialogOpenedMidAction()
 
@@ -969,12 +990,15 @@ export class BrowserHostInput {
       if (reLocated?.success && reLocated.point) {
         located = reLocated
         await this.glideTo(reLocated.point)
+        inputAt = this.deps.now()
         await this.cdpClick(reLocated.point)
-        await this.deps.sleep(80)
         witness = await this.hitWitness()
       }
     }
 
+    // Рывок 5.2, часть 2 (Б): дельта в ответе — ПОСЛЕ реакции страницы
+    // (модалка Ozon приходила через 1–2 с после ответа клика).
+    const settleNote = await this.settleNote(inputAt)
     const elements = await this.inventory()
 
     if (witness?.on === false) {
@@ -989,7 +1013,13 @@ export class BrowserHostInput {
     return {
       verdict: 'done',
       acted: `clicked ${target}`,
-      note: witness?.on === undefined ? 'the hit witness did not answer; the click was delivered' : undefined,
+      note:
+        [
+          witness?.on === undefined ? 'the hit witness did not answer; the click was delivered' : undefined,
+          settleNote
+        ]
+          .filter(Boolean)
+          .join('; ') || undefined,
       result: elements as Record<string, unknown> | undefined
     }
   }
@@ -1051,6 +1081,10 @@ export class BrowserHostInput {
     if (focus && !focus.wasFocused && focus.nowFocused) {
       notes.push('focus assisted by script')
     }
+
+    // Рывок 5.2, часть 2 (Б): момент ДО ввода — от него считаются запросы
+    // реакции (автодополнение, валидация).
+    const inputAt = this.deps.now()
 
     if (insertMode) {
       // Фаза 5.1: каретка — скриптом по selection (живой Selection поля),
@@ -1210,6 +1244,16 @@ export class BrowserHostInput {
       }
     }
 
+    // Рывок 5.2, часть 2 (Б): дельта — после реакции на ввод. Навигация
+    // уже случилась — снимок снимет её ожидание, тут ждать нечего.
+    if (!navigated) {
+      const settleNote = await this.settleNote(inputAt)
+
+      if (settleNote) {
+        notes.push(settleNote)
+      }
+    }
+
     const elements = navigated ? undefined : await this.inventory()
 
     return {
@@ -1249,6 +1293,8 @@ export class BrowserHostInput {
 
     await this.glideTo(located.point)
 
+    const inputAt = this.deps.now()
+
     if (key === 'Enter' && /button/i.test(target)) {
       // Enter на кнопке — активация (раунд 10): CDP-клик и есть нативная
       // активация, надёжнее синтетического keyDown.
@@ -1256,8 +1302,6 @@ export class BrowserHostInput {
     } else {
       await this.cdpKey(key)
     }
-
-    await this.deps.sleep(80)
 
     const openedDialog = this.dialogOpenedMidAction()
 
@@ -1269,9 +1313,15 @@ export class BrowserHostInput {
       }
     }
 
+    const settleNote = await this.settleNote(inputAt)
     const elements = await this.inventory()
 
-    return { verdict: 'done', acted: `pressed ${key} on ${target}`, result: elements as Record<string, unknown> | undefined }
+    return {
+      verdict: 'done',
+      acted: `pressed ${key} on ${target}`,
+      ...(settleNote ? { note: settleNote } : {}),
+      result: elements as Record<string, unknown> | undefined
+    }
   }
 
   private async runHover(action: CdpActAction): Promise<CdpVerbOutcome> {
@@ -1286,19 +1336,26 @@ export class BrowserHostInput {
     }
 
     const target = String(located.acted ?? '').replace(/^looking at /, '')
+    const inputAt = this.deps.now()
     await this.glideTo(located.point)
     await this.deps.sleep(HOVER_DWELL_MS)
 
     const held = await this.evalInPage<{ held?: boolean }>(HOVER_HELD_SCRIPT)
+    const settleNote = await this.settleNote(inputAt)
     const elements = await this.inventory()
 
     return {
       verdict: 'done',
       acted: `hovered over ${target}`,
       note:
-        held?.held === false
-          ? 'the pointer is on the target but :hover did not hold — this menu may open on click instead'
-          : undefined,
+        [
+          held?.held === false
+            ? 'the pointer is on the target but :hover did not hold — this menu may open on click instead'
+            : undefined,
+          settleNote
+        ]
+          .filter(Boolean)
+          .join('; ') || undefined,
       result: elements as Record<string, unknown> | undefined
     }
   }
@@ -1313,6 +1370,7 @@ export class BrowserHostInput {
 
     const x = Math.round((anchor?.w ?? 800) / 2)
     const y = Math.round((anchor?.h ?? 600) / 2)
+    const inputAt = this.deps.now()
     const steps = 6
     const easeOut = (t: number) => 1 - Math.pow(1 - t, 3)
     let sent = 0
@@ -1330,8 +1388,14 @@ export class BrowserHostInput {
       await this.deps.sleep(40)
     }
 
+    const settleNote = await this.settleNote(inputAt)
     const elements = await this.inventory()
 
-    return { verdict: 'done', acted: 'scrolled the page', result: elements as Record<string, unknown> | undefined }
+    return {
+      verdict: 'done',
+      acted: 'scrolled the page',
+      ...(settleNote ? { note: settleNote } : {}),
+      result: elements as Record<string, unknown> | undefined
+    }
   }
 }
