@@ -20,6 +20,13 @@
  * остаётся согласованным для оверлея. Один refspace на путь: AX — у CDP,
  * DOM-обход collect() — у legacy-fallback'а.
  *
+ * Рывок 5.2, часть 2 (А): кликабельные узлы БЕЗ роли (строка адреса Ozon,
+ * ячейки календаря Ozon Travel) получают реф тоже. Хром не помечает такие
+ * узлы как интерактивные — в AX у них нет ни имени, ни свойств (живой зонд
+ * 26.11: generic с курсом-рукой и собственным click-слушателем), поэтому
+ * кандидатов находит ценз DOM (clickableCensus), а водитель сверяет их с
+ * узлами AX по позиции в документе. Печать: `- generic "Москва…" [ref=e17]`.
+ *
  * Планировщик (planAxSnapshot) чистый и юнит-тестируем на canned-дереве;
  * драйвер (buildAxSnapshot) — CDP-вызовы на инжектируемом send.
  */
@@ -52,6 +59,22 @@ export interface AxRefLedger {
   byDomId: Map<number, number>
   next: number
 }
+
+/** Рывок 5.2, часть 2 (А): кандидат ценза DOM — кликабельный узел без роли. */
+export interface ClickableCandidate {
+  /** 0-based позиция элемента в document.querySelectorAll('*') — ею
+   *  водитель находит тот же элемент в DOM.querySelectorAll. */
+  d: number
+  /** Тег в верхнем регистре — сверка с nodeName в DOM.describeNode. */
+  tag: string
+  label: string
+}
+
+/** Рывок 5.2, часть 2 (А): сколько НЕ изменившихся промо-рефов выдаётся за
+ *  снимок. Первый снимок документа идёт в порядке обхода — без бюджета
+ *  шапочные `generic` вытеснили бы кнопки контента из лимита 120. Изменившиеся
+ *  (модалка, календарь) — что и показывает дельта — адресуются всегда. */
+export const AX_PROMOTED_MAX = 24
 
 export interface AxSnapshotPlan {
   /** Строки инвентаря для модели (elements-массив совместимого формата). */
@@ -288,20 +311,101 @@ function refCandidate(node: AxNode): boolean {
   )
 }
 
+/**
+ * Рывок 5.2, часть 2 (А): ценз кликабельных узлов без роли. Исполняется в
+ * ОСНОВНОМ мире страницы через .toString() — как actInPage: тело обязано
+ * быть самодостаточным, без ссылок на модуль.
+ *
+ * Правило (сверено живьём на Ozon 26.11, главная / выдача / Travel):
+ *  - computed cursor — «рука»;
+ *  - родитель без «руки»: унаследованный курсор декора под ссылкой не считается;
+ *  - сам элемент не интерактивен и не содержит интерактивных потомков — у тех
+ *    реф и так есть;
+ *  - есть имя (aria-label / title / текст / alt): безымянный `generic` — это
+ *    кнопка, в которую модели кликать вслепую.
+ * Черновик «не-верхние контейнеры тоже» дал 150–490 кандидатов на страницу
+ * (div и svg под рукой родителя) — шум под лимитом рефов.
+ *
+ * `cursorOf` — только для юнитов (jsdom не считает стили): прод оставляет
+ * вычисленный стиль страницы.
+ */
+export function clickableCensus(
+  root: Document | Element,
+  cursorOf?: (element: Element) => string
+): { total: number; cands: ClickableCandidate[] } {
+  const interactive =
+    'a[href],button,input,select,textarea,[role="button"],[role="link"],[role="option"],[role="menuitem"],' +
+    '[role="menuitemcheckbox"],[role="menuitemradio"],[role="tab"],[role="checkbox"],[role="radio"],' +
+    '[role="switch"],[role="textbox"],[role="searchbox"],[role="combobox"],[role="slider"],' +
+    '[role="spinbutton"],[role="treeitem"]'
+  const readCursor =
+    cursorOf ??
+    function (element: Element): string {
+      const view = element.ownerDocument.defaultView
+
+      return view ? String(view.getComputedStyle(element).cursor ?? '') : ''
+    }
+  const labelOf = (element: Element): string => {
+    const named = String(element.getAttribute('aria-label') || element.getAttribute('title') || '')
+    const text = String(named || (element as HTMLElement).innerText || element.textContent || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+
+    if (text) {
+      return text.length > 60 ? text.slice(0, 59) + '…' : text
+    }
+
+    const image = element.querySelector('img[alt]')
+
+    return image ? String(image.getAttribute('alt') || '').slice(0, 60) : ''
+  }
+
+  const all = root.querySelectorAll('*')
+  const cursorOfElement = new Map<Element, string>()
+  const cands: ClickableCandidate[] = []
+
+  for (let i = 0; i < all.length; i += 1) {
+    const element = all[i]
+    const cursor = readCursor(element)
+
+    cursorOfElement.set(element, cursor)
+
+    if (cursor !== 'pointer') {
+      continue
+    }
+
+    if (element.parentElement && cursorOfElement.get(element.parentElement) === 'pointer') {
+      continue
+    }
+
+    if (element.matches(interactive) || element.querySelector(interactive)) {
+      continue
+    }
+
+    const label = labelOf(element)
+
+    if (label) {
+      cands.push({ d: i, tag: element.tagName, label })
+    }
+  }
+
+  return { total: all.length, cands }
+}
+
 interface Rendered {
   element?: AxSnapshotPlan['elements'][number]
   line?: string
   refNode?: AxRefPlanEntry
 }
 
-/** Одна строка снимка по правилам headless-формата. */
-function renderNode(node: AxNode, ref: string | undefined): Rendered {
+/** Одна строка снимка по правилам headless-формата. `name` — уже одной
+ *  строкой (имя AX; у промо-узла без имени — подпись ценза). */
+function renderNode(node: AxNode, ref: string | undefined, name: string | undefined): Rendered {
   const rawRole = String(asString(node.role?.value) ?? '')
   // Непросматриваемые роли печатаем с заглавной, как headless (MenuListPopup);
   // это косметика — адресация по рефам, не по структурным ролям.
   const unmapped = rawRole ? rawRole.charAt(0).toUpperCase() + rawRole.slice(1) : 'Generic'
   const displayRole = AX_ROLE_TO_ARIA[rawRole] ?? STRUCTURAL_ROLE_DISPLAY[rawRole] ?? unmapped
-  const name = asString(node.name?.value) ? oneLine(String(node.name!.value), NAME_CAP) : undefined
   const attrs: string[] = []
 
   const level = propOf(node, 'level')
@@ -383,7 +487,14 @@ function renderNode(node: AxNode, ref: string | undefined): Rendered {
 export function planAxSnapshot(
   nodes: AxNode[],
   max = AX_MAX_REFS,
-  opts: { full?: boolean; prev?: AxDeltaBaseline | null; refs?: AxRefLedger | null } = {}
+  opts: {
+    full?: boolean
+    prev?: AxDeltaBaseline | null
+    refs?: AxRefLedger | null
+    /** Рывок 5.2, часть 2 (А): кликабельные узлы без роли — backendDOMNodeId →
+     *  подпись (карта водителя после сверки ценза DOM с деревом). */
+    clickable?: Map<number, string> | null
+  } = {}
 ): AxSnapshotPlan {
   const full = opts.full === true
   const byId = new Map<string, AxNode>()
@@ -396,6 +507,28 @@ export function planAxSnapshot(
 
   const childrenOf = (node: AxNode): AxNode[] =>
     (node.childIds ?? []).map(id => byId.get(id)).filter((child): child is AxNode => Boolean(child))
+
+  // Рывок 5.2, часть 2 (А): промо-узел — кликабельный без роли. Настоящая
+  // роль, текст и корни в промоушене не нуждаются; ignored-узел снимок не
+  // печатает — его реф был бы без строки.
+  const clickable = opts.clickable ?? null
+
+  const promoted = (node: AxNode): boolean => {
+    const role = asString(node.role?.value)
+
+    return (
+      clickable !== null &&
+      !node.ignored &&
+      typeof node.backendDOMNodeId === 'number' &&
+      Boolean(role) &&
+      !isTextRole(role) &&
+      !ROOT_ROLES.has(role as string) &&
+      !refCandidate(node) &&
+      clickable.has(node.backendDOMNodeId)
+    )
+  }
+
+  const takesRef = (node: AxNode): boolean => refCandidate(node) || promoted(node)
 
   // ── Фаза 5.1 (§2.5): дельта против baseline прошлого снимка. ──────────
   // changedOrNew — узлы с новым/иным fingerprint; gone — ключи, которых
@@ -480,7 +613,7 @@ export function planAxSnapshot(
     keepCache.set(node, true)
 
     const verdict =
-      (!node.ignored && (refCandidate(node) || (full && isTextRole(asString(node.role?.value))))) ||
+      (!node.ignored && (takesRef(node) || (full && isTextRole(asString(node.role?.value))))) ||
       childrenOf(node).some(child => keeps(child))
 
     keepCache.set(node, verdict)
@@ -548,7 +681,7 @@ export function planAxSnapshot(
   const lanes: AxNode[][] = [[], [], [], []]
 
   for (const node of queue) {
-    if (node.ignored || !refCandidate(node)) {
+    if (node.ignored || !takesRef(node)) {
       continue
     }
 
@@ -558,6 +691,13 @@ export function planAxSnapshot(
     lanes[keptBefore ? (changed ? 0 : 2) : changed ? 1 : 3].push(node)
   }
 
+  // Рывок 5.2, часть 2 (А): бюджет промо-рефов. Новый НЕ изменившийся
+  // промо-узел (первый снимок документа) идёт, пока выдано меньше
+  // AX_PROMOTED_MAX; изменившийся — всегда (его показывает дельта); выданный
+  // реф узел не теряет, пока жив узел — как у настоящих ролей. Полный снимок
+  // (лимит 1000, «дай всё») бюджета не знает.
+  let promotedHeld = 0
+
   for (const node of lanes.flat()) {
     if (ledger.byDomId.size >= max) {
       truncated += 1
@@ -566,7 +706,21 @@ export function planAxSnapshot(
     }
 
     const domId = node.backendDOMNodeId as number
+    const keptBefore = saved !== null && saved.byDomId.has(domId)
+    const isPromoted = promoted(node)
+    const budgetBound = isPromoted && !full && !keptBefore && !(prev !== null && changedOrNew.has(node))
+
+    if (budgetBound && promotedHeld >= AX_PROMOTED_MAX) {
+      truncated += 1
+
+      continue
+    }
+
     const number = saved?.byDomId.get(domId) ?? ++ledger.next
+
+    if (isPromoted) {
+      promotedHeld += 1
+    }
 
     refOf.set(node, `e${number}`)
     ledger.byDomId.set(domId, number)
@@ -583,9 +737,18 @@ export function planAxSnapshot(
     .map(([node, ref]) => ({ backendDOMNodeId: node.backendDOMNodeId as number, index: Number(ref.slice(1)) - 1 }))
     .sort((a, b) => a.index - b.index)
 
-  /** Имя узла одной строкой (для дедупа текста-в-имя на кнопках). */
-  const nameOf = (node: AxNode): string =>
-    asString(node.name?.value) ? oneLine(String(node.name!.value), NAME_CAP) : ''
+  /** Подпись узла одной строкой: имя AX; у промо-узла без имени — подпись
+   *  ценза (его текст: в compact StaticText-потомок не печатается, строка
+   *  была бы безымянной). Та же подпись глотает текст-дубль в full. */
+  const nameOf = (node: AxNode): string => {
+    const own = asString(node.name?.value) ? oneLine(String(node.name!.value), NAME_CAP) : ''
+
+    if (own) {
+      return own
+    }
+
+    return promoted(node) ? oneLine(String(clickable?.get(node.backendDOMNodeId as number) ?? ''), NAME_CAP) : ''
+  }
 
   const walk = (node: AxNode, depth: number, parentPrinted: boolean, parentName = ''): void => {
     const role = String(asString(node.role?.value) ?? '')
@@ -612,7 +775,7 @@ export function planAxSnapshot(
         : (Boolean(ref) && refVisible) || (!node.ignored && parentPrinted && subtreeHasContent(node)))
 
     if (printed) {
-      const rendered = renderNode(node, ref)
+      const rendered = renderNode(node, ref, nameOf(node) || undefined)
 
       lines.push(`${'  '.repeat(depth)}${rendered.line}`)
 
@@ -703,6 +866,62 @@ const COUNT_PARKED = `(function () {
   return c;
 })()`
 
+/** Ценз кликабельных узлов в основном мире страницы (один evaluate). */
+const CLICKABLE_CENSUS = `(function () { return JSON.stringify((${clickableCensus.toString()})(document)) })()`
+
+/**
+ * Рывок 5.2, часть 2 (А): ценз DOM и сверка кандидатов с узлами AX. Карта
+ * «backendDOMNodeId → подпись». Ценз идёт по document.querySelectorAll('*'),
+ * элемент с тем же индексом — в DOM.querySelectorAll('*', root): его водитель
+ * и описывает. Любой сбой (навигация, чужой мир, расхождение счётчиков или
+ * тега) — честный пропуск: промоушен — надстройка, снимок обязан состояться.
+ */
+async function readClickable(send: AxSnapshotDeps['send']): Promise<Map<number, string>> {
+  const clickable = new Map<number, string>()
+
+  try {
+    const answer = (await send('Runtime.evaluate', { expression: CLICKABLE_CENSUS, returnByValue: true })) as
+      | { result?: { value?: unknown } }
+      | undefined
+    const census = JSON.parse(String(answer?.result?.value ?? '')) as { total?: unknown; cands?: unknown }
+    const cands = Array.isArray(census?.cands) ? (census.cands as ClickableCandidate[]) : []
+
+    if (typeof census?.total !== 'number' || cands.length === 0) {
+      return clickable
+    }
+
+    const doc = (await send('DOM.getDocument', { depth: 0 })) as { root?: { nodeId?: number } } | undefined
+    const all = (await send('DOM.querySelectorAll', { nodeId: doc?.root?.nodeId, selector: '*' })) as
+      | { nodeIds?: number[] }
+      | undefined
+
+    // Живая страница меняется между двумя вызовами: другое число элементов —
+    // индексам ценза верить нельзя.
+    if (!Array.isArray(all?.nodeIds) || all.nodeIds.length !== census.total) {
+      return clickable
+    }
+
+    for (const cand of cands) {
+      if (typeof cand?.d !== 'number') {
+        continue
+      }
+
+      const described = (await send('DOM.describeNode', { nodeId: all.nodeIds[cand.d] })) as
+        | { node?: { backendNodeId?: number; nodeName?: string } }
+        | undefined
+
+      // Тег на индексе — тот же, что видел ценз; иначе на месте уже другой узел.
+      if (described?.node?.backendNodeId !== undefined && described.node.nodeName === cand.tag) {
+        clickable.set(described.node.backendNodeId, String(cand.label ?? ''))
+      }
+    }
+  } catch {
+    // Контекст уничтожен / страница молчит — снимок без промоушена.
+  }
+
+  return clickable
+}
+
 /**
  * Снять AX-дерево, отформатировать и запарковать рефы в держатель страницы.
  * undefined — дерево не пришло (страница молчит): вызывающий честно падает
@@ -732,18 +951,22 @@ export async function buildAxSnapshot(
     return undefined
   }
 
+  await deps.send('Runtime.evaluate', { expression: RESET_HOLDER, returnByValue: true })
+
+  // Рывок 5.2, часть 2 (А): кликабельные узлы без роли — ценз DOM и сверка.
+  const clickable = await readClickable(deps.send)
   const plan = planAxSnapshot(
     nodes,
     opts.max ?? AX_MAX_REFS,
-    opts.full ? { full: true, refs: opts.refs ?? null } : { prev: opts.prev ?? null, refs: opts.refs ?? null }
+    opts.full
+      ? { full: true, refs: opts.refs ?? null, clickable }
+      : { prev: opts.prev ?? null, refs: opts.refs ?? null, clickable }
   )
   // Фаза 5.0 (инцидент Ozon 24.11): антибот-челлендж живёт в StaticText-именах
   // — компактный yaml их не печатает, сканируем само дерево (+ yaml full).
   const challengeMarker =
     detectChallenge(nodes.map(node => String(node.name?.value ?? '')).join('\n')) ??
     detectChallenge(plan.snapshot)
-
-  await deps.send('Runtime.evaluate', { expression: RESET_HOLDER, returnByValue: true })
 
   let parked = 0
 
