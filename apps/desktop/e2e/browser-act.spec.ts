@@ -1033,27 +1033,12 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
     // дать main-слушателю догнать доставку (событие приходит тем же диспатчем)
     await new Promise(r => setTimeout(r, 200))
 
-    // следующее действие агента — честный отказ, не исполнение
-    const blocked = await act({ kind: 'click', selector: '#b' })
-    const clicksBlocked = await wit<number>('window.__e2e.clicks')
+    // Фаза 4.1-G + 5.2: чтение при чужом руле — агент не слепой и не глухой
+    // (инцидент Дмитрия 17.10: авторизовался → агент заперт даже на чтение;
+    // приёмка Локи 26.11: при руле у человека отказывали wait_for и console).
+    const wheelEvents = (answer: Record<string, unknown>): string[] =>
+      ((answer.events_since_last as Array<{ kind?: string }> | undefined) ?? []).map(e => String(e.kind))
 
-    out.push({
-      label: 'human keystroke lands as trusted input',
-      success: true,
-      witnessOk: keys.some(k => k.key === 'x' && k.trusted === true),
-      detail: `keys=${JSON.stringify(keys)} — нет x/trusted = ввод человека не доставлен, детект мимо`
-    })
-
-    out.push({
-      label: 'after takeover the agent honestly refuses',
-      success: blocked.verdict === 'failed' && String(blocked.error ?? '').includes('user took the wheel') && String(blocked.error ?? '').includes('wheel button'),
-      witnessOk: clicksBlocked === clicks0 && ((blocked.events_since_last as Array<{ kind?: string }> | undefined) ?? []).some(e => e.kind === 'takeover'),
-      detail: `verdict=${JSON.stringify(blocked).slice(0, 200)} clicks=${clicksBlocked} (было ${clicks0})`
-    })
-
-    // Фаза 4.1-G: чтение при чужом руле — агент не слепой: elements проходит
-    // с пометкой read-only (инцидент Дмитрия 17.10: авторизовался → агент
-    // заперт даже на чтение).
     const readOnly = await act({ kind: 'elements' })
 
     out.push({
@@ -1063,17 +1048,86 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
       detail: `verdict=${JSON.stringify(readOnly).slice(0, 160)}`
     })
 
-    // «Вернуть» — руль обратно у агента, действия снова работают
+    const waited = await act({ kind: 'wait_for', to: 'idle', timeout: 2000 })
+
+    out.push({
+      label: 'browser_wait_for reads while the user holds the wheel',
+      success: waited.verdict === 'done',
+      witnessOk: !String(waited.error ?? '').includes('wheel'),
+      detail: `verdict=${String(waited.verdict)} error=${String(waited.error ?? '-')}`
+    })
+
+    const pure = await act({ kind: 'eval', text: 'document.querySelectorAll("button").length' })
+
+    out.push({
+      label: 'read-only console expression works while the user holds the wheel',
+      success: pure.verdict === 'done',
+      witnessOk: pure.eval_result === 1,
+      detail: `verdict=${String(pure.verdict)} eval_result=${JSON.stringify(pure.eval_result)} error=${String(pure.error ?? '-')}`
+    })
+
+    const mutation = await act({ kind: 'eval', text: 'document.body.dataset.probe = "x"' })
+    const probe = await wit<string | null>('document.body.dataset.probe ?? null')
+
+    out.push({
+      label: 'console expression with side effects is refused while the user holds the wheel',
+      success: true,
+      witnessOk: mutation.verdict === 'failed' && String(mutation.error ?? '').includes('side effect') && probe === null,
+      detail: `verdict=${String(mutation.verdict)} probe=${JSON.stringify(probe)} error=${String(mutation.error ?? '').slice(0, 140)}`
+    })
+
+    // ── фаза 5.2 (решение Дмитрия 26.11): окно тишины ──────────────────────
+    // Рука только что была на странице: действие агента НЕ исполняется под
+    // ней (две мыши одновременно не работают) — оно ждёт.
+    await humanInput({ type: 'keyDown', keyCode: 'y' })
+    await humanInput({ type: 'keyUp', keyCode: 'y' })
+
+    let settled = false
+    const queued = act({ kind: 'click', selector: '#b' }).then(answer => {
+      settled = true
+
+      return answer
+    })
+    await new Promise(r => setTimeout(r, 400))
+    const clicksWhileDriving = await wit<number>('window.__e2e.clicks')
+
+    out.push({
+      label: 'while the user is active the agent waits — the click does not land',
+      success: true,
+      witnessOk: !settled && clicksWhileDriving === clicks0,
+      detail: `settled=${settled} clicks=${clicksWhileDriving} (было ${clicks0}); окно тишины в гейте — 1200 мс`
+    })
+
+    // Тишина дольше окна — руль агенту, действие исполняется само: помощь
+    // человека (закрыть модалку, выбрать адрес) больше не замораживает агента.
+    const resumed = await queued
+    const clicksAfterQuiet = await wit<number>('window.__e2e.clicks')
+
+    out.push({
+      label: 'after the quiet window the agent resumes on its own',
+      success: Boolean(resumed.success),
+      witnessOk:
+        clicksAfterQuiet === clicks0 + 1 &&
+        wheelEvents(resumed).includes('wheel_return') &&
+        String(resumed.note ?? '').includes('waited'),
+      detail: `clicks=${clicksAfterQuiet} (было ${clicks0}) note=${String(resumed.note ?? '').slice(0, 160)} events=${wheelEvents(resumed).join(',')}`
+    })
+
+    // «Вернуть» (кнопка ↩ / e2e handBack) — ручной возврат: действие
+    // агента исполняется сразу, не дожидаясь окна тишины.
+    await humanInput({ type: 'keyDown', keyCode: 'h' })
+    await humanInput({ type: 'keyUp', keyCode: 'h' })
+    await new Promise(r => setTimeout(r, 150))
     handBack()
     await new Promise(r => setTimeout(r, 100))
-    const resumed = await act({ kind: 'click', selector: '#b' })
+    const resumedByButton = await act({ kind: 'click', selector: '#b' })
     const clicks2 = await wit<number>('window.__e2e.clicks')
 
     out.push({
-      label: 'handBack returns the wheel to the agent',
-      success: Boolean(resumed.success),
-      witnessOk: clicks2 === clicks0 + 1,
-      detail: `verdict=${JSON.stringify(resumed).slice(0, 120)} clicks=${clicks2}`
+      label: 'handBack returns the wheel to the agent without waiting',
+      success: Boolean(resumedByButton.success),
+      witnessOk: clicks2 === clicks0 + 2 && !String(resumedByButton.note ?? '').includes('waited'),
+      detail: `verdict=${JSON.stringify(resumedByButton).slice(0, 120)} clicks=${clicks2} (ожидалось ${clicks0 + 2})`
     })
 
     // ── фаза 4.2 (руль-UX): плашка в чате + автовозврат по бездействию ────

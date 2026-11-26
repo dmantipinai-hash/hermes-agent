@@ -2188,7 +2188,7 @@ BROWSER_TOOL_SCHEMAS = [
     },
     {
         "name": "browser_click",
-        "description": "Click on an element identified by its ref ID from the snapshot (e.g., '@e5'). The ref IDs are shown in square brackets in the snapshot output. Requires browser_navigate and browser_snapshot to be called first.",
+        "description": "Click on an element identified by its ref ID from the snapshot (e.g., '@e5'). The ref IDs are shown in square brackets in the snapshot output. Requires browser_navigate and browser_snapshot to be called first. If the user is driving the page, the click waits until they stop (a few seconds) instead of failing right away.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -2307,7 +2307,7 @@ BROWSER_TOOL_SCHEMAS = [
     },
     {
         "name": "browser_console",
-        "description": "Get browser console output and JavaScript errors from the current page. Returns console.log/warn/error/info messages and uncaught JS exceptions. Use this to detect silent JavaScript errors, failed API calls, and application warnings. Requires browser_navigate to be called first. When 'expression' is provided, evaluates JavaScript in the page context and returns the result — use this for DOM inspection, reading page state, or extracting data programmatically.",
+        "description": "Get browser console output and JavaScript errors from the current page. Returns console.log/warn/error/info messages and uncaught JS exceptions. Use this to detect silent JavaScript errors, failed API calls, and application warnings. Requires browser_navigate to be called first. When 'expression' is provided, evaluates JavaScript in the page context and returns the result — use this for DOM inspection, reading page state, or extracting data programmatically. While the user is driving the page, the expression runs read-only: side effects are refused.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -2326,7 +2326,7 @@ BROWSER_TOOL_SCHEMAS = [
     },
     {
         "name": "browser_wait_for",
-        "description": "Wait for a page condition instead of re-snapshotting in a loop. SPA sites keep loading 1-3s after a click; one call waits for the text to appear, the URL to settle, a ref from the last snapshot to come back, or the network to go idle. Cheaper and more reliable than polling browser_snapshot. Requires browser_navigate first.",
+        "description": "Wait for a page condition instead of re-snapshotting in a loop. SPA sites keep loading 1-3s after a click; one call waits for the text to appear, the URL to settle, a ref from the last snapshot to come back, or the network to go idle. Cheaper and more reliable than polling browser_snapshot. Requires browser_navigate first. Reading: works even while the user is driving the page.",
         "parameters": {
             "type": "object",
             "properties": {
