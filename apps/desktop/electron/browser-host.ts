@@ -100,6 +100,9 @@ export interface BrowserHostDeps {
   notifyOwnerChange?(hostWebContentsId: number, payload: { auto?: boolean; from: string; owner: string; tabId: string }): void
   /** Фаза 4.2: окно бездействия для автовозврата руля (юниты/e2e сужают). */
   wheelIdleReturnMs?: number
+  /** Фаза 5.2: окно тишины и потолок ожидания (юниты/e2e сужают). */
+  wheelQuietMs?: number
+  wheelWaitMaxMs?: number
   newActionId(): string
   now(): number
   setTimeout(fn: () => void, ms: number): unknown
@@ -116,6 +119,25 @@ export const BROWSER_HOST_ACTION_BUDGET_MS = 20_000
  *  наведение не продлевают (они и рулем не считаются — чтение не ввод). */
 export const WHEEL_IDLE_RETURN_MS = 45_000
 
+/** Фаза 5.2 (решение Дмитрия 26.11): окно тишины руля. Действие агента при
+ *  руле у человека не падает, а ждёт столько миллисекунд БЕЗ доверенного
+ *  ввода — и исполняется: помощь человека (закрыть модалку, выбрать адрес)
+ *  не замораживает агента. Приёмка Локи 26.11: руль переходил к Диме 8 раз
+ *  за 23 минуты, каждое действие агента при этом мгновенно отказывало.
+ *  Окно рассчитано на элементарное действие человека; долгое заполнение
+ *  агенту дешевле ждать, завершив ход (скилл Локи). */
+export const WHEEL_QUIET_MS = 3_000
+
+/** Потолок ожидания тишины: человек работает сам — агент получает честный
+ *  отказ с инструкцией, а не висит фоном («не будет же пять часов ждать»). */
+export const WHEEL_WAIT_MAX_MS = 10_000
+
+const WHEEL_BUSY_ERROR =
+  'user took the wheel — the user is driving this tab and has not let go; input is blocked until they stop ' +
+  'or click the wheel button (↩) in the browser address bar to hand it back. If you need a small action ' +
+  'from them, tell them in one line and end your turn — work resumes on its own once they stop; ' +
+  'reading (browser_snapshot, browser_wait_for) still works'
+
 /** Events kept per tab for `events_since_last`; responses carry at most 20. */
 const EVENT_RING = 50
 
@@ -128,6 +150,7 @@ const NAV_VERBS = new Set(['back', 'forward', 'reload'])
 const NAV_SETTLE_MS = 2500
 const NAV_SETTLE_POLL_MS = 100
 const NAV_READ_TIMEOUT_MS = 1500
+const NAV_TITLE_MIN_WAIT_MS = 400
 
 const LOCATION_READ = '(function () { return JSON.stringify({ url: location.href, title: document.title }) })()'
 const EVENTS_IN_RESPONSE = 20
@@ -139,8 +162,10 @@ const CONSOLE_RING = 200
 
 /** Read-глаголы: разрешены при чужом руле (4.1-G — «зрение без ввода»).
  *  elements было единственным; коденрок-фидбек добавил screenshot и console
- *  (чтение буфера) — они страницу не трогают. eval — ввод: блокируется. */
-const READ_ONLY_KINDS = new Set(['elements', 'screenshot', 'console'])
+ *  (чтение буфера) — они страницу не трогают. Фаза 5.2: wait_for — тоже
+ *  чтение (приёмка Локи 26.11: при чужом руле он отказывал, а скилл обещал
+ *  обратное). eval при чужом руле идёт отдельно — в режиме только чтение. */
+const READ_ONLY_KINDS = new Set(['elements', 'screenshot', 'console', 'wait_for'])
 
 interface QueueEntry {
   actionId: string
@@ -175,6 +200,9 @@ interface GuestTab {
   owner: 'agent' | 'paused' | 'user'
   /** Фаза 4.2: таймер автовозврата руля (живёт, пока owner === 'user'). */
   idleReturnHandle: unknown
+  /** Фаза 5.2: момент последнего доверенного ввода человека — от него
+   *  считается окно тишины для ожидающего действия агента. */
+  lastUserInputAt: number
   /** Фаза 5.0 (§2.4 коррекции курса): timestamp последнего networkAlmostIdle
    *  из lifecycle-событий (Page.setLifecycleEventsEnabled уже в attach). */
   networkIdleAt: number
@@ -212,6 +240,8 @@ const TAKEOVER_INPUT_TYPES = new Set(['mouseDown', 'rawKeyDown', 'keyDown', 'cha
 export class BrowserHostCore {
   private readonly tabs = new Map<string, GuestTab>()
   private readonly results = new Map<string, BrowserHostActResult>()
+  /** Фаза 5.2: сколько действие прождало тишины — уедет note'ом в ответ. */
+  private readonly wheelWaits = new Map<string, number>()
 
   constructor(private readonly deps: BrowserHostDeps) {}
 
@@ -271,6 +301,7 @@ export class BrowserHostCore {
       dialogOpen: null,
       console: [],
       idleReturnHandle: null,
+      lastUserInputAt: 0,
       axBaseline: null,
       axRefs: null,
       networkIdleAt: 0,
@@ -517,23 +548,28 @@ export class BrowserHostCore {
     // (elements/screenshot/console) читают страницу с пометкой, чтобы агент
     // мог сказать «вижу, верните руль». Капкана больше нет: кнопка «Вернуть
     // руль» в адресной строке панели.
-    if (tab.owner !== 'agent' && !READ_ONLY_KINDS.has(String(input.payload.kind ?? ''))) {
-      return this.wrapLegacy(this.collectEvents(tab), actionId, tab, {
-        verdict: 'failed',
-        // Фаза 4.0 (D): takeover-отказ обязан объяснять, ЧТО случилось —
-        // событие 'takeover' в events_since_last приходит этим же ответом.
-        // Фаза 4.1-G: прямое указание на кнопку возврата.
-        error:
-          tab.owner === 'user'
-            ? 'user took the wheel — the user is driving this tab; input is blocked until they click the wheel button (↩) in the browser address bar to hand it back; reading (elements) still works'
-            : 'paused by user'
-      })
+    const kind = String(input.payload.kind ?? '')
+
+    if (!READ_ONLY_KINDS.has(kind) && kind !== 'eval' && tab.owner !== 'agent') {
+      // Пауза — явная воля человека, ждать нечего. Руль (takeover) — фаза
+      // 5.2: действие ждёт тишину; человек работает сам дольше потолка —
+      // честный отказ. Takeover-отказ обязан объяснять, ЧТО случилось:
+      // событие 'takeover' в events_since_last приходит этим же ответом.
+      if (tab.owner === 'paused' || !(await this.waitForQuietWheel(tab, actionId))) {
+        return this.wrapLegacy(this.collectEvents(tab), actionId, tab, {
+          verdict: 'failed',
+          error: tab.owner === 'user' ? WHEEL_BUSY_ERROR : 'paused by user'
+        })
+      }
     }
+
+    // Фаза 5.2: eval при чужом руле — чтение без побочных эффектов.
+    const payload = tab.owner !== 'agent' && kind === 'eval' ? { ...input.payload, foreignWheel: true } : input.payload
 
     return new Promise<BrowserHostActResult>(resolve => {
       const entry: QueueEntry = {
         actionId,
-        payload: input.payload,
+        payload,
         resolve,
         startedAt: 0,
         budgetHandle: null,
@@ -593,6 +629,16 @@ export class BrowserHostCore {
 
         state = await this.readLocation(tab)
       }
+
+      // Приёмка Локи 26.11: title в ответе back был пустым — новый документ
+      // ставит заголовок позже адреса. Дожидаемся, не растягивая потолок.
+      const titleDeadline = Math.max(this.deps.now() + NAV_TITLE_MIN_WAIT_MS, deadline)
+
+      while (!entry.settled && state && !state.title && this.deps.now() < titleDeadline) {
+        await new Promise<void>(resolve => this.deps.setTimeout(resolve, NAV_SETTLE_POLL_MS))
+
+        state = await this.readLocation(tab)
+      }
     }
 
     this.settle(tab, entry, {
@@ -643,6 +689,7 @@ export class BrowserHostCore {
       dialogOpen: null,
       console: [],
       idleReturnHandle: null,
+      lastUserInputAt: 0,
       axBaseline: null,
       axRefs: null,
       networkIdleAt: 0,
@@ -921,6 +968,62 @@ export class BrowserHostCore {
     }
   }
 
+  // ── фаза 5.2: окно тишины руля ───────────────────────────────────────────
+
+  /** Действие агента при руле у человека ждёт тишину (см. WHEEL_QUIET_MS).
+   *  true — руль у агента, действие исполняется; false — человек активен
+   *  дольше потолка. Ввод человека в ожидании продлевает тишину; ручной
+   *  возврат (кнопка ↩) и idle-автовозврат тоже завершают ожидание. */
+  private async waitForQuietWheel(tab: GuestTab, actionId: string): Promise<boolean> {
+    const startedAt = this.deps.now()
+    const deadline = startedAt + (this.deps.wheelWaitMaxMs ?? WHEEL_WAIT_MAX_MS)
+
+    while (tab.owner === 'user') {
+      const rest = (this.deps.wheelQuietMs ?? WHEEL_QUIET_MS) - (this.deps.now() - tab.lastUserInputAt)
+
+      if (rest <= 0) {
+        this.returnWheel(tab, 'quiet window')
+
+        const waited = this.deps.now() - startedAt
+
+        if (waited > 20) {
+          this.wheelWaits.set(actionId, waited)
+        }
+
+        return true
+      }
+
+      if (this.deps.now() + rest > deadline) {
+        return false
+      }
+
+      await new Promise<void>(resolve => this.deps.setTimeout(resolve, rest))
+    }
+
+    return tab.owner === 'agent'
+  }
+
+  /** Руль — агенту: событие wheel_return (увезёт ближайший ответ), журнал и
+   *  мгновенный push в окну (плашка и кнопка ↩ гаснут). */
+  private returnWheel(tab: GuestTab, journalMessage: string): void {
+    this.cancelWheelIdleReturn(tab)
+    tab.owner = 'agent'
+    tab.eventSeq += 1
+    tab.events.push({
+      seq: tab.eventSeq,
+      kind: 'wheel_return',
+      at: this.deps.now(),
+      message: `${journalMessage} — the wheel is back with the agent`
+    })
+
+    if (tab.events.length > EVENT_RING) {
+      tab.events.splice(0, tab.events.length - EVENT_RING)
+    }
+
+    this.journal(tab, { actor: 'system', event: 'owner', from: 'user', to: 'agent', message: journalMessage })
+    this.announceOwner(tab, 'user', { auto: true })
+  }
+
   // ── фаза 4.2: автовозврат руля по бездействию ───────────────────────────
 
   /** Перезапустить окно бездействия: каждый клик/клавиша человека продлевает
@@ -934,25 +1037,9 @@ export class BrowserHostCore {
 
       // Человек мог вернуться рукой (кнопка/ввод) между планированием и
       // выстрелом — тогда тишины нет и руль остаётся ему.
-      if (tab.owner !== 'user') {
-        return
+      if (tab.owner === 'user') {
+        this.returnWheel(tab, 'idle auto-return')
       }
-
-      tab.owner = 'agent'
-      tab.eventSeq += 1
-      tab.events.push({
-        seq: tab.eventSeq,
-        kind: 'wheel_return',
-        at: this.deps.now(),
-        message: 'idle auto-return — the wheel is back with the agent'
-      })
-
-      if (tab.events.length > EVENT_RING) {
-        tab.events.splice(0, tab.events.length - EVENT_RING)
-      }
-
-      this.journal(tab, { actor: 'system', event: 'owner', from: 'user', to: 'agent', message: 'idle auto-return' })
-      this.announceOwner(tab, 'user', { auto: true })
     }, this.deps.wheelIdleReturnMs ?? WHEEL_IDLE_RETURN_MS)
   }
 
@@ -1019,6 +1106,16 @@ export class BrowserHostCore {
       'cdp' in outcome
         ? this.wrapCdp(this.collectEvents(tab), entry.actionId, tab, outcome.cdp)
         : this.wrapLegacy(this.collectEvents(tab), entry.actionId, tab, outcome)
+
+    // Фаза 5.2: действие прождало руку человека — модель видит паузу.
+    const wheelWait = this.wheelWaits.get(entry.actionId)
+
+    if (wheelWait) {
+      this.wheelWaits.delete(entry.actionId)
+      wrapped.note = [wrapped.note, `waited ${wheelWait} ms for the user's hands to rest — the wheel is back with the agent`]
+        .filter(Boolean)
+        .join('; ')
+    }
 
     this.results.set(entry.actionId, wrapped)
 
@@ -1189,6 +1286,8 @@ export class BrowserHostCore {
       if (tab.running) {
         return
       }
+
+      tab.lastUserInputAt = this.deps.now()
 
       if (tab.owner !== 'user') {
         tab.owner = 'user'

@@ -81,7 +81,9 @@ export function registerBrowserHostIpc(): BrowserHostCore {
     },
     // Фаза 4.2: e2e-гейт не ждёт 45 с — окно автовозврата в гейте сужено
     // (2 с: шаг «продление вводом» должен успеть между двумя кликами).
-    ...(process.env.HERMES_DESKTOP_E2E === '1' ? { wheelIdleReturnMs: 2000 } : {}),
+    // Фаза 5.2: окно тишины в гейте — 1.2 с (короче окна автовозврата: шаг
+    // «под активной рукой агент ждёт» должен успеть до idle-возврата).
+    ...(process.env.HERMES_DESKTOP_E2E === '1' ? { wheelIdleReturnMs: 2000, wheelQuietMs: 1200 } : {}),
     setTimeout: (fn, ms) => setTimeout(fn, ms),
     clearTimeout: handle => clearTimeout(handle as Parameters<typeof clearTimeout>[0])
   })

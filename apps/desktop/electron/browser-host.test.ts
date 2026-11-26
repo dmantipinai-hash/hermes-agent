@@ -591,8 +591,10 @@ test('crossHostWithLongQuery: чистая логика порога', async () 
 // нет; живой ввод человека — виден. Детект = клик/клавиша ВНЕ работающего
 // действия.
 
-test('фаза 4.0 (D): клик человека вне действия — руль у него, действия отказывают', async () => {
-  const { core, guest } = harness()
+test('фаза 4.0 (D): клик человека вне действия — руль у него, ввод не исполняется', async () => {
+  // Фаза 5.2: действие агента ждёт окно тишины (здесь сужено — рука только
+  // что была на странице, потолок короче окна: честный отказ, не исполнение).
+  const { core, guest } = harness({ wheelQuietMs: 400, wheelWaitMaxMs: 150 })
 
   // до вмешательства — действие работает
   const ok = core.act({ actionId: 't0', payload: { kind: 'elements' } })
@@ -622,7 +624,7 @@ test('фаза 4.0 (D): клик человека вне действия — р
   assertEq((await reading).verdict, 'done', 'elements читает страницу при чужом руле')
 
   // клавиатура человека — тоже руль (сырой keyDown)
-  const { guest: g2, core: c2 } = harness()
+  const { guest: g2, core: c2 } = harness({ wheelQuietMs: 400, wheelWaitMaxMs: 150 })
   g2.__fire('input-event', { type: 'rawKeyDown', key: 'x' })
   const blocked2 = await c2.act({ actionId: 't2', payload: { kind: 'press', key: 'Enter' } })
   assertEq(blocked2.verdict, 'failed')
@@ -793,7 +795,7 @@ test('фаза 4.0: getMode — эффективный режим для кно�
 })
 
 test('фаза 4.0 (D): setOwner(agent) возвращает руль агенту', async () => {
-  const { core, guest } = harness()
+  const { core, guest } = harness({ wheelQuietMs: 400, wheelWaitMaxMs: 150 })
 
   guest.__fire('input-event', { type: 'mouseDown' })
   const blocked = await core.act({ actionId: 't30', payload: { kind: 'type', ref: '@e1', text: 'x' } })
@@ -865,7 +867,7 @@ test('коденрок: Runtime.consoleAPICalled копится вкладкой
   assertEq((third as unknown as { js_errors: unknown[] }).js_errors.length, 0, 'clear после чтения чистит буфер')
 })
 
-test('коденрок: screenshot/console — read-глаголы при чужом руле; eval — ввод, честный отказ', async () => {
+test('коденрок: screenshot/console — read-глаголы при чужом руле; eval — чтение без побочных эффектов', async () => {
   const { core, guest } = harness()
 
   guest.__fire('input-event', { type: 'mouseDown' })
@@ -888,10 +890,12 @@ test('коденрок: screenshot/console — read-глаголы при чуж
   assertEq(consoleOut.verdict, 'done', 'консоль читается при чужом руле')
   assertOk(String(consoleOut.note ?? '').includes('read-only'), 'ответ помечен read-only')
 
-  // eval мутирует страницу — блокируется как ввод
-  const evalBlocked = await core.act({ actionId: 'ev1', payload: { kind: 'eval', text: '1' } })
-  assertEq(evalBlocked.verdict, 'failed')
-  assertOk(String(evalBlocked.error).includes('user took the wheel'), 'eval — ввод, а не чтение')
+  // Фаза 5.2: eval при чужом руле — чтение (throwOnSideEffect отклонит
+  // мутацию — см. «фаза 5.2: при руле у человека читают…»). Пустой sendCommand
+  // молчит про результат: отказ от выражения, но не от руля — гейт пройден.
+  const evalOut = await core.act({ actionId: 'ev1', payload: { kind: 'eval', text: '1' } })
+  assertEq(evalOut.verdict, 'failed')
+  assertOk(!String(evalOut.error).includes('wheel'), 'eval при чужом руле идёт как чтение, а не блокируется')
 })
 
 // ── фаза 4.2 (руль-UX): автовозврат по бездействию + push владельца ────────
@@ -1148,4 +1152,207 @@ test('рывок 5.1.1: back несёт url и title страницы, куда 
   assertEq(out.verdict, 'done', 'back исполнен')
   assertEq(out.url, 'https://shop.test/', 'ответ называет страницу, куда приехали')
   assertEq(out.title, 'Shop', 'и её заголовок')
+})
+
+// ── фаза 5.2 (решение Дмитрия 26.11): окно тишины руля ─────────────────────
+// Помощь человека агенту (закрыть модалку, выбрать адрес) не должна
+// замораживать агента: приёмка Локи 26.11 — руль переходил к Диме 8 раз за
+// 23 минуты, каждое действие агента при этом мгновенно отказывало.
+
+/** Рука человека в госте вне действия агента — как в проде. */
+const humanTouch = (guest: FakeGuest, type = 'mouseDown'): void => guest.__fire('input-event', { type })
+
+async function waitFor(cond: () => boolean, ms = 3000): Promise<void> {
+  const deadline = Date.now() + ms
+
+  while (!cond()) {
+    if (Date.now() > deadline) {
+      throw new Error('waitFor: условие не наступило')
+    }
+
+    await wait(10)
+  }
+}
+
+test('фаза 5.2: действие агента при руле у человека ждёт окно тишины и исполняется', async () => {
+  const journal: Array<Record<string, unknown>> = []
+  const announced: Array<Record<string, unknown>> = []
+  const { core, executed, guest } = harness({
+    wheelQuietMs: 300,
+    appendJournal: entry => {
+      journal.push(entry as unknown as Record<string, unknown>)
+    },
+    notifyOwnerChange: (_hostId, payload) => {
+      announced.push(payload)
+    }
+  })
+
+  humanTouch(guest)
+
+  let settled = false
+  const pending = core
+    .act({ actionId: 'q1', payload: { kind: 'click', ref: '@e1' } })
+    .then(out => {
+      settled = true
+
+      return out
+    })
+
+  await wait(120)
+
+  assertEq(settled, false, 'сразу после руки человека действие не ответило')
+  assertEq(executed.length, 0, 'и не ушло исполняться')
+
+  await waitFor(() => executed.length === 1)
+  core.actResult('q1', { success: true })
+
+  const out = (await pending) as unknown as Record<string, unknown>
+
+  assertEq(out.success, true, 'после тишины действие исполнено, а не отвергнуто')
+  assertEq(core.getOwner('url:browser'), 'agent', 'руль вернулся агенту')
+  assertEq(
+    ((out.events_since_last as Array<{ kind?: string }> | undefined) ?? []).some(e => e.kind === 'wheel_return'),
+    true,
+    'ответ несёт событие wheel_return'
+  )
+  assertEq(String(out.note ?? '').includes('waited'), true, 'ответ объясняет паузу')
+  assertEq(journal.some(e => e.event === 'owner' && e.message === 'quiet window'), true, 'журнал: возврат по окну тишины')
+  assertEq(announced.some(a => a.auto === true && a.owner === 'agent'), true, 'окно узнало о возврате')
+})
+
+test('фаза 5.2: рука человека всё время на странице — по потолку честный отказ', async () => {
+  const { core, executed, guest } = harness({ wheelQuietMs: 400, wheelWaitMaxMs: 150 })
+
+  humanTouch(guest)
+
+  const out = (await core.act({ actionId: 'q2', payload: { kind: 'click', ref: '@e1' } })) as unknown as Record<string, unknown>
+
+  assertEq(out.verdict, 'failed')
+  assertEq(String(out.error).includes('user took the wheel'), true)
+  assertEq(String(out.error).includes('end your turn'), true, 'инструкция: написать человеку и завершить ход')
+  assertEq(executed.length, 0, 'действие не исполнено')
+  assertEq(core.getOwner('url:browser'), 'user', 'руль остаётся человеку')
+})
+
+test('фаза 5.2: каждый ввод человека продлевает ожидание', async () => {
+  const { core, executed, guest } = harness({ wheelQuietMs: 300 })
+
+  humanTouch(guest)
+
+  const startedAt = Date.now()
+  const pending = core.act({ actionId: 'q3', payload: { kind: 'click', ref: '@e1' } })
+
+  await wait(200)
+  humanTouch(guest)
+  await waitFor(() => executed.length === 1)
+
+  const waited = Date.now() - startedAt
+
+  core.actResult('q3', { success: true })
+  await pending
+
+  assertEq(waited >= 450, true, `исполнено не раньше окна после последнего ввода (прошло ${waited} мс)`)
+})
+
+test('фаза 5.2: пауза не ждёт — как прежде честный отказ', async () => {
+  const { core, executed } = harness({ wheelQuietMs: 300 })
+
+  core.setOwner('url:browser', 'paused')
+
+  const out = (await core.act({ actionId: 'q4', payload: { kind: 'click', ref: '@e1' } })) as unknown as Record<string, unknown>
+
+  assertEq(out.verdict, 'failed')
+  assertEq(String(out.error).includes('paused by user'), true)
+  assertEq(executed.length, 0)
+})
+
+test('фаза 5.2: при руле у человека читают wait_for и console-выражение без побочных эффектов', async () => {
+  const evals: Array<Record<string, unknown>> = []
+  const guest = fakeGuest(11, 7)
+
+  guest.debugger = {
+    attach() {},
+    detach() {},
+    on() {},
+    sendCommand: async (method: string, params: Record<string, unknown> = {}) => {
+      if (method !== 'Runtime.evaluate') {
+        return {}
+      }
+
+      evals.push(params)
+
+      if (String(params.expression ?? '').includes('location.href')) {
+        return { result: { value: JSON.stringify({ url: 'https://x.test/', title: 'X' }) } }
+      }
+
+      if (params.throwOnSideEffect === true && String(params.expression).includes('dataset')) {
+        return {
+          exceptionDetails: {
+            text: 'Uncaught',
+            exception: { description: 'Error: Possible side-effect in debug-evaluate. The source evaluation is aborted.' }
+          }
+        }
+      }
+
+      return { result: { type: 'string', value: 'ok' } }
+    }
+  }
+  const core = new BrowserHostCore(
+    makeDeps({ webContentsFromId: id => (id === 11 ? guest : undefined), deliverExecute: () => {} })
+  )
+  core.register({ tabId: 'url:browser', webContentsId: 11 }, 7)
+
+  // руль у человека; тишина уже наступила — чтение не должно ждать
+  humanTouch(guest)
+
+  const waited = (await core.act({ actionId: 'q5', payload: { kind: 'wait_for', to: 'idle' } })) as unknown as Record<string, unknown>
+
+  assertEq(waited.verdict, 'done', 'wait_for — чтение: исполняется при чужом руле')
+
+  const pure = (await core.act({ actionId: 'q6', payload: { kind: 'eval', text: 'document.title' } })) as unknown as Record<string, unknown>
+
+  assertEq(pure.verdict, 'done', 'чистое выражение читает страницу при чужом руле')
+  assertEq(evals.at(-1)?.throwOnSideEffect, true, 'только без побочных эффектов')
+
+  const mutating = (await core.act({ actionId: 'q7', payload: { kind: 'eval', text: 'document.body.dataset.x = "1"' } })) as unknown as Record<string, unknown>
+
+  assertEq(mutating.verdict, 'failed', 'выражение, меняющее страницу, при чужом руле отклонено')
+  assertEq(String(mutating.error).includes('side effect'), true)
+})
+
+test('фаза 5.2: back отвечает непустым title — заголовок читается после уставания документа', async () => {
+  let reads = 0
+  const guest = fakeGuest(11, 7)
+
+  guest.debugger = {
+    attach() {},
+    detach() {},
+    on() {},
+    sendCommand: async (method: string) => {
+      if (method !== 'Runtime.evaluate') {
+        return {}
+      }
+
+      reads += 1
+
+      // адрес уже новый, а title документ ставит на следующем чтении
+      const title = reads <= 2 ? '' : 'Вторая мировая война — Википедия'
+
+      return { result: { value: JSON.stringify({ url: 'https://ru.wikipedia.org/wiki/Вторая_мировая_война', title }) } }
+    }
+  }
+  const core = new BrowserHostCore(
+    makeDeps({ webContentsFromId: id => (id === 11 ? guest : undefined), deliverExecute: () => {} })
+  )
+  core.register({ tabId: 'url:browser', webContentsId: 11 }, 7)
+  guest.__fire('did-navigate', 'https://ru.wikipedia.org/wiki/Заглавная_страница')
+
+  const pending = core.act({ actionId: 'nav2', payload: { kind: 'back' } })
+  await tick()
+  core.actResult('nav2', { acted: 'back', success: true })
+
+  const out = (await pending) as unknown as Record<string, unknown>
+
+  assertEq(out.url, 'https://ru.wikipedia.org/wiki/Вторая_мировая_война')
+  assertEq(out.title, 'Вторая мировая война — Википедия', 'приёмка Локи 26.11: title в back-ответе был пустым')
 })

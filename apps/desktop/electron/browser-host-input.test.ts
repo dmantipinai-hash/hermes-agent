@@ -1208,3 +1208,44 @@ test('wait_for text: неразрывные пробелы и перенос с�
 
   expect(absent.verdict).toBe('failed')
 })
+
+// ── фаза 5.2: чтение через console при чужом руле ──────────────────────────
+
+test('eval в read-only режиме (чужой руль): чистое чтение — done, побочный эффект — честный failed', async () => {
+  const evals: Array<Record<string, unknown>> = []
+  const { verbs } = makeInput(
+    {},
+    {
+      'Runtime.evaluate': (params: Record<string, unknown>) => {
+        evals.push(params)
+
+        if (params.throwOnSideEffect === true && String(params.expression).includes('dataset')) {
+          return {
+            exceptionDetails: {
+              text: 'Uncaught',
+              exception: { description: 'Error: Possible side-effect in debug-evaluate. The source evaluation is aborted.' }
+            }
+          }
+        }
+
+        return { result: { type: 'string', value: 'ok' } }
+      }
+    }
+  )
+
+  const pure = await verbs.runVerb({ kind: 'eval', text: 'document.title', foreignWheel: true } as CdpActAction)
+
+  expect(pure.verdict).toBe('done')
+  expect(evals.at(-1)?.throwOnSideEffect).toBe(true)
+
+  const mutating = await verbs.runVerb({ kind: 'eval', text: 'document.body.dataset.x = "1"', foreignWheel: true } as CdpActAction)
+
+  expect(mutating.verdict).toBe('failed')
+  expect(String(mutating.error)).toContain('side effect')
+  expect(String(mutating.error)).toContain('browser_wait_for')
+
+  // при своём руле — как прежде, без ограничения
+  await verbs.runVerb({ kind: 'eval', text: 'document.title' } as CdpActAction)
+
+  expect(evals.at(-1)?.throwOnSideEffect).toBeUndefined()
+})

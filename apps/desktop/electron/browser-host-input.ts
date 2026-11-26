@@ -47,6 +47,9 @@ export interface CdpActAction {
   /** Фаза 4.0: повтор уровня 1 после разрешения человека — модель спросила,
    *  человек согласился, действие уходит снова с подтверждением. */
   confirmed?: boolean
+  /** Фаза 5.2: выражение исполняется при руле у человека — только чтение
+   *  (Runtime.evaluate с throwOnSideEffect: мутация страницы отклоняется). */
+  foreignWheel?: boolean
   /** Глагол dialog: принять (true, по умолчанию) или отклонить страницу. */
   accept?: boolean
   promptText?: string
@@ -438,7 +441,10 @@ export class BrowserHostInput {
       const response = (await this.deps.send('Runtime.evaluate', {
         expression,
         returnByValue: true,
-        awaitPromise: true
+        awaitPromise: true,
+        // Фаза 5.2: при чужом руле eval — чтение. V8 сам прерывает выражение
+        // с побочным эффектом («Possible side-effect in debug-evaluate»).
+        ...(action.foreignWheel === true ? { throwOnSideEffect: true } : {})
       })) as
         | {
             exceptionDetails?: { exception?: { description?: string }; text?: string }
@@ -448,11 +454,18 @@ export class BrowserHostInput {
 
       if (response?.exceptionDetails) {
         const details = response.exceptionDetails
+        const description = String(details.exception?.description ?? details.text ?? 'the expression threw')
 
-        return {
-          verdict: 'failed',
-          error: String(details.exception?.description ?? details.text ?? 'the expression threw')
+        if (action.foreignWheel === true && /side-effect in debug-evaluate/i.test(`${description} ${String(details.text ?? '')}`)) {
+          return {
+            verdict: 'failed',
+            error:
+              'the expression has side effects on the page — while the user holds the wheel only side-effect-free reading is allowed ' +
+              '(browser_snapshot, browser_wait_for, read-only browser_console); your next action resumes on its own after a few seconds without user input'
+          }
         }
+
+        return { verdict: 'failed', error: description }
       }
 
       const value = response?.result?.value
