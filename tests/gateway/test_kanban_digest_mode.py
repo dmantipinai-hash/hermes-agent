@@ -35,6 +35,12 @@ class RecordingAdapter:
 
 
 class FailingWakeAdapter(RecordingAdapter):
+    """Send падает (К3: прямой send — канал доставки сводки), wake фиксируется."""
+
+    async def send(self, chat_id, text, metadata=None):
+        self.sent.append({"chat_id": chat_id, "text": text})
+        raise RuntimeError("simulated digest send failure")
+
     async def handle_message(self, event):
         self.handled.append(event)
         raise RuntimeError("simulated digest wake failure")
@@ -149,11 +155,15 @@ def _kanban_home(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# v1.1 (19.10): «сдал/умер» — срочные, мгновенная побудка
+# v1.1 (19.10): «сдал/умер» — срочные, мгновенная побудка.
+# С 27.11 (К1, kanban.digest_completed_urgent) это «конкурсный режим» —
+# включается флагом; мирный режим (default false, буферизация) покрыт в
+# test_kanban_digest_economy.py.
 # ---------------------------------------------------------------------------
 
 
 def test_completed_wakes_immediately_in_digest(monkeypatch):
+    monkeypatch.setattr(kb, "digest_completed_urgent", lambda: True)
     adapter = RecordingAdapter()
     runner = _make_runner(adapter)
     tid = _digest_task("digest")
@@ -166,6 +176,7 @@ def test_completed_wakes_immediately_in_digest(monkeypatch):
 
 
 def test_timed_out_wakes_immediately_in_digest(monkeypatch):
+    monkeypatch.setattr(kb, "digest_completed_urgent", lambda: True)
     adapter = RecordingAdapter()
     runner = _make_runner(adapter)
     tid = _digest_task("digest")
@@ -179,6 +190,7 @@ def test_timed_out_wakes_immediately_in_digest(monkeypatch):
 
 def test_no_duplicate_digest_after_urgent_wake(monkeypatch):
     """Событие, разбудившее срочно, не повторяется следующим дайджестом."""
+    monkeypatch.setattr(kb, "digest_completed_urgent", lambda: True)
     adapter = RecordingAdapter()
     runner = _make_runner(adapter)
     tid = _digest_task("digest")
@@ -254,9 +266,10 @@ def test_digest_flush_one_summary_wake(monkeypatch):
     _age_buffer(7200)
     _run_one_notifier_tick(monkeypatch, runner)
 
-    wakes = adapter.handled
-    assert len(wakes) == 1, "ровно одна побудка-сводка"
-    text = wakes[0].text
+    # К3 (27.11): на push-адаптере сводка идёт прямым send, без wake-хода.
+    assert adapter.handled == [], "агентного хода на сводку больше нет"
+    assert len(adapter.sent) == 1, "ровно одна сводка"
+    text = adapter.sent[0]["text"]
     assert "Канбан-дайджест" in text
     for i in range(3):
         assert f"t_seed_{i}" in text
@@ -270,7 +283,7 @@ def test_digest_flush_not_due_silent(monkeypatch):
 
     _run_one_notifier_tick(monkeypatch, runner)
 
-    assert adapter.handled == [], "недозревшее окно = нет побудки"
+    assert adapter.handled == [] and adapter.sent == [], "недозревшее окно = тишина"
     assert len(_buffer_rows()) == 1
 
 
@@ -283,7 +296,7 @@ def test_digest_flush_failure_keeps_buffer(monkeypatch):
     _run_one_notifier_tick(monkeypatch, runner)
 
     assert len(_buffer_rows()) == 1, "неудачная доставка сводки не теряет события"
-    assert adapter.handled, "попытка доставки была"
+    assert adapter.sent or adapter.handled, "попытка доставки была"
 
 
 def test_digest_restart_midwindow_buffer_survives(monkeypatch):
@@ -300,8 +313,8 @@ def test_digest_restart_midwindow_buffer_survives(monkeypatch):
     runner3 = _make_runner(adapter2)
     _run_one_notifier_tick(monkeypatch, runner3)
 
-    assert len(adapter2.handled) == 1
-    assert "Канбан-дайджест" in adapter2.handled[0].text
+    assert len(adapter2.sent) == 1
+    assert "Канбан-дайджест" in adapter2.sent[0]["text"]
     assert _buffer_rows() == []
 
 

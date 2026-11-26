@@ -13599,6 +13599,68 @@ def digest_default_enabled() -> bool:
         return True
 
 
+def digest_completed_urgent() -> bool:
+    """Whether ``completed``/``timed_out`` bypass the digest buffer (К1, 27.11).
+
+    Default False — «мирный режим»: a finished card is informational for the
+    orchestrator (acceptance reads the scheduled digest), because every
+    instant wake costs a full agent turn (system prompt + session prefix) —
+    measured as the largest input-token leak on the orchestrator profile
+    (ТЗ «экономика уведомлений», 27.11). True restores the 19.10
+    «конкурсный режим» v1.1 verbatim. Kind strings are ``completed`` /
+    ``timed_out``; the ``done`` in digest texts is a display label only.
+    """
+    try:
+        from hermes_cli.config import load_config
+        return bool(
+            (load_config() or {})
+            .get("kanban", {})
+            .get("digest_completed_urgent", False)
+        )
+    except Exception:
+        return False
+
+
+def digest_flush_times() -> list:
+    """Fixed local digest flush times, К2 (27.11): ``["07:30", "13:30", ...]``.
+
+    Empty/absent (or unparsable) → the legacy sliding window
+    (``digest_window``). Values normalize to sorted, deduplicated
+    ``(hour, minute)`` tuples in LOCAL profile time; night events then
+    accumulate until the next scheduled flush instead of waking anyone at
+    00:05. Fails safe to ``[]`` — schedule problems must degrade to the
+    v1 window, never to silence or a crash loop.
+    """
+    try:
+        from hermes_cli.config import load_config
+        raw = (
+            (load_config() or {})
+            .get("kanban", {})
+            .get("digest_flush_times")
+        ) or []
+    except Exception:
+        return []
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, (list, tuple)):
+        return []
+    out: list = []
+    seen: set = set()
+    for item in raw:
+        try:
+            text = str(item).strip()
+            hh, _, mm = text.partition(":")
+            hour, minute = int(hh), int(mm)
+        except (TypeError, ValueError):
+            continue
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            continue
+        if (hour, minute) in seen:
+            continue
+        seen.add((hour, minute))
+        out.append((hour, minute))
+    out.sort()
+    return out
+
+
 def _encode_notify_delivery_metadata(
     metadata: Optional[Mapping[str, Any]],
 ) -> Optional[str]:
@@ -13697,6 +13759,7 @@ def digest_enqueue(
 
 def digest_due_groups(
     conn: sqlite3.Connection, *, window_seconds: int, now: Optional[int] = None,
+    flush_times: Optional[list] = None,
 ) -> list:
     """Groups of buffered events whose OLDEST row is past the window.
 
@@ -13704,6 +13767,16 @@ def digest_due_groups(
     'board': str, 'oldest_at': int, 'rows': [dict, ...]}, ...]`` — one entry
     per subscriber+board with rows ordered oldest-first. Empty when nothing
     is due (silence is the norm).
+
+    ``flush_times`` (К2, 27.11) — fixed LOCAL times like ``[(7, 30)]``
+    (from :func:`digest_flush_times`). When set, a group is due when the
+    last scheduled flush moment ≤ now happened AT OR AFTER the group's
+    oldest row appeared — i.e. one scheduled moment has already passed with
+    these events waiting, so the next tick must flush them (night events
+    accumulate until 07:30 instead of firing at 00:05). Every due group
+    carries ``flush_mark`` (epoch of that last passed moment) so the summary
+    can say «за период с <время>» instead of «за последний час». An empty
+    list keeps the legacy sliding-window semantics verbatim.
     """
     if window_seconds <= 0:
         return []
@@ -13721,6 +13794,22 @@ def digest_due_groups(
             key, {"key": key, "board": r["board"], "oldest_at": int(r["created_at"]), "rows": []},
         )
         g["rows"].append(dict(r))
+    if flush_times:
+        marks = []
+        lt = time.localtime(now)
+        sec_today = lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec
+        for hour, minute in flush_times:
+            mark = now - sec_today + (hour * 3600 + minute * 60)
+            if mark > now:
+                mark -= 86400
+            marks.append(int(mark))
+        last_mark = max(marks)
+        due = []
+        for g in groups.values():
+            if last_mark >= g["oldest_at"]:
+                g["flush_mark"] = last_mark
+                due.append(g)
+        return due
     due = []
     for g in groups.values():
         if now - g["oldest_at"] >= window_seconds:

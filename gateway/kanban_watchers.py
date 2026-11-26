@@ -243,6 +243,31 @@ class GatewayKanbanWatchersMixin:
             _digest_window = int(_kb.digest_window_seconds())
         except Exception:
             _digest_window = 3600
+        # К1 (27.11): «мирный режим» — completed/timed_out буферизуются как
+        # информационные (каждая мгновенная побудка = полный агентный ход с
+        # префиксом сессии; замерено крупнейшей утечкой входных токенов
+        # оркестратора). Флаг kanban.digest_completed_urgent: true возвращает
+        # «конкурсный режим» v1.1 дословно. Fail-safe: False.
+        _digest_completed_urgent = False
+        try:
+            _digest_completed_urgent = bool(_kb.digest_completed_urgent())
+        except Exception:
+            _digest_completed_urgent = False
+        # К2 (27.11): фиксированные времена выдачи сводки (локальное время
+        # профиля). Пусто → прежнее скользящее окно v1. Fail-safe: [].
+        _digest_flush_times: list = []
+        try:
+            _digest_flush_times = list(_kb.digest_flush_times())
+        except Exception:
+            _digest_flush_times = []
+        # Эффективный набор срочных kinds для этого процесса. Kind-строки —
+        # «completed»/«timed_out» («done» в текстах сводки — display-label).
+        _urgent_kinds = _DIGEST_URGENT_KINDS
+        if not _digest_completed_urgent:
+            _urgent_kinds = tuple(
+                kind for kind in _DIGEST_URGENT_KINDS
+                if kind not in ("completed", "timed_out")
+            )
         # Subscriptions are removed only when the task reaches the irreversible
         # archived status. ``done`` is reversible in review/controller flows,
         # so removing its subscription would silence a later reopen. We used
@@ -682,7 +707,7 @@ class GatewayKanbanWatchersMixin:
                         if (
                             digest_mode
                             and kind in _NOTIFIER_WAKE_KINDS
-                            and kind not in _DIGEST_URGENT_KINDS
+                            and kind not in _urgent_kinds
                         ):
                             # Digest buffering (10.10): the event is consumed
                             # into the persistent queue; the cursor advance
@@ -1126,12 +1151,17 @@ class GatewayKanbanWatchersMixin:
                             )
             except Exception as exc:
                 logger.warning("kanban notifier tick failed: %s", exc)
-            # Digest flush (10.10): due groups -> ONE summary wake per
+            # Digest flush (10.10): due groups -> ONE summary per
             # subscriber+board. Failures leave the buffer intact — the next
-            # tick retries, events are never lost.
+            # tick retries, events are never lost. К2 (27.11): with
+            # kanban.digest_flush_times the flush fires on schedule, not on
+            # the sliding window.
             try:
                 if _digest_window > 0:
-                    await self._flush_digest_due(_digest_window)
+                    await self._flush_digest_due(
+                        _digest_window,
+                        flush_times=_digest_flush_times or None,
+                    )
             except Exception as exc:
                 logger.warning("kanban notifier digest flush failed: %s", exc)
             # Sleep with cancellation checks.
@@ -1166,19 +1196,26 @@ class GatewayKanbanWatchersMixin:
         finally:
             conn.close()
 
-    async def _flush_digest_due(self, window: int) -> None:
-        """Deliver due digest groups as ONE summary wake per subscriber.
+    async def _flush_digest_due(
+        self, window: int, flush_times: Optional[list] = None,
+    ) -> None:
+        """Deliver due digest groups as ONE summary per subscriber.
 
-        Routing mirrors the event-loop wake path: push adapters get a
-        synthetic MessageEvent via ``deliver_wake(source=...)`` (the woken
-        agent's reply IS the user-facing notification — same decision as the
-        02.10 ping dedup), non-push adapters get the self-post keyed on the
-        stored chat_id. Buffer rows survive a failed delivery; success clears
-        them in the same board connection.
+        К2 (27.11): ``flush_times`` (fixed local times from
+        ``kanban.digest_flush_times``) replaces the sliding window when set;
+        the summary then names the period («за период с <время прошлого
+        flush>») instead of «за последний час».
+
+        К3 (27.11): on PUSH adapters the summary goes out as a direct
+        ``adapter.send`` — same shape as cron result delivery — with NO
+        agent turn: an informational digest must not pay the session prefix
+        (measured as the largest input-token leak on the orchestrator
+        profile). Only non-push adapters (api_server) keep the self-post
+        wake, which is their sole delivery channel. Buffer rows survive a
+        failed delivery; success clears them in the same board connection.
         """
         from gateway.config import Platform as _Platform
-        from gateway.session import SessionSource
-        from gateway.wake import deliver_wake
+        from gateway.wake import adapter_supports_push, deliver_wake
         from hermes_cli import kanban_db as _kb
 
         def _collect_due():
@@ -1202,7 +1239,8 @@ class GatewayKanbanWatchersMixin:
                 conn = _kb.connect(board=slug)
                 try:
                     for g in _kb.digest_due_groups(
-                        conn, window_seconds=window
+                        conn, window_seconds=window,
+                        flush_times=flush_times,
                     ):
                         g["conn_board"] = slug
                         out.append(g)
@@ -1238,12 +1276,56 @@ class GatewayKanbanWatchersMixin:
                 )
                 title = (r.get("title") or "")[:80]
                 lines.append(f"- {r['task_id']} {label}" + (f" ({title})" if title else ""))
+            period = "за последний час"
+            if g.get("flush_mark"):
+                period = "за период с " + time.strftime(
+                    "%H:%M", time.localtime(int(g["flush_mark"]))
+                )
             text = (
-                f"📋 Канбан-дайджест за последний час ({len(g['rows'])} событий, доска {g['conn_board']}):\n"
+                f"📋 Канбан-дайджест {period} ({len(g['rows'])} событий, доска {g['conn_board']}):\n"
                 + "\n".join(lines)
                 + "\n\nЭто сводка небыстрых событий. Открой карточки по id, если нужно действовать."
             )
             first = g["rows"][0]
+            if adapter_supports_push(adapter):
+                # К3: direct send, no agent turn. A SendResult(success=False)
+                # counts as failure (same contract as the notify branch) —
+                # the buffer keeps the rows and the next tick retries.
+                metadata: dict[str, Any] = {}
+                if thread_id:
+                    metadata["thread_id"] = thread_id
+                try:
+                    _send_res = await adapter.send(
+                        chat_id, text, metadata=metadata,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "kanban digest: direct send failed for %s/%s (%d events kept): %s",
+                        platform_str, chat_id, len(g["rows"]), exc,
+                    )
+                    continue
+                if getattr(_send_res, "success", True) is False:
+                    logger.warning(
+                        "kanban digest: direct send reported failure for %s/%s (%d events kept): %s",
+                        platform_str, chat_id, len(g["rows"]),
+                        getattr(_send_res, "error", None) or "unknown error",
+                    )
+                    continue
+                logger.info(
+                    "kanban digest: delivered %d events to %s/%s profile=%s (direct send, no agent turn)",
+                    len(g["rows"]), platform_str, chat_id, profile or "default",
+                )
+                conn = _kb.connect(board=g["conn_board"])
+                try:
+                    with _kb.write_txn(conn):
+                        _kb.digest_clear_ids(conn, [r["id"] for r in g["rows"]])
+                finally:
+                    conn.close()
+                continue
+            # Non-push (api_server): the self-post wake is the only delivery
+            # channel — unchanged from v1.
+            from gateway.session import SessionSource
+
             chat_type = str(first.get("chat_type") or "").strip() or "group"
             source = SessionSource(
                 platform=plat,
