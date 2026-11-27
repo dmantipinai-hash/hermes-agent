@@ -1266,3 +1266,32 @@ def test_explicit_plugin_toolset_admitted_against_real_a2a_plugin(monkeypatch):
         f"plugin-provided 'a2a' toolset dropped by _get_platform_tools "
         f"(Layer 2 of #81163); enabled={sorted(enabled)}"
     )
+
+
+# ── инцидент Локи 27.11 (5.2-3): тул в статическом списке тулсета без ядра
+#    выкидывает ВЕСЬ тулсет из схемы сессии ─────────────────────────────────
+
+
+def test_explicit_config_keeps_browser_toolset():
+    """Репро инцидента: cbf545078d добавил browser_tabs/tab_focus/tab_close в
+    статический список browser-тулсета, но не в _HERMES_CORE_TOOLS. Платформенные
+    бандлы (hermes-cli) собираются ИЗ ядра, а нативный тулсет включается
+    subset-тестом против бандла — не-ядровой тул ломал issubset, и при явном
+    конфиге toolsets весь browser-тулсет пропадал из схемы (Локи: «нет ни
+    browser_navigate, ни browser_click»). Инвариант: явный конфиг с композитом
+    hermes-cli держит browser-тулсет, пока его статический список ⊆ ядра."""
+    config = {"platform_toolsets": {"cli": ["hermes-cli", "agent_manager", "kanban"]}}
+
+    enabled = _get_platform_tools(config, "cli")
+
+    assert "browser" in enabled, (
+        "browser-тулсет выпал из явного конфига — тул добавлен в статический "
+        "список browser, но не в _HERMES_CORE_TOOLS (см. инцидент 27.11)"
+    )
+
+
+def test_default_config_keeps_browser_toolset():
+    """Та же subset-механика в неявной ветке (конфиг не задан): browser жив."""
+    enabled = _get_platform_tools({}, "cli")
+
+    assert "browser" in enabled
