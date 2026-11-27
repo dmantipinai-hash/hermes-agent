@@ -55,6 +55,12 @@ _HERMES_CORE_TOOLS = [
     "browser_type", "browser_scroll", "browser_back",
     "browser_press", "browser_get_images",
     "browser_vision", "browser_console", "browser_cdp", "browser_dialog", "browser_wait_for",
+    # Фаза 5.2-3 (вкладки): список/фокус/закрытие вкладок панели. ОБЯЗАНЫ
+    # жить здесь же: платформенные бандлы (hermes-*) собираются из ядра, а
+    # нативный browser-тулсет включается subset-тестом против бандла — тул в
+    # статическом списке browser без ядра выкидывает ВЕСЬ тулсет из схемы
+    # сессии (инцидент Локи 27.11: после cbf545078d пропали все browser_*).
+    "browser_tabs", "browser_tab_focus", "browser_tab_close",
     # replaces other tools when browser.backend is "browser-use"
     "browser_exec",
     # Text-to-speech

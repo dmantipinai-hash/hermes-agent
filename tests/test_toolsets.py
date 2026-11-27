@@ -356,3 +356,25 @@ class TestResolveToolsetMemo:
         assert first == second
         assert first  # non-empty sanity
 
+
+
+def test_browser_toolset_static_membership_is_core():
+    """Инцидент Локи 27.11: платформенные бандлы (hermes-*) собираются из
+    _HERMES_CORE_TOOLS, а нативный browser-тулсет включается subset-тестом
+    против бандла (_get_platform_tools). Инструмент в СТАТИЧЕСКОМ списке
+    browser, не попавший в ядро, молча выключает весь тулсет из схемы
+    сессии. Инвариант: статический состав browser — всегда подмножество
+    ядра; вкладочные глаголы 5.2-3 — в обоих списках."""
+    from toolsets import _HERMES_CORE_TOOLS, resolve_toolset
+
+    core = set(_HERMES_CORE_TOOLS)
+    static_browser = set(resolve_toolset("browser", include_registry=False))
+
+    assert static_browser <= core, (
+        f"browser-тулсет вне ядра: {sorted(static_browser - core)} — "
+        "добавь их в _HERMES_CORE_TOOLS, иначе тулсет выпадает из "
+        "platform_toolsets-конфигов (инцидент 27.11)"
+    )
+    for name in ("browser_tabs", "browser_tab_focus", "browser_tab_close"):
+        assert name in core
+        assert name in static_browser
