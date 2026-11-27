@@ -39,9 +39,13 @@ import {
   typeText,
   wheelBy
 } from './preview-drive'
-import { activePreviewInput, type PreviewInputHandle } from './preview-input'
-import { activePreviewNav, type PreviewNavHandle } from './preview-nav'
-import { activePreviewScriptRunner, type PreviewScriptRunner } from './preview-script-runner'
+import { activePreviewInput, previewInputFor, type PreviewInputHandle } from './preview-input'
+import { activePreviewNav, previewNavFor, type PreviewNavHandle } from './preview-nav'
+import {
+  activePreviewScriptRunner,
+  previewScriptRunnerFor,
+  type PreviewScriptRunner
+} from './preview-script-runner'
 
 /** Verbs the pane owns; a guest page cannot drive its own history. */
 const NAV_ACTIONS: readonly (keyof PreviewNavHandle)[] = ['back', 'forward', 'reload']
@@ -948,13 +952,24 @@ async function driveScroll(
 export async function actOnActivePreview(
   action: Omit<PreviewActAction, 'kind'> & { kind: string }
 ): Promise<PreviewActResult> {
+  return actOnPreviewTab(undefined, action)
+}
+
+/** Фаза 5.2-3 (вкладки): то же, но в КОНКРЕТНОЙ вкладке по её id. `tabId`
+ *  undefined = прежняя семантика «активная вкладка» (все старые вызовы).
+ *  Фоновые вкладки живы — pane mirror держит их панели смонтированными, так
+ *  что реестры per-tabId резолвятся и без переключения панели. */
+export async function actOnPreviewTab(
+  tabId: string | undefined,
+  action: Omit<PreviewActAction, 'kind'> & { kind: string }
+): Promise<PreviewActResult> {
   const nav = NAV_ACTIONS.find(verb => verb === action.kind)
 
   if (nav) {
-    const handle = activePreviewNav()
+    const handle = tabId ? previewNavFor(tabId) : activePreviewNav()
 
     if (!handle) {
-      return { error: NOTHING_OPEN, success: false }
+      return { error: tabId ? `tab ${tabId} has no live pane (closed or not mounted yet)` : NOTHING_OPEN, success: false }
     }
 
     handle[nav]()
@@ -964,10 +979,10 @@ export async function actOnActivePreview(
     return { acted: nav, note: 'Page is loading — call elements to see what is on it.', success: true }
   }
 
-  const run = activePreviewScriptRunner()
+  const run = tabId ? previewScriptRunnerFor(tabId) : activePreviewScriptRunner()
 
   if (!run) {
-    return { error: NOTHING_OPEN, success: false }
+    return { error: tabId ? `tab ${tabId} has no live pane (closed or not mounted yet)` : NOTHING_OPEN, success: false }
   }
 
   const typed = action as PreviewActAction
@@ -993,7 +1008,7 @@ export async function actOnActivePreview(
     return trip.kind === 'answered' ? trip.result : { acted: typed.kind, note: NAVIGATED, success: true }
   }
 
-  const input = activePreviewInput()
+  const input = tabId ? previewInputFor(tabId) : activePreviewInput()
 
   if (input && DRIVEN.indexOf(typed.kind) !== -1) {
     return driveAction(run, input, typed)

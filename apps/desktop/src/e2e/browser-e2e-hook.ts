@@ -15,6 +15,7 @@
  * engine cannot fabricate its own evidence.
  */
 
+import { $rightRailActiveTabId } from '@/store/layout'
 import { setPaneWidthOverride } from '@/store/panes'
 import { openPreview } from '@/store/preview'
 
@@ -38,14 +39,17 @@ export type BrowserActPayload = Record<string, unknown> & { kind?: string }
 
 export interface HermesE2EHook {
   /** Open (or re-front) the Browser preview tab at `url` — same store path a
-   *  tool-driven preview open takes. */
-  openUrl(url: string): void
-  /** Run one preview-act verb against the active preview, exactly as the
-   *  gateway event handler would. Resolves with the engine's verdict. */
-  browserAct(action: BrowserActPayload): Promise<Record<string, unknown>>
-  /** Evaluate JS in the ACTIVE guest page — the witness channel. Independent
-   *  of preview-act by construction. Rejects when no live webview exists. */
-  guestEval<T = unknown>(expr: string): Promise<T>
+   *  tool-driven preview open takes. Фаза 5.2-3: `opts.newTab` открывает
+   *  ВТОРУЮ вкладку с явным id (как browser_navigate new_tab=true). */
+  openUrl(url: string, opts?: { newTab?: boolean; tabId?: string }): void
+  /** Run one preview-act verb against the active preview (or the tab named by
+   *  `tabId`), exactly as the gateway event handler would. Resolves with the
+   *  engine's verdict. */
+  browserAct(action: BrowserActPayload, tabId?: string): Promise<Record<string, unknown>>
+  /** Evaluate JS in the ACTIVE guest page (or the tab named by `tabId`) — the
+   *  witness channel. Independent of preview-act by construction. Rejects
+   *  when no live webview exists. */
+  guestEval<T = unknown>(expr: string, tabId?: string): Promise<T>
   /** Wait until a guest page is live and reports its witness object. */
   guestReady(timeoutMs?: number): Promise<boolean>
   /** Resize the browser pane (the matrix's width axis). */
@@ -69,7 +73,26 @@ declare global {
   }
 }
 
+/** Фаза 5.2-3: webview КОНКРЕТНОЙ вкладки — по панельному атрибуту хоста
+ *  (data-preview-browser="<tabId>"), независимому от реестров движка. */
+function tabWebview(tabId: string): WebviewLike | null {
+  return document.querySelector<WebviewLike>(`[data-preview-browser="${tabId}"] webview`)
+}
+
 function activeWebview(): WebviewLike | null {
+  // Фаза 5.2-3: вкладок несколько — «активная» это вкладка ПАНЕЛИ
+  // ($rightRailActiveTabId), а не первый webview в DOM (порядок DOM у
+  // зеркальных панелей не отражает активность стека).
+  const active = $rightRailActiveTabId.get()
+
+  if (active) {
+    const byId = tabWebview(active)
+
+    if (byId) {
+      return byId
+    }
+  }
+
   return document.querySelector<WebviewLike>('webview')
 }
 
@@ -81,30 +104,39 @@ export function installBrowserE2EHook(target: Window = window): void {
   }
 
   target.__hermesE2E = {
-    openUrl(url) {
-      openPreview({ kind: 'url', label: 'E2E', source: url, url })
+    openUrl(url, opts) {
+      const target = { kind: 'url', label: 'E2E', source: url, url } as const
+
+      if (opts?.newTab) {
+        openPreview(target, 'tool-result', { id: opts.tabId })
+
+        return
+      }
+
+      openPreview(target)
     },
 
-    async browserAct(action) {
+    async browserAct(action, tabId?: string) {
       // Фаза 1b: действие идёт через BrowserHost в main — тот же путь, что и
       // у шлюза (реестр + очередь + вердикт v2). Без моста (юнит-тесты) —
       // прямой вызов движка, чтобы хук остался работоспособным в jsdom.
       const relay = target.hermesDesktop?.browserHost?.act
 
       if (relay) {
-        return (await relay({ payload: action as Record<string, unknown> })) as Record<string, unknown>
+        return (await relay({ payload: action as Record<string, unknown>, tabId })) as Record<string, unknown>
       }
 
       const mod = await import('@/app/chat/right-rail/preview-act')
-      const verdict: unknown = await mod.actOnActivePreview(
-        action as Parameters<typeof mod.actOnActivePreview>[0]
+      const verdict: unknown = await mod.actOnPreviewTab(
+        tabId,
+        action as Parameters<typeof mod.actOnPreviewTab>[1]
       )
 
       return verdict as Record<string, unknown>
     },
 
-    async guestEval<T>(expr: string) {
-      const wv = activeWebview()
+    async guestEval<T>(expr: string, tabId?: string) {
+      const wv = (tabId ? tabWebview(tabId) : activeWebview()) ?? activeWebview()
 
       if (!wv) {
         throw new Error('no live webview')

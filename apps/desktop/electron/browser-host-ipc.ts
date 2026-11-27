@@ -79,6 +79,15 @@ export function registerBrowserHostIpc(): BrowserHostCore {
         host.send('hermes:browser-host:owner-changed', payload)
       }
     },
+    // Фаза 5.2-3 (вкладки): панельные просьбы main — показать вкладку
+    // человеку (focus) или закрыть (close). Окно резолвит id по $previewTabs.
+    notifyTabEvent: (hostWebContentsId, payload) => {
+      const host = webContents.fromId(hostWebContentsId)
+
+      if (host && !host.isDestroyed()) {
+        host.send('hermes:browser-host:tab-event', payload)
+      }
+    },
     // Фаза 4.2: e2e-гейт не ждёт 45 с — окно автовозврата в гейте сужено
     // (2 с: шаг «продление вводом» должен успеть между двумя кликами).
     // Фаза 5.2: окно тишины в гейте — 1.2 с (короче окна автовозврата: шаг

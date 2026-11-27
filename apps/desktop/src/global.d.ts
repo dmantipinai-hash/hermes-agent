@@ -32,10 +32,15 @@ declare global {
         getMode: (tabId: string) => Promise<{ mode: 'auto' | 'confirm'; scope: 'default' | 'site' | 'task' } | undefined>
         getOwner: (tabId: string) => Promise<'agent' | 'paused' | 'user' | undefined>
         onExecute: (
-          callback: (request: { actionId: string; payload: Record<string, unknown> }) => void
+          callback: (request: { actionId: string; payload: Record<string, unknown>; tabId?: string }) => void
         ) => () => void
         onOwnerChanged?: (
           callback: (payload: { auto?: boolean; from: string; owner: 'agent' | 'paused' | 'user'; tabId: string }) => void
+        ) => () => void
+        /** Фаза 5.2-3 (вкладки): main просит окно показать вкладку (focus)
+         *  или закрыть её (close) — browser_tab_focus / browser_tab_close. */
+        onTabEvent?: (
+          callback: (payload: { tabId: string; type: 'close' | 'focus' }) => void
         ) => () => void
       }
       // Resolve a backend connection. Omit `profile` (or pass the primary) for

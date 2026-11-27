@@ -214,16 +214,27 @@ function previewTargetForSource(target: PreviewTarget, source: PreviewRecordSour
 
 /** Open (or re-front) the tab for `target`. Re-opening an existing tab refreshes
  *  its target so a stale label/path can't outlive the thing it points at. The
- *  only way anything reaches a preview. */
-export function openPreview(target: PreviewTarget, source: PreviewRecordSource = 'manual') {
+ *  only way anything reaches a preview.
+ *
+ * Фаза 5.2-3 (вкладки): `opts.id` задаёт вкладку ЯВНЫМ id (браузерные вкладки
+ * агента, 'url:t<uid>' — иначе все url делят единственный BROWSER_TAB_ID);
+ * `opts.background` открывает вкладку, НЕ перетаскивая панель на неё (руль у
+ * человека — панель не дёргается, агент работает в фоне). */
+export function openPreview(
+  target: PreviewTarget,
+  source: PreviewRecordSource = 'manual',
+  opts: { background?: boolean; id?: string } = {}
+) {
   const resolved = previewTargetForSource(target, source)
-  const id = previewTabId(resolved)
+  const id = (typeof opts.id === 'string' && opts.id ? opts.id : previewTabId(resolved)) as RightRailTabId
   const current = $previewTabs.get()
   const index = current.findIndex(tab => tab.id === id)
   const tab: PreviewTab = { id, target: resolved }
 
   $previewTabs.set(index === -1 ? [...current, tab] : current.map((item, i) => (i === index ? tab : item)))
-  selectRightRailTab(id)
+  if (!opts.background) {
+    selectRightRailTab(id)
+  }
 }
 
 /** Open the Browser tab — the surface, not a page. Keeps whatever it was last

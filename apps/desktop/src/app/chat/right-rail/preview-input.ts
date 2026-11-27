@@ -58,3 +58,9 @@ export function activePreviewInput(): PreviewInputHandle | null {
 
   return (tab && handles.get(tab.id)) || null
 }
+
+/** A SPECIFIC tab's input channel (фаза 5.2-3: действия в фоновой вкладке).
+ *  Null = the tab has no live pane (closed, or never mounted). */
+export function previewInputFor(tabId: string): PreviewInputHandle | null {
+  return handles.get(tabId) ?? null
+}

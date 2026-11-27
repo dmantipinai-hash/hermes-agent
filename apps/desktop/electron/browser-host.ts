@@ -66,6 +66,9 @@ export interface BrowserHostGuestWebContents {
   loadURL(url: string): Promise<unknown>
   setWindowOpenHandler(handler: (details: { url: string }) => { action: string }): void
   debugger: BrowserHostDebugger
+  /** Фаза 5.2-3: заголовок страницы для browser_tabs. Optional — интерфейс
+   *  структурный, фейки юнитов могут не иметь метода. */
+  getTitle?(): string
 }
 
 export interface BrowserHostDebugger {
@@ -92,12 +95,18 @@ export interface BrowserHostDeps {
    *  ever happens on a live guest, i.e. long after it. Electron caches the
    *  session object per partition, so identity stays stable across calls. */
   partitionSession(): unknown
-  /** Delivers the execution request to the registering window's renderer. */
-  deliverExecute(hostWebContentsId: number, request: { actionId: string; payload: Record<string, unknown> }): void
+  /** Delivers the execution request to the registering window's renderer.
+   *  Фаза 5.2-3: request несёт tabId — renderer-исполнитель обязан резолвить
+   *  КОНКРЕТНУЮ вкладку (фоновые вкладки живы), а не активную панель. */
+  deliverExecute(hostWebContentsId: number, request: { actionId: string; payload: Record<string, unknown>; tabId?: string }): void
   /** Фаза 4.2 (руль-UX, предложение Локи 24.11): push о смене владельца
    *  вкладки в окно-хост. Плашка «Вернуть руль» в чате и кнопка ↩ в баре
    *  обновляются мгновенно; 2с-поллинг в preview-pane остаётся страховкой. */
   notifyOwnerChange?(hostWebContentsId: number, payload: { auto?: boolean; from: string; owner: string; tabId: string }): void
+  /** Фаза 5.2-3 (вкладки): просьба окну-хосту о ПАНЕЛЬНОМ действии с
+   *  вкладкой — показать человеку (focus) или закрыть (close). Реестр main
+   *  не владеет панелями; окно резолвит id по своим $previewTabs. */
+  notifyTabEvent?(hostWebContentsId: number, payload: { type: 'focus' | 'close'; tabId: string }): void
   /** Фаза 4.2: окно бездействия для автовозврата руля (юниты/e2e сужают). */
   wheelIdleReturnMs?: number
   /** Фаза 5.2: окно тишины и потолок ожидания (юниты/e2e сужают). */
@@ -499,13 +508,89 @@ export class BrowserHostCore {
     return this.tabs.get(tabId)?.owner
   }
 
-  tabsSnapshot(): Array<{ attached: boolean; owner: GuestTab['owner']; tabId: string; url?: string }> {
+  tabsSnapshot(): Array<{ attached: boolean; owner: GuestTab['owner']; tabId: string; title?: string; url?: string }> {
     return [...this.tabs.values()].map(tab => ({
       tabId: tab.tabId,
       owner: tab.owner,
       attached: tab.attached,
-      url: tab.events.at(-1)?.url
+      url: tab.events.at(-1)?.url,
+      title: this.guestTitle(tab)
     }))
+  }
+
+  /** Фаза 5.2-3: заголовок вкладки для browser_tabs — живой гость знает
+   *  свой title; фейки/мёртвые гости молчат (пустая строка не врёт). */
+  private guestTitle(tab: GuestTab): string {
+    try {
+      return tab.wc?.getTitle?.() ?? ''
+    } catch {
+      return ''
+    }
+  }
+
+  /** Фаза 5.2-3: tab_focus (показать вкладку человеку в панели) и tab_close.
+   *  Реестр main не владеет панелями окна — шлём окну-хосту событие через
+   *  deps.notifyTabEvent; для close вычищаем гостя сразу (панель закроется
+   *  по событию; её собственный detach уже ничего не найдёт). Требуем
+   *  ЗАРЕГИСТРИРОВАННОГО гостя: панельная вкладка без живого webview для
+   *  агента не существует (browser_tabs её тоже не видит) — честный failed
+   *  вместо события в никуда. Focus страницы не трогает — при чужом руле
+   *  разрешён (показ, не ввод). */
+  private metaTabPaneVerb(
+    actionId: string,
+    verb: 'tab_focus' | 'tab_close',
+    input: { payload: Record<string, unknown>; senderWebContentsId?: number; tabId?: string }
+  ): BrowserHostActResult {
+    // Цель едет любым из трёх путей: отдельным аргументом relay (гейтвей-реле
+    // поднимает payload.tabId наверх), полем payload.tabId (прямой вызов /
+    // e2e-хук) или payload.tab (alias). Все — строки; пустое → отказ ниже.
+    const targetId =
+      input.tabId ||
+      (typeof input.payload.tabId === 'string' && input.payload.tabId ? input.payload.tabId : '') ||
+      String(input.payload.tab ?? '')
+
+    if (!targetId) {
+      return this.wrapLegacy([], actionId, null, {
+        verdict: 'failed',
+        error: `${verb} needs a tab id — call browser_tabs for the live list`
+      })
+    }
+
+    const tab = this.tabs.get(targetId)
+
+    if (!tab) {
+      return this.wrapLegacy([], actionId, null, {
+        verdict: 'failed',
+        error: `unknown tab ${targetId} (no registered guest) — call browser_tabs for the live list`
+      })
+    }
+
+    const hostId = tab.hostWebContentsId || input.senderWebContentsId
+
+    try {
+      this.deps.notifyTabEvent?.(hostId, { type: verb === 'tab_focus' ? 'focus' : 'close', tabId: targetId })
+    } catch {
+      /* окно умерло — ниже честный отказ по отсутствию эффекта не нужен:
+         реестр для close уже чистим, focus без окна безвреден */
+    }
+
+    if (verb === 'tab_close') {
+      this.unregister(targetId, 'tab closed (agent)')
+    }
+
+    return {
+      v: 2,
+      actionId,
+      verdict: 'done',
+      path: 'legacy-engine',
+      success: true,
+      events_since_last: [],
+      tab_id: targetId,
+      note:
+        verb === 'tab_focus'
+          ? 'pane switched to this tab for the user'
+          : 'tab closed'
+    }
   }
 
   /** Фаза 4.0: эффективный режим вкладки для UI-кнопки 🛡/⚡ — та же
@@ -559,6 +644,30 @@ export class BrowserHostCore {
     senderWebContentsId?: number
   }): Promise<BrowserHostActResult> {
     const actionId = input.actionId || this.deps.newActionId()
+
+    // Фаза 5.2-3 (вкладки): мета-глаголы реестра вкладок. Страницу НЕ
+    // трогают (исполняются здесь, без renderer-движка), поэтому идут ДО
+    // резолва цели и ДО проверки руля: 'tabs' осмыслен и на пустой панели,
+    // tab_focus/tab_close адресуются явным id вкладки (payload.tabId — цель
+    // несёт сам глагол, реле передаёт её как input.tabId).
+    const metaKind = String(input.payload.kind ?? '')
+
+    if (metaKind === 'tabs') {
+      return {
+        v: 2,
+        actionId,
+        verdict: 'done',
+        path: 'legacy-engine',
+        success: true,
+        events_since_last: [],
+        tabs: this.tabsSnapshot()
+      }
+    }
+
+    if (metaKind === 'tab_focus' || metaKind === 'tab_close') {
+      return this.metaTabPaneVerb(actionId, metaKind, input)
+    }
+
     let tabId = input.tabId || this.defaultTabId()
 
     if (!tabId) {
@@ -1017,11 +1126,19 @@ export class BrowserHostCore {
           return
         }
 
-        this.deps.deliverExecute(tab.hostWebContentsId, { actionId: entry.actionId, payload: entry.payload })
+        this.deps.deliverExecute(tab.hostWebContentsId, {
+          actionId: entry.actionId,
+          payload: entry.payload,
+          tabId: tab.tabId
+        })
       })
       .catch(() => {
         if (!entry.settled) {
-          this.deps.deliverExecute(tab.hostWebContentsId, { actionId: entry.actionId, payload: entry.payload })
+          this.deps.deliverExecute(tab.hostWebContentsId, {
+            actionId: entry.actionId,
+            payload: entry.payload,
+            tabId: tab.tabId
+          })
         }
       })
   }

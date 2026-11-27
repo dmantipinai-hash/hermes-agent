@@ -165,3 +165,25 @@ describe('preview store', () => {
     expect(window.localStorage.getItem('hermes.desktop.previewTabs.v2')).toBe('[]')
   })
 })
+
+// ── фаза 5.2-3: вкладки ────────────────────────────────────────────────────
+
+describe('openPreview (5.2-3): явный id и фоновое открытие', () => {
+  it('opts.id задаёт id вкладки; background не переключает панель', () => {
+    closeRightRail()
+    openPreview(urlTarget('https://first.test'), 'tool-result')
+    expect($rightRailActiveTabId.get()).toBe('url:browser')
+
+    openPreview(urlTarget('https://second.test'), 'tool-result', { background: true, id: 'url:tsecond' })
+
+    // вкладка существует со своим id…
+    expect($previewTabs.get().some(tab => tab.id === 'url:tsecond')).toBe(true)
+    // …но панель осталась на первой
+    expect($rightRailActiveTabId.get()).toBe('url:browser')
+
+    // обычное открытие с тем же id — переиспользует вкладку и активирует её
+    openPreview(urlTarget('https://second.test/x'), 'tool-result', { id: 'url:tsecond' })
+    expect($rightRailActiveTabId.get()).toBe('url:tsecond')
+    expect($previewTabs.get().filter(tab => tab.id === 'url:tsecond')).toHaveLength(1)
+  })
+})

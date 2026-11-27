@@ -30,6 +30,14 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
       ipcRenderer.on('hermes:browser-host:owner-changed', listener)
 
       return () => ipcRenderer.removeListener('hermes:browser-host:owner-changed', listener)
+    },
+    // Фаза 5.2-3 (вкладки): просьба main о панельном действии — показать
+    // вкладку человеку (browser_tab_focus) или закрыть её (browser_tab_close).
+    onTabEvent: callback => {
+      const listener = (_event, payload) => callback(payload)
+      ipcRenderer.on('hermes:browser-host:tab-event', listener)
+
+      return () => ipcRenderer.removeListener('hermes:browser-host:tab-event', listener)
     }
   },
   e2e: { enabled: process.env.HERMES_DESKTOP_E2E === '1' },

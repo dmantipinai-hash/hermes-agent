@@ -3,6 +3,7 @@ import { useCallback } from 'react'
 import { gatewayEventCompletedFileDiff } from '@/lib/gateway-events'
 import { normalizeOrLocalPreviewTarget } from '@/lib/local-preview'
 import { reachablePreviewUrl } from '@/lib/preview-reach'
+import { $browserWheelOwner } from '@/app/chat/right-rail/browser-guard-mode'
 import {
   $previewTabs,
   beginPreviewServerRestart,
@@ -68,12 +69,12 @@ export function usePreviewRouting({ baseHandleGatewayEvent, currentCwd, requestG
         // SCREEN — the primary chat or an open tile — not only the focused
         // one: the turn's window routing already scoped the event to this
         // window, and gating on focus made the open silently vanish whenever
-        // the user's click had moved focus to a different zone by the time
-        // the tool ran (an "open reddit" they explicitly asked for). A
-        // session that is NOT visible anywhere still can't yank the pane
+        // the user's click had moved focus to a different zone by the time the
+        // tool ran (an "open reddit" they explicitly asked for). A session
+        // that is NOT visible anywhere still can't yank the pane
         // open (offer, don't hijack). Routes through the same normalizer as
         // the file browser so URLs, localhost, and file paths all resolve.
-        const { url, label } = asRecord(event.payload)
+        const { url, label, newTab, tabId } = asRecord(event.payload)
         const target = typeof url === 'string' ? url.trim() : ''
 
         const onScreen = (sid: string) =>
@@ -94,6 +95,22 @@ export function usePreviewRouting({ baseHandleGatewayEvent, currentCwd, requestG
               // the user still sees the address the agent named.
               const url = resolved.kind === 'url' ? await reachablePreviewUrl(resolved.url) : resolved.url
               const reached = url === resolved.url ? resolved : { ...resolved, label: resolved.label || target, url }
+
+              // Фаза 5.2-3 (вкладки): newTab открывает ВТОРУЮ браузерную
+              // вкладку с явным id (все прежние пути делят единственный
+              // url:browser). Панель переезжает на неё — как popup-автофокус,
+              // принятый Локи; НО если человек за рулём традиционной вкладки,
+              // открываем фоновой — панель не дёргаем (показать сможет
+              // browser_tab_focus).
+              if (newTab === true && typeof tabId === 'string' && tabId.startsWith('url:')) {
+                openPreview(
+                  trimmedLabel ? { ...reached, label: trimmedLabel } : reached,
+                  'tool-result',
+                  { background: $browserWheelOwner.get() === 'user', id: tabId }
+                )
+
+                return
+              }
 
               openPreview(trimmedLabel ? { ...reached, label: trimmedLabel } : reached, 'tool-result')
             }
