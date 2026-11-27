@@ -53,3 +53,9 @@ export function activePreviewNav(): PreviewNavHandle | null {
 
   return (tab && handles.get(tab.id)) || null
 }
+
+/** A SPECIFIC tab's commands (фаза 5.2-3: history verbs in a background tab).
+ *  Null = the tab has no live pane. */
+export function previewNavFor(tabId: string): PreviewNavHandle | null {
+  return handles.get(tabId) ?? null
+}

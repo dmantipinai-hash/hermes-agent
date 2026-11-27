@@ -2163,6 +2163,10 @@ BROWSER_TOOL_SCHEMAS = [
                     "enum": ["auto", "pane", "headless"],
                     "description": "Where this task's browser runs. 'auto' (default): the Hermes desktop pane when this session has one (the user watches the same page), otherwise a separate automated browser. 'pane'/'headless' choose explicitly; the choice sticks for the whole task."
                 },
+                "new_tab": {
+                    "type": "boolean",
+                    "description": "Desktop pane only: open the URL in a NEW browser tab instead of navigating the current one. The answer carries tab_id; use it as 'tab' in other verbs to act in that tab, browser_tabs to list tabs, browser_tab_focus to show it to the user. Default false (navigate in place)."
+                },
                 "confirmed": {
                     "type": "boolean",
                     "description": "Resend flag after the user approved a level-1 action this session asked about (desktop pane mode): the same call with confirmed=true executes and will not ask again for this site."
@@ -2177,6 +2181,10 @@ BROWSER_TOOL_SCHEMAS = [
         "parameters": {
             "type": "object",
             "properties": {
+                "tab": {
+                    "type": "string",
+                    "description": "Desktop pane only: act in this tab (id from browser_tabs or browser_navigate new_tab) instead of the active pane tab. Background tabs stay alive."
+                },
                 "full": {
                     "type": "boolean",
                     "description": "If true, returns complete page content. If false (default), returns compact view with interactive elements only.",
@@ -2192,6 +2200,10 @@ BROWSER_TOOL_SCHEMAS = [
         "parameters": {
             "type": "object",
             "properties": {
+                "tab": {
+                    "type": "string",
+                    "description": "Desktop pane only: act in this tab (id from browser_tabs or browser_navigate new_tab) instead of the active pane tab. Background tabs stay alive."
+                },
                 "ref": {
                     "type": "string",
                     "description": "The element reference from the snapshot (e.g., '@e5', '@e12')"
@@ -2210,6 +2222,10 @@ BROWSER_TOOL_SCHEMAS = [
         "parameters": {
             "type": "object",
             "properties": {
+                "tab": {
+                    "type": "string",
+                    "description": "Desktop pane only: act in this tab (id from browser_tabs or browser_navigate new_tab) instead of the active pane tab. Background tabs stay alive."
+                },
                 "ref": {
                     "type": "string",
                     "description": "The element reference from the snapshot (e.g., '@e3')"
@@ -2241,6 +2257,10 @@ BROWSER_TOOL_SCHEMAS = [
         "parameters": {
             "type": "object",
             "properties": {
+                "tab": {
+                    "type": "string",
+                    "description": "Desktop pane only: act in this tab (id from browser_tabs or browser_navigate new_tab) instead of the active pane tab. Background tabs stay alive."
+                },
                 "direction": {
                     "type": "string",
                     "enum": ["up", "down"],
@@ -2260,11 +2280,56 @@ BROWSER_TOOL_SCHEMAS = [
         }
     },
     {
+        "name": "browser_tabs",
+        "description": "Desktop pane only: list the browser tabs this task can act on — id, url, title, wheel owner (agent/user). Tabs stay alive in the background; pass the id as 'tab' to any browser verb to act in that tab. Empty list when the pane has no tabs.",
+        "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": []
+        }
+    },
+    {
+        "name": "browser_tab_focus",
+        "description": "Desktop pane only: switch the visible pane to a tab (id from browser_tabs). This is a show, not input: it works even while the user holds the wheel. Acting in a tab does NOT require focusing it — background tabs accept verbs.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "tab": {
+                    "type": "string",
+                    "description": "Desktop pane only: act in this tab (id from browser_tabs or browser_navigate new_tab) instead of the active pane tab. Background tabs stay alive."
+                },
+                "tab": {
+                    "type": "string",
+                    "description": "Tab id from browser_tabs / browser_navigate(new_tab=true)"
+                }
+            },
+            "required": ["tab"]
+        }
+    },
+    {
+        "name": "browser_tab_close",
+        "description": "Desktop pane only: close a browser tab (id from browser_tabs). Closing the last tab empties the pane — reopen with browser_navigate.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "tab": {
+                    "type": "string",
+                    "description": "Tab id from browser_tabs / browser_navigate(new_tab=true)"
+                }
+            },
+            "required": ["tab"]
+        }
+    },
+    {
         "name": "browser_press",
         "description": "Press a keyboard key. Useful for submitting forms (Enter), navigating (Tab), or keyboard shortcuts. Requires browser_navigate to be called first.",
         "parameters": {
             "type": "object",
             "properties": {
+                "tab": {
+                    "type": "string",
+                    "description": "Desktop pane only: act in this tab (id from browser_tabs or browser_navigate new_tab) instead of the active pane tab. Background tabs stay alive."
+                },
                 "key": {
                     "type": "string",
                     "description": "Key to press (e.g., 'Enter', 'Tab', 'Escape', 'ArrowDown')"
@@ -2292,6 +2357,14 @@ BROWSER_TOOL_SCHEMAS = [
         "parameters": {
             "type": "object",
             "properties": {
+                "tab": {
+                    "type": "string",
+                    "description": "Desktop pane only: act in this tab (id from browser_tabs or browser_navigate new_tab) instead of the active pane tab. Background tabs stay alive."
+                },
+                "tab": {
+                    "type": "string",
+                    "description": "Desktop pane only: act in this tab (id from browser_tabs or browser_navigate new_tab) instead of the active pane tab. Background tabs stay alive."
+                },
                 "question": {
                     "type": "string",
                     "description": "What you want to know about the page visually. Be specific about what you're looking for."
@@ -2311,6 +2384,10 @@ BROWSER_TOOL_SCHEMAS = [
         "parameters": {
             "type": "object",
             "properties": {
+                "tab": {
+                    "type": "string",
+                    "description": "Desktop pane only: act in this tab (id from browser_tabs or browser_navigate new_tab) instead of the active pane tab. Background tabs stay alive."
+                },
                 "clear": {
                     "type": "boolean",
                     "default": False,
@@ -2330,6 +2407,10 @@ BROWSER_TOOL_SCHEMAS = [
         "parameters": {
             "type": "object",
             "properties": {
+                "tab": {
+                    "type": "string",
+                    "description": "Desktop pane only: act in this tab (id from browser_tabs or browser_navigate new_tab) instead of the active pane tab. Background tabs stay alive."
+                },
                 "text": {
                     "type": "string",
                     "description": "Wait until this substring appears in the visible page text (whitespace-insensitive: line breaks and non-breaking spaces are ignored)"
@@ -3365,7 +3446,7 @@ def evaluate_url_safety(url: str) -> Optional[dict]:
     return None
 
 
-def browser_navigate(url: str, task_id: Optional[str] = None, backend: Optional[str] = None, pane_bridge: Optional[Callable] = None) -> str:
+def browser_navigate(url: str, task_id: Optional[str] = None, backend: Optional[str] = None, pane_bridge: Optional[Callable] = None, new_tab: bool = False) -> str:
     """
     Navigate to a URL in the browser.
 
@@ -3483,7 +3564,7 @@ def browser_navigate(url: str, task_id: Optional[str] = None, backend: Optional[
     # Фаза 4.1: задача пошла в панель — мост browser_pane_callback
     # (транспорт v2: очередь, бюджет, вердикты, предохранители 4.0).
     if pane_nav:
-        return pane_navigate(url, pane_bridge)
+        return pane_navigate(url, pane_bridge, new_tab=new_tab)
 
     # Camofox backend — delegate after safety checks pass
     if _is_camofox_mode():
@@ -3624,6 +3705,7 @@ def browser_snapshot(
     task_id: Optional[str] = None,
     user_task: Optional[str] = None,
     pane_bridge: Optional[Callable] = None,
+    tab: Optional[str] = None,
 ) -> str:
     """
     Get a text-based snapshot of the current page's accessibility tree.
@@ -3638,10 +3720,10 @@ def browser_snapshot(
     """
     # Фаза 4.1: задача идёт в панель — инвентарь панельного AX-снимка (тот
     # же формат browser_snapshot, что у headless — фаза 3).
-    from tools.browser_pane_backend import pane_selected, pane_snapshot
+    from tools.browser_pane_backend import pane_selected, pane_tab_field, pane_snapshot
 
     if pane_selected(task_id or "default", pane_bridge):
-        return pane_snapshot(pane_bridge, full=full)
+        return pane_snapshot(pane_bridge, full=full, **pane_tab_field(tab))
 
     if _is_camofox_mode():
         from tools.browser_camofox import camofox_snapshot
@@ -3727,7 +3809,7 @@ def browser_snapshot(
         return json.dumps(_copy_fallback_warning(response, result), ensure_ascii=False)
 
 
-def browser_click(ref: str, task_id: Optional[str] = None, pane_bridge: Optional[Callable] = None, confirmed: Optional[bool] = None) -> str:
+def browser_click(ref: str, task_id: Optional[str] = None, pane_bridge: Optional[Callable] = None, confirmed: Optional[bool] = None, tab: Optional[str] = None) -> str:
     """
     Click on an element.
 
@@ -3743,8 +3825,12 @@ def browser_click(ref: str, task_id: Optional[str] = None, pane_bridge: Optional
     if pane_selected(task_id or "default", pane_bridge):
         if not ref.startswith("@"):
             ref = f"@{ref}"
+        from tools.browser_pane_backend import pane_tab_field as _tab_field
+
         return pane_verb(
-            "click", pane_bridge, {"ref": ref, "confirmed": confirmed}, {"clicked": ref}
+            "click", pane_bridge,
+            {"ref": ref, "confirmed": confirmed, **_tab_field(tab)},
+            {"clicked": ref},
         )
 
     if _is_camofox_mode():
@@ -3776,7 +3862,7 @@ def browser_click(ref: str, task_id: Optional[str] = None, pane_bridge: Optional
         return json.dumps(_copy_fallback_warning(response, result), ensure_ascii=False)
 
 
-def browser_type(ref: str, text: str, task_id: Optional[str] = None, pane_bridge: Optional[Callable] = None, confirmed: Optional[bool] = None, append: bool = False, caret: Optional[int] = None) -> str:
+def browser_type(ref: str, text: str, task_id: Optional[str] = None, pane_bridge: Optional[Callable] = None, confirmed: Optional[bool] = None, append: bool = False, caret: Optional[int] = None, tab: Optional[str] = None) -> str:
     """
     Type text into an input field.
 
@@ -3802,7 +3888,9 @@ def browser_type(ref: str, text: str, task_id: Optional[str] = None, pane_bridge
             ref = f"@{ref}"
         # В панель текст уходит как есть (ввод уже за полов 4.0); в ответ —
         # редактированный для отображения, как у CLI-пути.
-        fields: Dict[str, Any] = {"ref": ref, "text": text, "confirmed": confirmed}
+        from tools.browser_pane_backend import pane_tab_field as _tab_field
+
+        fields: Dict[str, Any] = {"ref": ref, "text": text, "confirmed": confirmed, **_tab_field(tab)}
         if append:
             fields["append"] = True
         if caret is not None:
@@ -3853,7 +3941,7 @@ def browser_type(ref: str, text: str, task_id: Optional[str] = None, pane_bridge
         return json.dumps(response, ensure_ascii=False)
 
 
-def browser_scroll(direction: str, task_id: Optional[str] = None, pane_bridge: Optional[Callable] = None) -> str:
+def browser_scroll(direction: str, task_id: Optional[str] = None, pane_bridge: Optional[Callable] = None, tab: Optional[str] = None) -> str:
     """
     Scroll the page.
 
@@ -3879,8 +3967,10 @@ def browser_scroll(direction: str, task_id: Optional[str] = None, pane_bridge: O
     from tools.browser_pane_backend import pane_selected, pane_verb
 
     if pane_selected(task_id or "default", pane_bridge):
+        from tools.browser_pane_backend import pane_tab_field as _tab_field
+
         amount = _SCROLL_PIXELS if direction == "down" else -_SCROLL_PIXELS
-        return pane_verb("scroll", pane_bridge, {"amount": amount})
+        return pane_verb("scroll", pane_bridge, {"amount": amount, **_tab_field(tab)})
 
     if _is_camofox_mode():
         from tools.browser_camofox import camofox_scroll
@@ -3908,7 +3998,7 @@ def browser_scroll(direction: str, task_id: Optional[str] = None, pane_bridge: O
     return json.dumps(_copy_fallback_warning(response, result), ensure_ascii=False)
 
 
-def browser_back(task_id: Optional[str] = None, pane_bridge: Optional[Callable] = None) -> str:
+def browser_back(task_id: Optional[str] = None, pane_bridge: Optional[Callable] = None, tab: Optional[str] = None) -> str:
     """
     Navigate back in browser history.
 
@@ -3921,7 +4011,9 @@ def browser_back(task_id: Optional[str] = None, pane_bridge: Optional[Callable] 
     from tools.browser_pane_backend import pane_selected, pane_verb
 
     if pane_selected(task_id or "default", pane_bridge):
-        return pane_verb("back", pane_bridge)
+        from tools.browser_pane_backend import pane_tab_field as _tab_field
+
+        return pane_verb("back", pane_bridge, _tab_field(tab))
 
     if _is_camofox_mode():
         from tools.browser_camofox import camofox_back
@@ -3964,7 +4056,7 @@ def browser_back(task_id: Optional[str] = None, pane_bridge: Optional[Callable] 
         return json.dumps(_copy_fallback_warning(response, result), ensure_ascii=False)
 
 
-def browser_press(key: str, task_id: Optional[str] = None, pane_bridge: Optional[Callable] = None, confirmed: Optional[bool] = None) -> str:
+def browser_press(key: str, task_id: Optional[str] = None, pane_bridge: Optional[Callable] = None, confirmed: Optional[bool] = None, tab: Optional[str] = None) -> str:
     """
     Press a keyboard key.
 
@@ -3980,7 +4072,13 @@ def browser_press(key: str, task_id: Optional[str] = None, pane_bridge: Optional
     if pane_selected(task_id or "default", pane_bridge):
         # Клавиша без цели — контракту headless: фокусу страницы (activeElement,
         # fallback body) — движок панели понимает press без ref с фазы 4.1.
-        return pane_verb("press", pane_bridge, {"key": key, "confirmed": confirmed}, {"pressed": key})
+        from tools.browser_pane_backend import pane_tab_field as _tab_field
+
+        return pane_verb(
+            "press", pane_bridge,
+            {"key": key, "confirmed": confirmed, **_tab_field(tab)},
+            {"pressed": key},
+        )
 
     if _is_camofox_mode():
         from tools.browser_camofox import camofox_press
@@ -4014,6 +4112,7 @@ def browser_wait_for(
     timeout: Optional[int] = None,
     task_id: Optional[str] = None,
     pane_bridge: Optional[Callable] = None,
+    tab: Optional[str] = None,
 ) -> str:
     """
     Wait for a page condition instead of polling with snapshots.
@@ -4049,6 +4148,9 @@ def browser_wait_for(
             if not ref.startswith("@"):
                 ref = f"@{ref}"
             fields["ref"] = ref
+        from tools.browser_pane_backend import pane_tab_field as _tab_field
+
+        fields.update(_tab_field(tab))
         return pane_verb("wait_for", pane_bridge, fields, {"waited": True})
 
     # headless: CLI wait покрывает url/fn/idle; ref живёт только в снимке CLI
@@ -4098,7 +4200,7 @@ def _blocked_private_page_action(effective_task_id: str, action: str) -> Optiona
     }, ensure_ascii=False)
 
 
-def browser_console(clear: bool = False, expression: Optional[str] = None, task_id: Optional[str] = None, pane_bridge: Optional[Callable] = None) -> str:
+def browser_console(clear: bool = False, expression: Optional[str] = None, task_id: Optional[str] = None, pane_bridge: Optional[Callable] = None, tab: Optional[str] = None) -> str:
     """Get browser console messages and JavaScript errors, or evaluate JS in the page.
 
     When ``expression`` is provided, evaluates JavaScript in the page context
@@ -4122,10 +4224,10 @@ def browser_console(clear: bool = False, expression: Optional[str] = None, task_
         if policy_error:
             return json.dumps({"success": False, "error": policy_error}, ensure_ascii=False)
 
-        from tools.browser_pane_backend import pane_eval, pane_selected
+        from tools.browser_pane_backend import pane_eval, pane_selected, pane_tab_field
 
         if pane_selected(task_id or "default", pane_bridge):
-            answer = pane_eval(expression, pane_bridge)
+            answer = pane_eval(expression, pane_bridge, **pane_tab_field(tab))
 
             if not answer.get("success"):
                 return json.dumps(answer, ensure_ascii=False)
@@ -4144,10 +4246,10 @@ def browser_console(clear: bool = False, expression: Optional[str] = None, task_
         return _browser_eval(expression, task_id)
 
     # --- Console output mode (original behaviour) ---
-    from tools.browser_pane_backend import pane_console, pane_selected
+    from tools.browser_pane_backend import pane_console, pane_selected, pane_tab_field
 
     if pane_selected(task_id or "default", pane_bridge):
-        answer = pane_console(clear, pane_bridge)
+        answer = pane_console(clear, pane_bridge, **pane_tab_field(tab))
 
         if not answer.get("success"):
             return json.dumps(answer, ensure_ascii=False)
@@ -4711,7 +4813,7 @@ def _maybe_stop_recording(task_id: str):
             _recording_sessions.discard(task_id)
 
 
-def browser_get_images(task_id: Optional[str] = None, pane_bridge: Optional[Callable] = None) -> str:
+def browser_get_images(task_id: Optional[str] = None, pane_bridge: Optional[Callable] = None, tab: Optional[str] = None) -> str:
     """
     Get all images on the current page.
 
@@ -4733,10 +4835,10 @@ def browser_get_images(task_id: Optional[str] = None, pane_bridge: Optional[Call
         })).filter(img => img.src && !img.src.startsWith('data:'))
     )"""
 
-    from tools.browser_pane_backend import pane_eval, pane_selected
+    from tools.browser_pane_backend import pane_eval, pane_selected, pane_tab_field
 
     if pane_selected(task_id or "default", pane_bridge):
-        answer = pane_eval(js_code, pane_bridge)
+        answer = pane_eval(js_code, pane_bridge, **pane_tab_field(tab))
 
         if not answer.get("success"):
             return json.dumps(answer, ensure_ascii=False)
@@ -4812,7 +4914,7 @@ def browser_get_images(task_id: Optional[str] = None, pane_bridge: Optional[Call
         return json.dumps(_copy_fallback_warning(response, result), ensure_ascii=False)
 
 
-def browser_vision(question: str, annotate: bool = False, task_id: Optional[str] = None, pane_bridge: Optional[Callable] = None) -> Union[str, Dict[str, Any]]:
+def browser_vision(question: str, annotate: bool = False, task_id: Optional[str] = None, pane_bridge: Optional[Callable] = None, tab: Optional[str] = None) -> Union[str, Dict[str, Any]]:
     """
     Take a screenshot of the current page for visual inspection.
 
@@ -4856,11 +4958,11 @@ def browser_vision(question: str, annotate: bool = False, task_id: Optional[str]
     # скриншот чужой страницы — тот класс бага, который чиним.
     _pane_captured = False
     _pane_note = None
-    from tools.browser_pane_backend import pane_screenshot, pane_selected
+    from tools.browser_pane_backend import pane_screenshot, pane_selected, pane_tab_field
 
     if pane_selected(task_id or "default", pane_bridge):
         screenshots_dir.mkdir(parents=True, exist_ok=True)
-        pane_result = pane_screenshot(screenshot_path, pane_bridge, full=True)
+        pane_result = pane_screenshot(screenshot_path, pane_bridge, full=True, **pane_tab_field(tab))
 
         if not pane_result.get("success"):
             return json.dumps({
@@ -5698,6 +5800,49 @@ if __name__ == "__main__":
     print("  snapshot = browser_snapshot(task_id='my_task')")
 
 
+def browser_tabs(task_id: Optional[str] = None, pane_bridge: Optional[Callable] = None) -> str:
+    """Список вкладок панели (фаза 5.2-3): id/url/title/owner.
+
+    Только панель: headless-режим вкладок не держит (одна страница на
+    задачу) — честный отказ, а не пустой список.
+    """
+    from tools.browser_pane_backend import pane_tabs
+
+    if not pane_bridge:
+        return json.dumps({
+            "success": False,
+            "error": "browser_tabs is desktop-pane only; this session has no pane bridge",
+        }, ensure_ascii=False)
+
+    return pane_tabs(pane_bridge)
+
+
+def browser_tab_focus(tab: str, task_id: Optional[str] = None, pane_bridge: Optional[Callable] = None) -> str:
+    """Показать вкладку человеку в панели (фаза 5.2-3). Показ, не ввод."""
+    from tools.browser_pane_backend import pane_tab_focus
+
+    if not pane_bridge:
+        return json.dumps({
+            "success": False,
+            "error": "browser_tab_focus is desktop-pane only; this session has no pane bridge",
+        }, ensure_ascii=False)
+
+    return pane_tab_focus(pane_bridge, tab)
+
+
+def browser_tab_close(tab: str, task_id: Optional[str] = None, pane_bridge: Optional[Callable] = None) -> str:
+    """Закрыть вкладку панели (фаза 5.2-3). Последняя — панель пустеет."""
+    from tools.browser_pane_backend import pane_tab_close
+
+    if not pane_bridge:
+        return json.dumps({
+            "success": False,
+            "error": "browser_tab_close is desktop-pane only; this session has no pane bridge",
+        }, ensure_ascii=False)
+
+    return pane_tab_close(pane_bridge, tab)
+
+
 # ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
@@ -5709,7 +5854,7 @@ registry.register(
     name="browser_navigate",
     toolset="browser",
     schema=_BROWSER_SCHEMA_MAP["browser_navigate"],
-    handler=lambda args, **kw: browser_navigate(url=args.get("url", ""), task_id=kw.get("task_id"), backend=args.get("backend"), pane_bridge=kw.get("pane_bridge")),
+    handler=lambda args, **kw: browser_navigate(url=args.get("url", ""), task_id=kw.get("task_id"), backend=args.get("backend"), pane_bridge=kw.get("pane_bridge"), new_tab=args.get("new_tab", False)),
     check_fn=check_browser_requirements,
     emoji="🌐",
 )
@@ -5718,7 +5863,7 @@ registry.register(
     toolset="browser",
     schema=_BROWSER_SCHEMA_MAP["browser_snapshot"],
     handler=lambda args, **kw: browser_snapshot(
-        full=args.get("full", False), task_id=kw.get("task_id"), user_task=kw.get("user_task"), pane_bridge=kw.get("pane_bridge")),
+        full=args.get("full", False), task_id=kw.get("task_id"), user_task=kw.get("user_task"), pane_bridge=kw.get("pane_bridge"), tab=args.get("tab")),
     check_fn=check_browser_requirements,
     emoji="📸",
 )
@@ -5726,7 +5871,7 @@ registry.register(
     name="browser_click",
     toolset="browser",
     schema=_BROWSER_SCHEMA_MAP["browser_click"],
-    handler=lambda args, **kw: browser_click(ref=args.get("ref", ""), task_id=kw.get("task_id"), pane_bridge=kw.get("pane_bridge"), confirmed=args.get("confirmed")),
+    handler=lambda args, **kw: browser_click(ref=args.get("ref", ""), task_id=kw.get("task_id"), pane_bridge=kw.get("pane_bridge"), confirmed=args.get("confirmed"), tab=args.get("tab")),
     check_fn=check_browser_requirements,
     emoji="👆",
 )
@@ -5734,7 +5879,7 @@ registry.register(
     name="browser_type",
     toolset="browser",
     schema=_BROWSER_SCHEMA_MAP["browser_type"],
-    handler=lambda args, **kw: browser_type(ref=args.get("ref", ""), text=args.get("text", ""), task_id=kw.get("task_id"), pane_bridge=kw.get("pane_bridge"), confirmed=args.get("confirmed"), append=args.get("append", False), caret=args.get("caret")),
+    handler=lambda args, **kw: browser_type(ref=args.get("ref", ""), text=args.get("text", ""), task_id=kw.get("task_id"), pane_bridge=kw.get("pane_bridge"), confirmed=args.get("confirmed"), append=args.get("append", False), caret=args.get("caret"), tab=args.get("tab")),
     check_fn=check_browser_requirements,
     emoji="⌨️",
 )
@@ -5742,7 +5887,7 @@ registry.register(
     name="browser_scroll",
     toolset="browser",
     schema=_BROWSER_SCHEMA_MAP["browser_scroll"],
-    handler=lambda args, **kw: browser_scroll(direction=args.get("direction", "down"), task_id=kw.get("task_id"), pane_bridge=kw.get("pane_bridge")),
+    handler=lambda args, **kw: browser_scroll(direction=args.get("direction", "down"), task_id=kw.get("task_id"), pane_bridge=kw.get("pane_bridge"), tab=args.get("tab")),
     check_fn=check_browser_requirements,
     emoji="📜",
 )
@@ -5750,7 +5895,7 @@ registry.register(
     name="browser_back",
     toolset="browser",
     schema=_BROWSER_SCHEMA_MAP["browser_back"],
-    handler=lambda args, **kw: browser_back(task_id=kw.get("task_id"), pane_bridge=kw.get("pane_bridge")),
+    handler=lambda args, **kw: browser_back(task_id=kw.get("task_id"), pane_bridge=kw.get("pane_bridge"), tab=args.get("tab")),
     check_fn=check_browser_requirements,
     emoji="◀️",
 )
@@ -5758,7 +5903,7 @@ registry.register(
     name="browser_press",
     toolset="browser",
     schema=_BROWSER_SCHEMA_MAP["browser_press"],
-    handler=lambda args, **kw: browser_press(key=args.get("key", ""), task_id=kw.get("task_id"), pane_bridge=kw.get("pane_bridge"), confirmed=args.get("confirmed")),
+    handler=lambda args, **kw: browser_press(key=args.get("key", ""), task_id=kw.get("task_id"), pane_bridge=kw.get("pane_bridge"), confirmed=args.get("confirmed"), tab=args.get("tab")),
     check_fn=check_browser_requirements,
     emoji="⌨️",
 )
@@ -5767,7 +5912,7 @@ registry.register(
     name="browser_get_images",
     toolset="browser",
     schema=_BROWSER_SCHEMA_MAP["browser_get_images"],
-    handler=lambda args, **kw: browser_get_images(task_id=kw.get("task_id"), pane_bridge=kw.get("pane_bridge")),
+    handler=lambda args, **kw: browser_get_images(task_id=kw.get("task_id"), pane_bridge=kw.get("pane_bridge"), tab=args.get("tab")),
     check_fn=check_browser_requirements,
     emoji="🖼️",
 )
@@ -5775,7 +5920,7 @@ registry.register(
     name="browser_vision",
     toolset="browser",
     schema=_BROWSER_SCHEMA_MAP["browser_vision"],
-    handler=lambda args, **kw: browser_vision(question=args.get("question", ""), annotate=args.get("annotate", False), task_id=kw.get("task_id"), pane_bridge=kw.get("pane_bridge")),
+    handler=lambda args, **kw: browser_vision(question=args.get("question", ""), annotate=args.get("annotate", False), task_id=kw.get("task_id"), pane_bridge=kw.get("pane_bridge"), tab=args.get("tab")),
     check_fn=check_browser_vision_requirements,
     emoji="👁️",
 )
@@ -5786,15 +5931,39 @@ registry.register(
     handler=lambda args, **kw: browser_wait_for(
         text=args.get("text"), url=args.get("url"), ref=args.get("ref"),
         idle=args.get("idle", False), timeout=args.get("timeout"),
-        task_id=kw.get("task_id"), pane_bridge=kw.get("pane_bridge")),
+        task_id=kw.get("task_id"), pane_bridge=kw.get("pane_bridge"), tab=args.get("tab")),
     check_fn=check_browser_requirements,
     emoji="⏳",
+)
+registry.register(
+    name="browser_tabs",
+    toolset="browser",
+    schema=_BROWSER_SCHEMA_MAP["browser_tabs"],
+    handler=lambda args, **kw: browser_tabs(task_id=kw.get("task_id"), pane_bridge=kw.get("pane_bridge")),
+    check_fn=check_browser_requirements,
+    emoji="🗂️",
+)
+registry.register(
+    name="browser_tab_focus",
+    toolset="browser",
+    schema=_BROWSER_SCHEMA_MAP["browser_tab_focus"],
+    handler=lambda args, **kw: browser_tab_focus(tab=args.get("tab", ""), task_id=kw.get("task_id"), pane_bridge=kw.get("pane_bridge")),
+    check_fn=check_browser_requirements,
+    emoji="🎯",
+)
+registry.register(
+    name="browser_tab_close",
+    toolset="browser",
+    schema=_BROWSER_SCHEMA_MAP["browser_tab_close"],
+    handler=lambda args, **kw: browser_tab_close(tab=args.get("tab", ""), task_id=kw.get("task_id"), pane_bridge=kw.get("pane_bridge")),
+    check_fn=check_browser_requirements,
+    emoji="❌",
 )
 registry.register(
     name="browser_console",
     toolset="browser",
     schema=_BROWSER_SCHEMA_MAP["browser_console"],
-    handler=lambda args, **kw: browser_console(clear=args.get("clear", False), expression=args.get("expression"), task_id=kw.get("task_id"), pane_bridge=kw.get("pane_bridge")),
+    handler=lambda args, **kw: browser_console(clear=args.get("clear", False), expression=args.get("expression"), task_id=kw.get("task_id"), pane_bridge=kw.get("pane_bridge"), tab=args.get("tab")),
     check_fn=check_browser_requirements,
     emoji="🖥️",
 )

@@ -735,3 +735,131 @@ def test_click_answer_carries_element_count_and_delta_fields():
     assert out["success"] is True
     assert out["element_count"] == 1
     assert out["delta_unchanged"] == 12
+
+
+# ── фаза 5.2-3: вкладки ────────────────────────────────────────────────────
+
+
+def test_pane_act_carries_tab_id():
+    """Явный tab= у глагола доезжает до моста полем tabId (цель действия)."""
+    bridge = FakeBridge([v2("done", acted="clicked")])
+    json.loads(pane.pane_verb("click", bridge, {"ref": "@e1", **pane.pane_tab_field("url:tabc1")}))
+
+    assert bridge.payloads[-1]["tabId"] == "url:tabc1"
+    assert pane.pane_tab_field(None) == {}
+
+
+def test_pane_navigate_new_tab_emits_and_polls_with_tab_id(monkeypatch):
+    """new_tab: preview.open несёт newTab+tabId (url:t…), опрос готовности —
+    с ЯВНЫМ tabId (панель могла не переключиться при чужом руле), ответ
+    возвращает tab_id."""
+    _fake_desktop(monkeypatch)
+    monkeypatch.setattr(pane, "NAV_POLL_INTERVAL_S", 0)
+    emitted = []
+    monkeypatch.setattr(pane.desktop_ui, "emit", lambda e, p: emitted.append((e, p)) or True)
+    bridge = FakeBridge([v2("done", result={"snapshot": "s", "url": "https://shop.test/item", "title": "Item"})])
+
+    out = json.loads(pane.pane_navigate("https://shop.test/item", bridge, new_tab=True))
+
+    event, payload = emitted[0]
+    assert event == "preview.open"
+    assert payload["newTab"] is True
+    assert payload["tabId"].startswith("url:t")
+    tab_id = payload["tabId"]
+
+    assert out["success"] is True
+    assert out["tab_id"] == tab_id
+    assert all(p.get("tabId") == tab_id for p in bridge.payloads), "опрос готовности — с явным tabId"
+
+
+def test_pane_navigate_in_place_has_no_new_tab_fields(monkeypatch):
+    """Без new_tab — прежний контракт preview.open (навигация на месте)."""
+    _fake_desktop(monkeypatch)
+    monkeypatch.setattr(pane, "NAV_POLL_INTERVAL_S", 0)
+    emitted = []
+    monkeypatch.setattr(pane.desktop_ui, "emit", lambda e, p: emitted.append((e, p)) or True)
+    bridge = FakeBridge([v2("done", result={"snapshot": "s", "url": "https://a.test/", "title": "A"})])
+
+    out = json.loads(pane.pane_navigate("https://a.test/", bridge))
+
+    event, payload = emitted[0]
+    assert event == "preview.open"
+    assert "newTab" not in payload and "tabId" not in payload
+    assert "tab_id" not in out
+    assert all("tabId" not in p for p in bridge.payloads)
+
+
+def test_pane_tabs_normalizes_main_snapshot():
+    """browser_tabs: список из main нормализуется к id/url/title/owner/attached."""
+    answer = v2(
+        "done",
+        tabs=[
+            {"tabId": "url:browser", "url": "https://shop.test/search", "title": "Поиск", "owner": "agent", "attached": True},
+            {"tabId": "url:tabc2", "url": "https://shop.test/item", "title": "Карточка", "owner": "user", "attached": True},
+        ],
+    )
+    bridge = FakeBridge([answer])
+
+    out = json.loads(pane.pane_tabs(bridge))
+
+    assert out["success"] is True
+    assert [t["id"] for t in out["tabs"]] == ["url:browser", "url:tabc2"]
+    assert out["tabs"][1]["owner"] == "user"
+    assert bridge.payloads[0]["action"] == "tabs"
+
+
+def test_pane_tabs_failure_is_honest():
+    bridge = FakeBridge([v2("failed", error="boom")])
+    out = json.loads(pane.pane_tabs(bridge))
+    assert out["success"] is False
+
+
+def test_pane_tab_focus_and_close_carry_tab_id():
+    """tab_focus/tab_close: цель едет полем tabId (реле → input.tabId main)."""
+    focus_bridge = FakeBridge([v2("done", tab_id="url:tabc2", note="pane switched to this tab for the user")])
+    out = json.loads(pane.pane_tab_focus(focus_bridge, "url:tabc2"))
+    assert out["success"] is True
+    assert focus_bridge.payloads[0]["action"] == "tab_focus"
+    assert focus_bridge.payloads[0]["tabId"] == "url:tabc2"
+
+    close_bridge = FakeBridge([v2("done", tab_id="url:tabc2", note="tab closed")])
+    out = json.loads(pane.pane_tab_close(close_bridge, "url:tabc2"))
+    assert out["success"] is True
+    assert close_bridge.payloads[0]["action"] == "tab_close"
+
+
+def test_browser_tool_tab_plumbing_end_to_end(monkeypatch):
+    """tab= у browser_click доезжает до моста через registry.dispatch — тот
+    слой проводки, что живой агент (дыра 4.1-A была именно в нём)."""
+    from tools.registry import registry
+
+    pane.resolve_navigate_backend("rt_tab1", lambda p: v2())  # auto → pane
+    bridge = FakeBridge([v2("done", acted="clicked")])
+
+    cli_called = []
+    monkeypatch.setattr(browser_tool, "_run_browser_command", lambda *a, **k: cli_called.append(a) or {"success": True, "data": {}})
+
+    out = json.loads(registry.dispatch("browser_click", {"ref": "e1", "tab": "url:tabc2"}, task_id="rt_tab1", pane_bridge=bridge))
+
+    assert out["success"] is True
+    assert bridge.payloads[-1]["tabId"] == "url:tabc2"
+    assert not cli_called
+
+
+def test_browser_tabs_without_bridge_is_honest():
+    out = json.loads(browser_tool.browser_tabs())
+    assert out["success"] is False
+    assert "pane" in out["error"]
+
+
+def test_navigate_new_tab_flag_reaches_pane(monkeypatch):
+    """new_tab=true у browser_navigate уходит в pane_navigate (не в CLI)."""
+    _fake_desktop(monkeypatch)
+    monkeypatch.setattr(pane, "NAV_POLL_INTERVAL_S", 0)
+    emitted = []
+    monkeypatch.setattr(pane.desktop_ui, "emit", lambda e, p: emitted.append((e, p)) or True)
+    bridge = FakeBridge([v2("done", result={"snapshot": "s", "url": "https://b.test/", "title": "B"})])
+
+    out = json.loads(browser_tool.browser_navigate("https://b.test/", task_id="rt_tab2", pane_bridge=bridge, new_tab=True))
+
+    assert out["tab_id"] == emitted[0][1]["tabId"]

@@ -52,3 +52,21 @@ export function previewActActionFromPayload(payload: GatewayEventPayload | undef
     url: p.url
   }
 }
+
+/**
+ * Фаза 5.2-3 (вкладки): цель действия по умолчанию — АКТИВНАЯ браузерная
+ * вкладка панели (то, что видит человек), а не «первый url:-гость в Map'е
+ * main» (при нескольких вкладках это непредсказуемо). Явный tabId из payload
+ * сильнее; активная панель не браузерная (файл/артефакт) — не подставляем
+ * ничего, main отвечает прежним фолбэком.
+ */
+export function resolveRelayTabId(
+  payloadTabId: unknown,
+  activeTabId: string | null | undefined
+): string | undefined {
+  if (typeof payloadTabId === 'string' && payloadTabId) {
+    return payloadTabId
+  }
+
+  return activeTabId && activeTabId.startsWith('url:') ? activeTabId : undefined
+}

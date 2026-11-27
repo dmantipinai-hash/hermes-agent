@@ -8,7 +8,7 @@
 import { expect, test } from 'vitest'
 
 import type { GatewayEventPayload } from '@/lib/chat-messages'
-import { previewActActionFromPayload } from '@/lib/preview-act/relay-action'
+import { previewActActionFromPayload, resolveRelayTabId } from '@/lib/preview-act/relay-action'
 
 test('контракт реле: verb-поля, confirmed, full/clear/text доезжают', () => {
   const action = previewActActionFromPayload({
@@ -62,4 +62,19 @@ test('контракт реле: отсутствующие поля — undefin
   expect(action.confirmed).toBe(false)
   // рывок 5.1.1: probe — только явный true (пробное чтение navigate)
   expect(action.probe).toBe(false)
+})
+
+test('resolveRelayTabId (5.2-3): явный tabId из payload сильнее всего', () => {
+  expect(resolveRelayTabId('url:tabc2', 'url:browser')).toBe('url:tabc2')
+})
+
+test('resolveRelayTabId (5.2-3): без явного — активная БРАУЗЕРНАЯ вкладка панели', () => {
+  expect(resolveRelayTabId(undefined, 'url:t9')).toBe('url:t9')
+  expect(resolveRelayTabId('', 'url:browser')).toBe('url:browser')
+})
+
+test('resolveRelayTabId (5.2-3): активная панель не браузерная — ничего не подставляем', () => {
+  expect(resolveRelayTabId(undefined, 'file:/tmp/x.html')).toBeUndefined()
+  expect(resolveRelayTabId(undefined, null)).toBeUndefined()
+  expect(resolveRelayTabId(undefined, undefined)).toBeUndefined()
 })

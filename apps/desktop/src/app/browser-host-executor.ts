@@ -10,9 +10,11 @@
  */
 
 /** Same lazy-load discipline as the gateway bridge (see gateway-event.ts):
- *  the engine chunk stays off the boot path. */
-function loadPreviewEngine(): Promise<(action: Record<string, unknown>) => Promise<Record<string, unknown>>> {
-  return import('@/app/chat/right-rail/preview-act').then(mod => mod.actOnActivePreview as never)
+ *  the engine chunk stays off the boot path. Фаза 5.2-3: принимает tabId —
+ *  исполнение идёт в КОНКРЕТНУЮ вкладку (фоновые вкладки живы), undefined =
+ *  прежняя семантика «активная вкладка» (все действия без явной цели). */
+function loadPreviewEngine(): Promise<(tabId: string | undefined, action: Record<string, unknown>) => Promise<Record<string, unknown>>> {
+  return import('@/app/chat/right-rail/preview-act').then(mod => mod.actOnPreviewTab as never)
 }
 
 let installed = false
@@ -32,7 +34,7 @@ export function installBrowserHostExecutor(): void {
 
     try {
       const run = await loadPreviewEngine()
-      result = await run(request.payload)
+      result = await run(typeof request.tabId === 'string' ? request.tabId : undefined, request.payload)
     } catch (e) {
       error = String((e as Error)?.message ?? e)
     }

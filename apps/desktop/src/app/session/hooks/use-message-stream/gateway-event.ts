@@ -20,12 +20,13 @@ import {
 } from '@/lib/gateway-events'
 import { triggerHaptic } from '@/lib/haptics'
 import { modelOptionsQueryKey } from '@/lib/model-options'
-import { previewActActionFromPayload } from '@/lib/preview-act/relay-action'
+import { previewActActionFromPayload, resolveRelayTabId } from '@/lib/preview-act/relay-action'
 import { isProviderSetupErrorMessage } from '@/lib/provider-setup-errors'
 import { invalidateSlashCompletions } from '@/lib/slash-completion-cache'
 import type { TourAction, TourStep } from '@/lib/tour'
 import { type AgentNoticePayload, clearAgentNotice, nativeNoticeInput, showAgentNotice } from '@/store/agent-notices'
 import { reconcileApprovalModeForProfile } from '@/store/approval-mode'
+import { $rightRailActiveTabId } from '@/store/layout'
 import { billingCtaLabel, clearBillingBlock, runBillingRecovery, setBillingBlock } from '@/store/billing-block'
 import {
   clearClarifyRequest,
@@ -1480,10 +1481,15 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
             const action = previewActActionFromPayload(payload)
             const relay = window.hermesDesktop?.browserHost?.act
 
+            // Фаза 5.2-3 (вкладки): цель по умолчанию — АКТИВНАЯ браузерная
+            // вкладка панели (то, что видит человек), а не «первый url:-гость
+            // в Map'е main» (при нескольких вкладках это непредсказуемо).
+            const relayTabId = resolveRelayTabId(payload?.tabId, $rightRailActiveTabId.get())
+
             void (relay
               ? relay({
                   actionId: typeof payload?.actionId === 'string' ? payload.actionId : undefined,
-                  tabId: typeof payload?.tabId === 'string' ? payload.tabId : undefined,
+                  tabId: relayTabId,
                   payload: {
                     ...action,
                     ...(typeof payload?.engine === 'string' ? { engine: payload.engine } : {})

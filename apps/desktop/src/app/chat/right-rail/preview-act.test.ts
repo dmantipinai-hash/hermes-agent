@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { $rightRailActiveTabId } from '@/store/layout'
 import { closeRightRail, openPreview, type PreviewTarget } from '@/store/preview'
 
-import { actOnActivePreview } from './preview-act'
+import { actOnActivePreview, actOnPreviewTab } from './preview-act'
 import { SELECT_ALL_MODIFIERS } from './preview-drive'
 import { registerPreviewInput } from './preview-input'
 import { registerPreviewNav } from './preview-nav'
@@ -870,5 +870,54 @@ describe('actOnActivePreview (pane bridge)', () => {
 
   it('reports history verbs with no pane to drive', async () => {
     expect((await actOnActivePreview({ kind: 'reload' })).error).toContain('open_preview')
+  })
+})
+
+describe('actOnPreviewTab (фаза 5.2-3: вкладки)', () => {
+  let cleanups: Array<() => void> = []
+
+  beforeEach(() => {
+    for (const cleanup of cleanups) {
+      cleanup()
+    }
+
+    cleanups = []
+    closeRightRail()
+    window.localStorage.clear()
+  })
+
+  it('действует в ФОНОВОЙ вкладке по tabId, не трогая активную', async () => {
+    // активная — традиционная вкладка браузера (без раннера: любое действие
+    // в ней сейчас падает «open_preview»)
+    openPreview(urlTarget('https://active.test'), 'tool-result')
+    // фоновая вкладка агента: свой id, панель не переехала
+    openPreview(urlTarget('https://background.test'), 'tool-result', { background: true, id: 'url:tbg1' })
+
+    const ran: string[] = []
+    cleanups.push(
+      registerPreviewScriptRunner('url:tbg1', async code => {
+        ran.push(code.slice(0, 20))
+
+        return JSON.stringify({ success: true, snapshot: '- button "BG" [ref=e1]' })
+      })
+    )
+
+    const result = await actOnPreviewTab('url:tbg1', { kind: 'elements' })
+
+    expect(result.success).toBe(true)
+    expect(ran.length).toBeGreaterThan(0)
+
+    // активная вкладка не задета: без tabId — прежняя семантика «активная»,
+    // а у неё нет раннера → честная ошибка, а не прыжок в фоновую
+    const active = await actOnPreviewTab(undefined, { kind: 'elements' })
+    expect(active.success).toBe(false)
+    expect(active.error).toContain('open_preview')
+  })
+
+  it('незарегистрированная вкладка — честный отказ с её id', async () => {
+    const result = await actOnPreviewTab('url:missing1', { kind: 'elements' })
+
+    expect(result.success).toBe(false)
+    expect(result.error).toContain('url:missing1')
   })
 })

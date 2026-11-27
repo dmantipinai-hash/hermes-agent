@@ -36,3 +36,9 @@ export function activePreviewScriptRunner(): PreviewScriptRunner | null {
 
   return (tab && runners.get(tab.id)) || null
 }
+
+/** A SPECIFIC tab's script runner (фаза 5.2-3: фоновые вкладки живы — pane
+ *  mirror держит их панели смонтированными). Null = no live page behind it. */
+export function previewScriptRunnerFor(tabId: string): PreviewScriptRunner | null {
+  return runners.get(tabId) ?? null
+}

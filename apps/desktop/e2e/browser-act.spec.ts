@@ -29,9 +29,9 @@ import { setupMockBackend, waitForAppReady, type MockBackendFixture } from './fi
 declare global {
   interface Window {
     __hermesE2E?: {
-      openUrl(url: string): void
-      browserAct(action: Record<string, unknown>): Promise<Record<string, unknown>>
-      guestEval<T = unknown>(expr: string): Promise<T>
+      openUrl(url: string, opts?: { newTab?: boolean; tabId?: string }): void
+      browserAct(action: Record<string, unknown>, tabId?: string): Promise<Record<string, unknown>>
+      guestEval<T = unknown>(expr: string, tabId?: string): Promise<T>
       guestReady(timeoutMs?: number): Promise<boolean>
       setRailWidth(px: null | number): void
       setMode(mode: 'auto' | 'confirm', scope?: 'site' | 'task'): void
@@ -70,6 +70,7 @@ type FixtureName =
   | 'caret'
   | 'suggest'
   | 'late-modal'
+  | 'tabs'
 
 interface Cell {
   fixture: FixtureName
@@ -104,7 +105,8 @@ const ALL_FIXTURES: FixtureName[] = [
   'challenge',
   'caret',
   'suggest',
-  'late-modal'
+  'late-modal',
+  'tabs'
 ]
 const ALL_ZOOMS = [80, 90, 100, 125]
 const ALL_WIDTHS = [360, 500, 1100]
@@ -194,7 +196,9 @@ const MUST_PASS = new Set<string>([
   // Рывок 5.2, часть 2: settle (тишина после действия) даёт перехватывающей
   // модалке 300 мс встать ДО следующего действия — Enter честно доходит до
   // OK. Была KNOWN_RED (success без эффекта); дальний случай — overlay-late.
-  'overlay-modal@90%x500'
+  'overlay-modal@90%x500',
+  // Фаза 5.2-3: вкладки — вторая вкладка, действие в фоновой, фокус, закрытие.
+  'tabs@90%x500'
 ])
 
 /** Пуст после фазы 2: дрейф-класс закрыт CDP-координатами. Оставлен как
@@ -237,6 +241,13 @@ type Scenario = (ctx: ScenarioContext) => Promise<ActionOutcome[]>
 interface ScenarioContext {
   act: (payload: Record<string, unknown>) => Promise<Record<string, unknown>>
   wit: <T = unknown>(expr: string) => Promise<T>
+  /** Фаза 5.2-3: действие/свидетель в КОНКРЕТНОЙ вкладке по её id. */
+  actIn: (tabId: string, payload: Record<string, unknown>) => Promise<Record<string, unknown>>
+  witIn: <T = unknown>(tabId: string, expr: string) => Promise<T>
+  /** Фаза 5.2-3: открыть вторую вкладку (newTab) и дождаться её гостя. */
+  openNewTab: (url: string, tabId: string) => Promise<boolean>
+  /** Фаза 5.2-3: абсолютный url фикстуры (сервер клетки). */
+  fixtureUrl: (path: string) => string
   /** Фаза 4.2: видна ли плашка «Ты за рулём» в чате первичного окна. */
   uiBanner: () => Promise<boolean>
   /** Фаза 4.0 (D): доверенный ввод человека (путь живого ввода, не CDP). */
@@ -1040,6 +1051,107 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
     return outcomes
   },
 
+  // Фаза 5.2, часть 3 (вкладки): вторая вкладка агентом, действие в
+  // ФОНОВОЙ вкладке по tabId, фокус панели, закрытие. Свидетель —
+  // window.__e2e.page/hits в КАЖДОЙ вкладке независимо.
+  async 'tabs'({ act, actIn, wit, witIn, openNewTab, fixtureUrl }) {
+    const outcomes: ActionOutcome[] = []
+
+    // Вторая вкладка тем же путём, что browser_navigate(new_tab=true).
+    const opened = await openNewTab(fixtureUrl('tabs.html?page=second'), 'url:te2e')
+
+    outcomes.push({
+      label: 'tabs: вторая вкладка открылась и её гость жив',
+      success: opened === true,
+      witnessOk: opened === true,
+      detail: `opened=${String(opened)}`
+    })
+
+    if (!opened) {
+      return outcomes
+    }
+
+    // Список вкладок из реестра main: обе, с url.
+    const tabsAnswer = await act({ kind: 'tabs' })
+    const tabs = (tabsAnswer.tabs ?? []) as Array<{ id?: string; tabId?: string; url?: string }>
+    const ids = tabs.map(t => String(t.id ?? t.tabId)).sort()
+
+    outcomes.push({
+      label: 'tabs: browser_tabs видит обе вкладки',
+      success: tabsAnswer.success === true,
+      witnessOk: ids.includes('url:browser') && ids.includes('url:te2e'),
+      detail: `ids=${JSON.stringify(ids)} verdict=${String(tabsAnswer.verdict)}`
+    })
+
+    // Панель переехала на вторую вкладку (newTab активирует): свидетель —
+    // безымянный guestEval читает АКТИВНУЮ панель.
+    const activePage = await wit<string>('window.__e2e.page')
+    outcomes.push({
+      label: 'tabs: панель переехала на новую вкладку',
+      success: true,
+      witnessOk: activePage === 'second',
+      detail: `active=${activePage}`
+    })
+
+    // Действие в ФОНОВОЙ (первой) вкладке: снимок с рефом кнопки.
+    const inv = await actIn('url:browser', { kind: 'elements' })
+    const snap = String(inv.snapshot ?? '')
+    const btn = /- button "Кликни меня" \[ref=(e\d+)\]/.exec(snap)
+
+    outcomes.push({
+      label: 'tabs: снимок фоновой вкладки несёт её элементы',
+      success: inv.success === true,
+      witnessOk: Boolean(btn),
+      detail: `ref=${String(btn?.[1])} snap=${JSON.stringify(snap.slice(0, 200))}`
+    })
+
+    if (!btn) {
+      return outcomes
+    }
+
+    // Клик в фоновой вкладке — hits растёт ТОЛЬКО там; вторая не дрогнула.
+    const hitsBeforeFirst = await witIn<number>('url:browser', 'window.__e2e.hits')
+    const hitsBeforeSecond = await witIn<number>('url:te2e', 'window.__e2e.hits')
+    const clicked = await actIn('url:browser', { kind: 'click', ref: `@${btn[1]}` })
+    const hitsFirst = await witIn<number>('url:browser', 'window.__e2e.hits')
+    const hitsSecond = await witIn<number>('url:te2e', 'window.__e2e.hits')
+
+    outcomes.push({
+      label: 'tabs: клик в фоновой вкладке попадает в её кнопку, вторая не задета',
+      success: clicked.success === true,
+      witnessOk: hitsFirst === hitsBeforeFirst + 1 && hitsSecond === hitsBeforeSecond,
+      detail: `first=${hitsFirst}/${hitsBeforeFirst} second=${hitsSecond}/${hitsBeforeSecond} verdict=${String(clicked.verdict)}`
+    })
+
+    // Фокус: панель возвращается на первую вкладку; актёр — событие main→окно.
+    const focused = await act({ kind: 'tab_focus', tabId: 'url:browser' })
+    await new Promise(resolve => setTimeout(resolve, 300))
+    const afterFocus = await wit<string>('window.__e2e.page')
+
+    outcomes.push({
+      label: 'tabs: tab_focus вернул панель на первую вкладку',
+      success: focused.success === true,
+      witnessOk: afterFocus === 'first',
+      detail: `active=${afterFocus} verdict=${String(focused.verdict)}`
+    })
+
+    // Закрытие второй: список сокращается, первая жива.
+    const closed = await act({ kind: 'tab_close', tabId: 'url:te2e' })
+    await new Promise(resolve => setTimeout(resolve, 300))
+    const tabsAfter = await act({ kind: 'tabs' })
+    const idsAfter = ((tabsAfter.tabs ?? []) as Array<{ id?: string; tabId?: string }>).map(t => String(t.id ?? t.tabId))
+    const alivePage = await wit<string>('window.__e2e.page')
+
+    outcomes.push({
+      label: 'tabs: tab_close убрал вторую вкладку, первая жива и активна',
+      success: closed.success === true,
+      witnessOk: !idsAfter.includes('url:te2e') && idsAfter.includes('url:browser') && alivePage === 'first',
+      detail: `ids=${JSON.stringify(idsAfter)} active=${alivePage}`
+    })
+
+    return outcomes
+  },
+
   // Инцидент Ozon 24.11: антибот-оверлей = работа человека. Снимок обязан
   // принести challenge:true + note, а НЕ молчать (агент уходил в computer-use).
   async 'challenge'({ act, wit }) {
@@ -1356,6 +1468,30 @@ for (const cell of MATRIX) {
       const ctx: ScenarioContext = {
         act: payload => app.page.evaluate(p => window.__hermesE2E!.browserAct(p), payload),
         wit: expr => app.page.evaluate(e => window.__hermesE2E!.guestEval(e), expr),
+        // Фаза 5.2-3: вкладочные варианты — тот же хук, с явным tabId.
+        actIn: (tabId, payload) => app.page.evaluate(
+          ([t, p]) => window.__hermesE2E!.browserAct(p, t), [tabId, payload] as [string, Record<string, unknown>]),
+        witIn: (tabId, expr) => app.page.evaluate(
+          ([t, e]) => window.__hermesE2E!.guestEval(e, t), [tabId, expr] as [string, string]),
+        fixtureUrl: (path: string) => fixturesServer.url(path),
+        openNewTab: async (url, tabId) => {
+          await app.page.evaluate(
+            ([u, t]) => window.__hermesE2E!.openUrl(u, { newTab: true, tabId: t }), [url, tabId] as [string, string])
+
+          const deadline = Date.now() + 20_000
+
+          while (Date.now() < deadline) {
+            const ready = await app.page.evaluate(t => window.__hermesE2E!.guestReady(1000), tabId).catch(() => false)
+
+            if (ready) {
+              return true
+            }
+
+            await app.page.waitForTimeout(150)
+          }
+
+          return false
+        },
         humanInput: event => app.page.evaluate(ev => window.__hermesE2E!.humanInput(ev), event),
         handBack: () => void app.page.evaluate(() => window.__hermesE2E!.handBack()),
         uiBanner: () => app.page.evaluate(() => window.__hermesE2E!.bannerVisible())

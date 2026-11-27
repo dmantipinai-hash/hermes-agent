@@ -145,12 +145,28 @@ def pane_act(action: str, bridge: Callable, **fields: Any) -> Dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {"success": False, "backend": "desktop-pane", "error": str(parsed)[:200]}
 
 
-def pane_navigate(url: str, bridge: Callable, label: str = "") -> str:
+def pane_tab_field(tab_id: Optional[str]) -> Dict[str, Any]:
+    """tabId-поле моста для действия в конкретной вкладке (фаза 5.2-3).
+
+    Пустой id → пустой dict (цель — активная вкладка панели, прежняя
+    семантика). Реле читает payload.tabId и передаёт в main отдельным
+    аргументом act.
+    """
+    return {"tabId": tab_id} if tab_id else {}
+
+
+def pane_navigate(url: str, bridge: Callable, label: str = "", new_tab: bool = False) -> str:
     """browser_navigate на desktop-бэкенде: открыть страницу в панели.
 
     Панель открывает ``preview.open`` (тот же механизм, что open_preview —
     единый реестр вкладок), затем инвентарь опрашивает до готовности:
     ответ содержит url/title/snapshot в контракте browser_navigate.
+
+    Фаза 5.2-3 (вкладки): ``new_tab=True`` открывает ВТОРУЮ браузерную
+    вкладку с явным id (``url:t<uid6>``) — панель переезжает на неё, кроме
+    чужого руля (тогда вкладка фоновая, покажет browser_tab_focus). Опрос
+    готовности в этом случае идёт с ЯВНЫМ tabId: активная вкладка панели —
+    не обязательно наша. Ответ несёт ``tab_id``.
     """
     if not desktop_ui.available():
         return _pane_error(
@@ -158,8 +174,15 @@ def pane_navigate(url: str, bridge: Callable, label: str = "") -> str:
             "(open the Hermes desktop app or use backend='headless')."
         )
 
+    tab_id = ""
+    open_payload: Dict[str, Any] = {"url": url, "label": label}
+
+    if new_tab:
+        tab_id = f"url:t{uuid.uuid4().hex[:6]}"
+        open_payload.update({"newTab": True, "tabId": tab_id})
+
     try:
-        emitted = desktop_ui.emit("preview.open", {"url": url, "label": label})
+        emitted = desktop_ui.emit("preview.open", open_payload)
     except Exception as exc:
         return _pane_error(f"failed to open the preview pane: {exc}")
 
@@ -184,7 +207,7 @@ def pane_navigate(url: str, bridge: Callable, label: str = "") -> str:
         # возвращало модели ПУСТУЮ дельту на устоявшейся странице (Заглавная
         # Википедии, главная Ozon, корзина — 0 интерактивных элементов), а
         # первый, полный снимок модель не видела вовсе.
-        answer = pane_act("elements", bridge, probe=True)
+        answer = pane_act("elements", bridge, probe=True, **pane_tab_field(tab_id))
         last = answer
 
         if answer.get("success") or answer.get("verdict") == "done":
@@ -198,7 +221,12 @@ def pane_navigate(url: str, bridge: Callable, label: str = "") -> str:
             last_success = answer
 
             if stable_count >= 2:
-                return json.dumps(_adapt_snapshot_like(answer), ensure_ascii=False)
+                adapted = _adapt_snapshot_like(answer)
+
+                if tab_id:
+                    adapted["tab_id"] = tab_id
+
+                return json.dumps(adapted, ensure_ascii=False)
         elif not _pane_answer_retryable(answer):
             # handoff / takeover / диалог — приговор 4.0, ждать смысла нет.
             terminal = answer
@@ -219,6 +247,10 @@ def pane_navigate(url: str, bridge: Callable, label: str = "") -> str:
             "the page kept navigating past the settle budget — the snapshot is the latest stable read; "
             "call browser_snapshot again before acting on refs"
         )
+
+        if tab_id:
+            adapted["tab_id"] = tab_id
+
         return json.dumps(adapted, ensure_ascii=False)
 
     return _pane_error(
@@ -286,7 +318,7 @@ def _adapt_action(answer: Dict[str, Any]) -> Dict[str, Any]:
     # Рывок 5.1.1: элементы едут на верхнем уровне ответа (см. _field) —
     # раньше element_count у глаголов не было вовсе, у снимков — всегда 0.
     elements = _field(answer, "elements")
-    for key in ("url", "title", "snapshot", "truncated", "waited_ms", "still_loading", "challenge", "delta_unchanged", "gone", "note"):
+    for key in ("url", "title", "snapshot", "truncated", "waited_ms", "still_loading", "challenge", "delta_unchanged", "gone", "note", "tab_id"):
         value = _field(answer, key)
         if value is not None:
             response[key] = value
@@ -306,12 +338,71 @@ def _adapt_action(answer: Dict[str, Any]) -> Dict[str, Any]:
     return response
 
 
-def pane_snapshot(bridge: Callable, full: bool = False) -> str:
-    """browser_snapshot → инвентарь панели (AX-снимок в том же формате)."""
+def pane_tabs(bridge: Callable) -> str:
+    """browser_tabs (фаза 5.2-3): список вкладок из реестра main.
+
+    Ответ: tabs[{id, url, title, owner, attached}] — гость = панельная
+    вкладка; url/title у живых гостей, owner — руль (agent/user/paused).
+    Работает и когда вкладок нет (пустой список — валидный ответ).
+    """
+    answer = pane_act("tabs", bridge)
+    tabs = answer.get("tabs") if isinstance(answer, dict) else None
+
+    if not isinstance(tabs, list):
+        adapted = _adapt_action(answer)
+
+        if not adapted.get("success"):
+            return json.dumps(adapted, ensure_ascii=False)
+        # done без списка (не должно случиться) — честный пустой ответ.
+        tabs = []
+
+    normalized = []
+
+    for item in tabs:
+        if not isinstance(item, dict):
+            continue
+        normalized.append({
+            "id": str(item.get("tabId") or item.get("id") or ""),
+            "url": item.get("url") or "",
+            "title": item.get("title") or "",
+            "owner": item.get("owner") or "",
+            "attached": bool(item.get("attached")),
+        })
+
+    return json.dumps({"success": True, "backend": "desktop-pane", "tabs": normalized}, ensure_ascii=False)
+
+
+def pane_tab_focus(bridge: Callable, tab_id: str) -> str:
+    """browser_tab_focus (фаза 5.2-3): показать вкладку человеку в панели.
+
+    Показ, не ввод: страницу не трогает, при чужом руле разрешён. Панель
+    переезжает на вкладку (событие main→окно).
+    """
+    answer = pane_act("tab_focus", bridge, **pane_tab_field(tab_id))
+    return json.dumps(_adapt_action(answer), ensure_ascii=False)
+
+
+def pane_tab_close(bridge: Callable, tab_id: str) -> str:
+    """browser_tab_close (фаза 5.2-3): закрыть вкладку панели.
+
+    Гость вычищается из реестра main, панель закрывает свою вкладку.
+    Закрытие последней — панель пустеет (не ошибка; открыть снова —
+    browser_navigate).
+    """
+    answer = pane_act("tab_close", bridge, **pane_tab_field(tab_id))
+    return json.dumps(_adapt_action(answer), ensure_ascii=False)
+
+
+def pane_snapshot(bridge: Callable, full: bool = False, tabId: Optional[str] = None) -> str:
+    """browser_snapshot → инвентарь панели (AX-снимок в том же формате).
+
+    tabId (фаза 5.2-3): снимок конкретной вкладки; None — активная панель.
+    """
     # full=True: полный снимок — с текстом узлов (StaticText/paragraph, как
     # полный snapshot headless CLI) и капом рефов 1000. Коденрок-фидбек 20.10:
     # раньше full только поднимал кап — текст карточек не приезжал вовсе.
     fields: Dict[str, Any] = {"max": 1000, "full": True} if full else {}
+    fields.update(pane_tab_field(tabId))
     answer = pane_act("elements", bridge, **fields)
     verdict = answer.get("verdict")
 
@@ -323,7 +414,7 @@ def pane_snapshot(bridge: Callable, full: bool = False) -> str:
     return json.dumps(_adapt_snapshot_like(answer), ensure_ascii=False)
 
 
-def pane_eval(expression: str, bridge: Callable) -> Dict[str, Any]:
+def pane_eval(expression: str, bridge: Callable, tabId: Optional[str] = None) -> Dict[str, Any]:
     """browser_console(expression=…) → eval в панели (main world, CDP).
 
     Коденрок-фидбек 20.10 (№2): раньше expression молча уходил в headless-CLI
@@ -332,7 +423,7 @@ def pane_eval(expression: str, bridge: Callable) -> Dict[str, Any]:
     browser_console-eval; редакцию/сериализацию делает вызывающий (там живёт
     _redact_browser_output).
     """
-    answer = pane_act("eval", bridge, text=expression)
+    answer = pane_act("eval", bridge, text=expression, **pane_tab_field(tabId))
 
     if answer.get("verdict") != "done":
         return _adapt_action(answer)
@@ -354,13 +445,13 @@ def pane_eval(expression: str, bridge: Callable) -> Dict[str, Any]:
     }
 
 
-def pane_console(clear: bool, bridge: Callable) -> Dict[str, Any]:
+def pane_console(clear: bool, bridge: Callable, tabId: Optional[str] = None) -> Dict[str, Any]:
     """browser_console() без expression → буфер консоли вкладки панели.
 
     Копится main'ом из Runtime.consoleAPICalled/exceptionThrown. Форма — как у
     headless-пути; редакцию текстов делает вызывающий.
     """
-    answer = pane_act("console", bridge, **({"clear": True} if clear else {}))
+    answer = pane_act("console", bridge, **({"clear": True} if clear else {}), **pane_tab_field(tabId))
 
     if answer.get("verdict") != "done":
         return _adapt_action(answer)
@@ -383,7 +474,7 @@ def pane_console(clear: bool, bridge: Callable) -> Dict[str, Any]:
     }
 
 
-def pane_screenshot(path, bridge: Callable, full: bool = True) -> Dict[str, Any]:
+def pane_screenshot(path, bridge: Callable, full: bool = True, tabId: Optional[str] = None) -> Dict[str, Any]:
     """browser_vision → скриншот панели (CDP Page.captureScreenshot в main).
 
     Коденрок-фидбек 20.10 (№1): раньше vision скриншотил headless-браузер с
@@ -393,7 +484,7 @@ def pane_screenshot(path, bridge: Callable, full: bool = True) -> Dict[str, Any]
     Фолбэка в headless НЕТ: молчаливый скриншот чужой страницы — тот класс
     бага, который чиним.
     """
-    answer = pane_act("screenshot", bridge, **({"full": True} if full else {}))
+    answer = pane_act("screenshot", bridge, **({"full": True} if full else {}), **pane_tab_field(tabId))
     b64 = answer.get("screenshot_b64")
 
     if answer.get("verdict") != "done" or not isinstance(b64, str) or not b64:

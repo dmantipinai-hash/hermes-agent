@@ -1,0 +1,28 @@
+<!doctype html>
+<!-- Фаза 5.2, часть 3 (вкладки): страница для мультивкладочной клетки.
+     Открывается ДВАЖДЫ — в традиционной вкладке (url:browser) и во второй
+     (url:t…) — с параметром ?page=first|second. Свидетели:
+     window.__e2e.page (имя экземпляра), window.__e2e.hits (клики по
+     кнопке). Кнопка с role=button попадает в AX-снимок с рефом; клик по
+     рефу пишет hits — панельные вкладки живут независимо, рефы и клики
+     не пересекаются между вкладками. -->
+<html>
+<head><meta charset="utf-8">
+<style>
+  body { font: 14px system-ui; padding: 16px; }
+  button { padding: 10px 14px; font-size: 15px; }
+</style></head>
+<body>
+<h1>Вкладка</h1>
+<p id="which">-</p>
+<button id="btn" type="button">Кликни меня</button>
+<script>
+  var name = new URLSearchParams(location.search).get('page') || 'first';
+  document.getElementById('which').textContent = 'Экземпляр: ' + name;
+  window.__e2e = { page: name, hits: 0 };
+  document.getElementById('btn').addEventListener('click', function () {
+    window.__e2e.hits += 1;
+  });
+</script>
+</body>
+</html>

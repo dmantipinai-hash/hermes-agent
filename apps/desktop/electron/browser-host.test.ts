@@ -51,6 +51,7 @@ function fakeGuest(id: number, hostId: number): FakeGuest {
     setWindowOpenHandler(handler) {
       guest.__openHandler = handler
     },
+    getTitle: () => 'Test Page',
     debugger: fakeDebugger(),
     __openHandler: undefined as unknown as (details: { url: string }) => { action: string },
     __loaded: undefined,
@@ -1586,4 +1587,89 @@ test('рывок 5.2-2: мёртвый клик отвечает не раньш
 
   assertEq(String(out.snapshot).includes('button "Выбрать адрес" [ref=e2]'), true, 'окно, вставленное по таймеру на 250-й мс, — в ответе клика')
   assertOk(h.at('Accessibility.getFullAXTree') - h.releasedAt() >= 300, 'инвентарь не раньше минимального окна')
+})
+
+// ── фаза 5.2-3: вкладки ────────────────────────────────────────────────────
+
+test('5.2-3 tabs: мета-глагол возвращает список вкладок с url/title/owner', async () => {
+  const executed: unknown[] = []
+  const guest = fakeGuest(11, 7)
+  const guest2 = fakeGuest(12, 7)
+  const core = new BrowserHostCore(
+    makeDeps({
+      webContentsFromId: id => (id === 11 ? guest : id === 12 ? guest2 : undefined),
+      deliverExecute: () => executed.push(1)
+    })
+  )
+  core.register({ tabId: 'url:browser', webContentsId: 11 }, 7)
+  core.register({ tabId: 'url:tabc2', webContentsId: 12 }, 7)
+
+  const answer = await core.act({ payload: { kind: 'tabs' }, senderWebContentsId: 7 })
+
+  const tabs = answer.tabs as Array<{ owner: string; tabId: string; title?: string }>
+  assertEq(tabs.map(t => t.tabId).sort(), ['url:browser', 'url:tabc2'], 'обе вкладки в списке')
+  assertOk(tabs.every(t => t.title === 'Test Page'), 'title живого гостя присутствует')
+  assertEq(executed.length, 0, 'мета-глагол не уходит в renderer-движок')
+})
+
+test('5.2-3 tabs: пустой реестр — done с пустым списком, не failed', async () => {
+  const core = new BrowserHostCore(makeDeps())
+
+  const answer = await core.act({ payload: { kind: 'tabs' } })
+
+  assertEq(answer.verdict, 'done')
+  assertEq(answer.tabs, [])
+})
+
+test('5.2-3 tab_focus: событие окну + done; цель — только живая вкладка', async () => {
+  const tabEvents: Array<{ hostId: number; payload: unknown }> = []
+  const { core } = harness({ notifyTabEvent: (hostId, payload) => tabEvents.push({ hostId, payload }) })
+
+  const focus = await core.act({ tabId: 'url:browser', payload: { kind: 'tab_focus' }, senderWebContentsId: 7 })
+
+  assertEq(focus.verdict, 'done')
+  assertEq(focus.tab_id, 'url:browser')
+  assertEq(tabEvents, [{ hostId: 7, payload: { type: 'focus', tabId: 'url:browser' } }])
+
+  const unknown = await core.act({ tabId: 'url:ghost', payload: { kind: 'tab_focus' }, senderWebContentsId: 7 })
+
+  assertEq(unknown.verdict, 'failed')
+  assertOk(String(unknown.error).includes('browser_tabs'), 'ошибка ведит к списку вкладок')
+})
+
+test('5.2-3 tab_close: событие окну + гость вычищается из реестра', async () => {
+  const tabEvents: Array<{ payload: unknown }> = []
+  const { core } = harness({ notifyTabEvent: (_hostId, payload) => tabEvents.push({ payload }) })
+
+  const answer = await core.act({ tabId: 'url:browser', payload: { kind: 'tab_close' }, senderWebContentsId: 7 })
+
+  assertEq(answer.verdict, 'done')
+  assertEq(tabEvents, [{ payload: { type: 'close', tabId: 'url:browser' } }])
+
+  const after = await core.act({ payload: { kind: 'tabs' }, senderWebContentsId: 7 })
+  assertEq(after.tabs, [], 'реестр чист — гость unregisterнут самим глаголом')
+})
+
+test('5.2-3 deliverExecute: запрос исполнителю несёт tabId целевой вкладки', async () => {
+  const guest1 = fakeGuest(11, 7)
+  const guest2 = fakeGuest(12, 7)
+  const executed: Array<{ payload: Record<string, unknown>; tabId?: string }> = []
+  const core = new BrowserHostCore(
+    makeDeps({
+      webContentsFromId: id => (id === 11 ? guest1 : id === 12 ? guest2 : undefined),
+      deliverExecute: (_hostId, request) => {
+        executed.push(request)
+      }
+    })
+  )
+  core.register({ tabId: 'url:browser', webContentsId: 11 }, 7)
+  core.register({ tabId: 'url:tabc2', webContentsId: 12 }, 7)
+
+  // очередь фонового гостя: drain обязан пометить запрос его tabId —
+  // renderer-исполнитель резолвит КОНКРЕТНУЮ вкладку, не активную панель
+  void core.act({ actionId: 't_exec', tabId: 'url:tabc2', payload: { kind: 'elements' }, senderWebContentsId: 7 })
+  await tick()
+
+  assertOk(executed.length > 0, 'запрос дошёл до исполнителя')
+  assertEq(executed[0].tabId, 'url:tabc2')
 })
