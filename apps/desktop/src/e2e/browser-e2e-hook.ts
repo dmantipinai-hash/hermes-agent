@@ -17,7 +17,7 @@
 
 import { $rightRailActiveTabId } from '@/store/layout'
 import { setPaneWidthOverride } from '@/store/panes'
-import { openPreview } from '@/store/preview'
+import { $browserActiveTabId, openBrowserTab, openPreview } from '@/store/preview'
 
 /** The browser preview tile's pane id in the layout tree: preview tiles are
  *  mirrored panes (`preview-tile:<tabId>`) and the browser tab is a singleton
@@ -80,20 +80,32 @@ function tabWebview(tabId: string): WebviewLike | null {
 }
 
 function activeWebview(): WebviewLike | null {
-  // Фаза 5.2-3: вкладок несколько — «активная» это вкладка ПАНЕЛИ
-  // ($rightRailActiveTabId), а не первый webview в DOM (порядок DOM у
-  // зеркальных панелей не отражает активность стека).
-  const active = $rightRailActiveTabId.get()
+  // Редизайн 28.11: панель браузера одна ('url:browser'); активная ВКЛАДКА
+  // таб-бара живёт в $browserActiveTabId. Порядок DOM скрытых гостей
+  // активность не отражает.
+  if ($rightRailActiveTabId.get() === 'url:browser') {
+    const browserActive = $browserActiveTabId.get()
 
-  if (active) {
-    const byId = tabWebview(active)
+    if (browserActive) {
+      const byId = tabWebview(browserActive)
+
+      if (byId) {
+        return byId
+      }
+    }
+  }
+
+  const rail = $rightRailActiveTabId.get()
+
+  if (rail && rail !== 'url:browser') {
+    const byId = tabWebview(rail)
 
     if (byId) {
       return byId
     }
   }
 
-  return document.querySelector<WebviewLike>('webview')
+  return document.querySelector<WebviewLike>('[data-preview-browser] webview') ?? document.querySelector<WebviewLike>('webview')
 }
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
@@ -107,8 +119,8 @@ export function installBrowserE2EHook(target: Window = window): void {
     openUrl(url, opts) {
       const target = { kind: 'url', label: 'E2E', source: url, url } as const
 
-      if (opts?.newTab) {
-        openPreview(target, 'tool-result', { id: opts.tabId })
+      if (opts?.newTab && opts.tabId) {
+        openBrowserTab(target, { id: opts.tabId })
 
         return
       }

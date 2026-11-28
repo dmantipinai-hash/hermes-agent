@@ -2,14 +2,20 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
 import { $rightRailActiveTabId } from './layout'
 import {
+  $browserActiveTabId,
+  $browserTabs,
   $previewServerRestart,
   $previewServerRestartStatus,
   $previewTabs,
   $previewTarget,
   beginPreviewServerRestart,
   closePreviewForSource,
+  closeBrowserTab,
   closeRightRail,
   closeRightRailTab,
+  MAX_BROWSER_TABS,
+  openBrowserTab,
+  selectBrowserTab,
   openPreview,
   previewTabId,
   type PreviewTarget,
@@ -166,24 +172,76 @@ describe('preview store', () => {
   })
 })
 
-// ── фаза 5.2-3: вкладки ────────────────────────────────────────────────────
+// ── редизайн 28.11: вкладки таб-бара (единая панель 'url:browser') ─────────
 
-describe('openPreview (5.2-3): явный id и фоновое открытие', () => {
-  it('opts.id задаёт id вкладки; background не переключает панель', () => {
+describe('browser tabs (28.11): единая панель, таб-бар, предел 7', () => {
+  beforeEach(() => {
     closeRightRail()
+    $browserTabs.set([])
+    $browserActiveTabId.set(null)
+    window.localStorage.clear()
+  })
+
+  it('openPreview(url) живёт вкладкой дефолтной id — панель одна', () => {
     openPreview(urlTarget('https://first.test'), 'tool-result')
-    expect($rightRailActiveTabId.get()).toBe('url:browser')
 
-    openPreview(urlTarget('https://second.test'), 'tool-result', { background: true, id: 'url:tsecond' })
+    expect($browserTabs.get().map(tab => tab.id)).toEqual(['url:browser'])
+    expect($browserActiveTabId.get()).toBe('url:browser')
+    expect($previewTabs.get().some(tab => tab.id === 'url:browser')).toBe(true)
+  })
 
-    // вкладка существует со своим id…
-    expect($previewTabs.get().some(tab => tab.id === 'url:tsecond')).toBe(true)
-    // …но панель осталась на первой
-    expect($rightRailActiveTabId.get()).toBe('url:browser')
+  it('вторая вкладка с явным id; background не переключает активную', () => {
+    openPreview(urlTarget('https://first.test'), 'tool-result')
+    openBrowserTab(urlTarget('https://second.test'), { background: true, id: 'url:tsecond' })
 
-    // обычное открытие с тем же id — переиспользует вкладку и активирует её
-    openPreview(urlTarget('https://second.test/x'), 'tool-result', { id: 'url:tsecond' })
-    expect($rightRailActiveTabId.get()).toBe('url:tsecond')
-    expect($previewTabs.get().filter(tab => tab.id === 'url:tsecond')).toHaveLength(1)
+    expect($browserTabs.get().map(tab => tab.id)).toEqual(['url:browser', 'url:tsecond'])
+    expect($browserActiveTabId.get()).toBe('url:browser')
+
+    selectBrowserTab('url:tsecond')
+    expect($browserActiveTabId.get()).toBe('url:tsecond')
+    // панельная запись носит target АКТИВНОЙ вкладки
+    expect($previewTabs.get().find(tab => tab.id === 'url:browser')?.target.url).toBe('https://second.test')
+  })
+
+  it('повторное открытие с тем же id — навигация на месте, без дублей', () => {
+    openBrowserTab(urlTarget('https://a.test'), { id: 'url:t1' })
+    openBrowserTab(urlTarget('https://b.test'), { id: 'url:t1' })
+
+    expect($browserTabs.get()).toHaveLength(1)
+    expect($browserTabs.get()[0]?.target.url).toBe('https://b.test')
+  })
+
+  it('предел 7: 8-я вкладка — честный отказ без создания', () => {
+    openPreview(urlTarget('https://first.test'), 'tool-result')
+
+    for (let i = 2; i <= MAX_BROWSER_TABS; i++) {
+      const res = openBrowserTab(urlTarget(`https://n${i}.test`), { id: `url:t${i}` })
+
+      expect(res.ok).toBe(true)
+    }
+
+    const rejected = openBrowserTab(urlTarget('https://over.test'), { id: 'url:tover' })
+
+    expect(rejected.ok).toBe(false)
+    expect(String(rejected.error)).toContain('limit')
+    expect($browserTabs.get()).toHaveLength(MAX_BROWSER_TABS)
+  })
+
+  it('closeBrowserTab: последнюю не даём; активной становится соседняя', () => {
+    openBrowserTab(urlTarget('https://a.test'), { id: 'url:ta' })
+    expect(closeBrowserTab('url:ta').closed).toBe(false)
+
+    openBrowserTab(urlTarget('https://b.test'), { id: 'url:tb' })
+    selectBrowserTab('url:tb')
+    expect(closeBrowserTab('url:tb').closed).toBe(true)
+    expect($browserActiveTabId.get()).toBe('url:ta')
+  })
+
+  it('закрытие панели Браузер гасит вкладки', () => {
+    openBrowserTab(urlTarget('https://a.test'), { id: 'url:ta' })
+    closeRightRailTab('url:browser')
+
+    expect($browserTabs.get()).toEqual([])
+    expect($browserActiveTabId.get()).toBe(null)
   })
 })

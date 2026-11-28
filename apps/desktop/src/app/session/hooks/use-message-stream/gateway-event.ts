@@ -27,6 +27,7 @@ import type { TourAction, TourStep } from '@/lib/tour'
 import { type AgentNoticePayload, clearAgentNotice, nativeNoticeInput, showAgentNotice } from '@/store/agent-notices'
 import { reconcileApprovalModeForProfile } from '@/store/approval-mode'
 import { $rightRailActiveTabId } from '@/store/layout'
+import { $browserActiveTabId } from '@/store/preview'
 import { billingCtaLabel, clearBillingBlock, runBillingRecovery, setBillingBlock } from '@/store/billing-block'
 import {
   clearClarifyRequest,
@@ -1484,7 +1485,12 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
             // Фаза 5.2-3 (вкладки): цель по умолчанию — АКТИВНАЯ браузерная
             // вкладка панели (то, что видит человек), а не «первый url:-гость
             // в Map'е main» (при нескольких вкладках это непредсказуемо).
-            const relayTabId = resolveRelayTabId(payload?.tabId, $rightRailActiveTabId.get())
+            // Редизайн 28.11: панель браузера одна ('url:browser'), активная
+            // ВКЛАДКА живёт в $browserActiveTabId.
+            const railTab = $rightRailActiveTabId.get()
+            const activeTabId =
+              railTab === 'url:browser' ? ($browserActiveTabId.get() ?? 'url:browser') : railTab
+            const relayTabId = resolveRelayTabId(payload?.tabId, activeTabId)
 
             void (relay
               ? relay({

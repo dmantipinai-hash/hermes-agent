@@ -43,6 +43,11 @@ _BACKEND_BY_TASK: Dict[str, str] = {}
 
 VALID_BACKENDS = ("auto", "pane", "headless")
 
+# Предел браузерных вкладок панели (решение Димы 28.11): каждая вкладка —
+# отдельный процесс Chromium; Mac mini ограничен по железу. Зеркален
+# MAX_BROWSER_TABS в apps/desktop/src/store/preview.ts.
+MAX_BROWSER_TABS = 7
+
 # Сколько ждать, что панель поднимет страницу (e2e ждёт guestReady до 20 c;
 # запас на холодный старт вебвью). Поллинг инвентарём — тем же мостом.
 NAV_PANE_TIMEOUT_S = 30.0
@@ -55,7 +60,12 @@ NAV_POLL_INTERVAL_S = 1.2
 # честно подождать нового гостя, а не рапортовать о смерти вкладки (баг
 # Локи 17.10 — реальная навигация больше вкладку не убивает, но другие
 # пути пересоздания остались).
-_RETRYABLE_PANE_ERRORS = ("no preview tab", "preview tab is not open", "tab closed", "timed out")
+_RETRYABLE_PANE_ERRORS = (
+    "no preview tab", "preview tab is not open", "tab closed", "timed out",
+    # Блокер Б1 (прогон 6): гонка монтажа новой вкладки — честное «not mounted
+    # yet» от main ДО создания гостя; опрос готовности обязан ЖДАТЬ, а не падать.
+    "not mounted yet", "no live pane",
+)
 
 
 def _pane_answer_retryable(answer: Dict[str, Any]) -> bool:
@@ -178,6 +188,26 @@ def pane_navigate(url: str, bridge: Callable, label: str = "", new_tab: bool = F
     open_payload: Dict[str, Any] = {"url": url, "label": label}
 
     if new_tab:
+        # Предел вкладок (решение Димы 28.11: 7 — процессы Chromium, Mac mini).
+        # Проверяем ДО preview.open: вкладка-сирота не создаётся, отказ честный
+        # и мгновенный, с инструкцией. Считаем url-гостей реестра (url:...),
+        # sender-псевдовкладки не в счёт.
+        try:
+            tabs_answer = pane_act("tabs", bridge)
+            live = tabs_answer.get("tabs") if isinstance(tabs_answer, dict) else None
+            url_tabs = [
+                t for t in (live or [])
+                if isinstance(t, dict) and str(t.get("tabId") or "").startswith("url:")
+            ]
+        except Exception:
+            url_tabs = []
+
+        if len(url_tabs) >= MAX_BROWSER_TABS:
+            return _pane_error(
+                f"browser tab limit reached ({MAX_BROWSER_TABS} tabs — memory); "
+                "close one first: browser_tabs -> browser_tab_close(<id>)",
+            )
+
         tab_id = f"url:t{uuid.uuid4().hex[:6]}"
         open_payload.update({"newTab": True, "tabId": tab_id})
 

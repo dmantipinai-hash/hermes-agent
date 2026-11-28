@@ -951,10 +951,17 @@ export const TITLEBAR_AREAS = { center: 'titleBar.center', left: 'titleBar.left'
 export { cn } from '@/lib/utils'
 export { $rightRailActiveTabId, selectRightRailTab } from '@/store/layout'
 export {
+  $browserActiveTabId,
+  $browserTabs,
   $previewTabs,
+  closeBrowserTab,
+  selectBrowserTab,
   closeRightRailTab,
+  MAX_BROWSER_TABS,
+  openBrowserPane,
   openBrowserTab,
   openPreview,
+  type BrowserPaneTab,
   type PreviewTab,
   type PreviewTarget
 } from '@/store/preview'

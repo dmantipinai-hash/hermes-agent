@@ -90,6 +90,10 @@ interface GuestContextMenuParams {
 
 interface PreviewPaneProps {
   embedded?: boolean
+  /** Редизайн 28.11 (таб-бар): фоновая вкладка браузерной панели. Гость
+   *  (webview, регистрация в main, консоль, навигация) живёт ПОЛНОСТЬЮ —
+   *  рендерится только страница, без бара/оверлеев активного хрома. */
+  guestOnly?: boolean
   onRestartServer?: (url: string, context?: string) => Promise<string>
   reloadRequest?: number
   /** The preview tab this pane renders. Keys the per-tab console store the
@@ -204,7 +208,7 @@ function PreviewLoadError({
   )
 }
 
-export function PreviewPane({ embedded = false, onRestartServer, reloadRequest = 0, tabId, target }: PreviewPaneProps) {
+export function PreviewPane({ embedded = false, guestOnly = false, onRestartServer, reloadRequest = 0, tabId, target }: PreviewPaneProps) {
   const { t } = useI18n()
   const copy = t.preview.web
   // The console store belongs to the TAB, not this render: the toggles live on
@@ -1063,7 +1067,7 @@ export function PreviewPane({ embedded = false, onRestartServer, reloadRequest =
       {...(isWebPreview && !isRemoteHtml && tabId ? { [PREVIEW_BROWSER_ATTR]: tabId } : {})}
     >
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-        {!embedded && (
+        {!embedded && !guestOnly && (
           <div className="pointer-events-none flex min-h-(--titlebar-height) items-center gap-1.5 border-b border-border/60 bg-background px-2 py-1">
             <div className="min-w-0 flex-1">
               <Tip label={copy.openTarget(currentUrl)}>
@@ -1086,7 +1090,7 @@ export function PreviewPane({ embedded = false, onRestartServer, reloadRequest =
           </div>
         )}
 
-        {isWebPreview && !isRemoteHtml && (
+        {isWebPreview && !isRemoteHtml && !guestOnly && (
           <PreviewBrowserBar
             canGoBack={history.back}
             canGoForward={history.forward}
@@ -1139,12 +1143,12 @@ export function PreviewPane({ embedded = false, onRestartServer, reloadRequest =
             ) : (
               <LocalFilePreview reloadKey={localReloadKey} target={target} />
             ))}
-          {isBlankPage && (
+          {isBlankPage && !guestOnly && (
             <div className="absolute inset-0 grid bg-background">
               <PanelEmpty description={copy.blankPageBody} icon="globe" />
             </div>
           )}
-          {loadError && (
+          {loadError && !guestOnly && (
             <PreviewLoadError
               consoleHeight={consoleOpen ? consoleHeight : 0}
               error={loadError}

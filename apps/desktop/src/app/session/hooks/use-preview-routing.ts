@@ -8,6 +8,7 @@ import {
   $previewTabs,
   beginPreviewServerRestart,
   completePreviewServerRestart,
+  openBrowserTab,
   openPreview,
   progressPreviewServerRestart,
   requestPreviewReload
@@ -103,11 +104,10 @@ export function usePreviewRouting({ baseHandleGatewayEvent, currentCwd, requestG
               // открываем фоновой — панель не дёргаем (показать сможет
               // browser_tab_focus).
               if (newTab === true && typeof tabId === 'string' && tabId.startsWith('url:')) {
-                openPreview(
-                  trimmedLabel ? { ...reached, label: trimmedLabel } : reached,
-                  'tool-result',
-                  { background: $browserWheelOwner.get() === 'user', id: tabId }
-                )
+                openBrowserTab(trimmedLabel ? { ...reached, label: trimmedLabel } : reached, {
+                  background: $browserWheelOwner.get() === 'user',
+                  id: tabId
+                })
 
                 return
               }

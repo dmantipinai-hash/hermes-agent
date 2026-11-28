@@ -248,6 +248,9 @@ interface ScenarioContext {
   openNewTab: (url: string, tabId: string) => Promise<boolean>
   /** Фаза 5.2-3: абсолютный url фикстуры (сервер клетки). */
   fixtureUrl: (path: string) => string
+  /** Редизайн 28.11: рука человека в UI приложения — клик по селектору
+   *  (таб-бар: [data-browser-tab=…] / крестик [data-browser-tab-close=…]). */
+  humanClick: (selector: string) => Promise<unknown>
   /** Фаза 4.2: видна ли плашка «Ты за рулём» в чате первичного окна. */
   uiBanner: () => Promise<boolean>
   /** Фаза 4.0 (D): доверенный ввод человека (путь живого ввода, не CDP). */
@@ -1051,10 +1054,11 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
     return outcomes
   },
 
-  // Фаза 5.2, часть 3 (вкладки): вторая вкладка агентом, действие в
-  // ФОНОВОЙ вкладке по tabId, фокус панели, закрытие. Свидетель —
-  // window.__e2e.page/hits в КАЖДОЙ вкладке независимо.
-  async 'tabs'({ act, actIn, wit, witIn, openNewTab, fixtureUrl }) {
+  // Редизайн 28.11 (таб-бар, прототип Димы): вторая вкладка агентом, действие
+  // в ФОНОВОЙ, зонд скрытого webview (скриншот не чёрный), клик/крестик
+  // ЧЕЛОВЕКА по таб-бару, фокус, закрытие. Свидетель — window.__e2e.page/hits
+  // в КАЖДОЙ вкладке независимо.
+  async 'tabs'({ act, actIn, wit, witIn, openNewTab, fixtureUrl, humanClick }) {
     const outcomes: ActionOutcome[] = []
 
     // Вторая вкладка тем же путём, что browser_navigate(new_tab=true).
@@ -1071,23 +1075,22 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
       return outcomes
     }
 
-    // Список вкладок из реестра main: обе, с url.
+    // Список вкладок из реестра main: обе, с url (К4: url не пуст).
     const tabsAnswer = await act({ kind: 'tabs' })
     const tabs = (tabsAnswer.tabs ?? []) as Array<{ id?: string; tabId?: string; url?: string }>
     const ids = tabs.map(t => String(t.id ?? t.tabId)).sort()
 
     outcomes.push({
-      label: 'tabs: browser_tabs видит обе вкладки',
+      label: 'tabs: browser_tabs видит обе вкладки с url',
       success: tabsAnswer.success === true,
-      witnessOk: ids.includes('url:browser') && ids.includes('url:te2e'),
-      detail: `ids=${JSON.stringify(ids)} verdict=${String(tabsAnswer.verdict)}`
+      witnessOk: ids.includes('url:browser') && ids.includes('url:te2e') && tabs.every(t => Boolean(t.url)),
+      detail: `ids=${JSON.stringify(tabs)}`
     })
 
-    // Панель переехала на вторую вкладку (newTab активирует): свидетель —
-    // безымянный guestEval читает АКТИВНУЮ панель.
+    // Панель переехала на новую вкладку (newTab активирует таб-бар).
     const activePage = await wit<string>('window.__e2e.page')
     outcomes.push({
-      label: 'tabs: панель переехала на новую вкладку',
+      label: 'tabs: таб-бар активировал новую вкладку (панель показывает её)',
       success: true,
       witnessOk: activePage === 'second',
       detail: `active=${activePage}`
@@ -1109,6 +1112,17 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
       return outcomes
     }
 
+    // ЗОНД скрытого webview: скриншет ФОНОВОЙ вкладки не пустой (гость
+    // рендерит под visibility:hidden — если чёрный, стратегия скрытия меняется).
+    const shot = await actIn('url:browser', { kind: 'screenshot' })
+    const b64 = String(shot.screenshot_b64 ?? '')
+    outcomes.push({
+      label: 'tabs: ЗОНД — скриншот скрытой фоновой вкладки не пуст',
+      success: true,
+      witnessOk: b64.length > 1000,
+      detail: `b64len=${b64.length}`
+    })
+
     // Клик в фоновой вкладке — hits растёт ТОЛЬКО там; вторая не дрогнула.
     const hitsBeforeFirst = await witIn<number>('url:browser', 'window.__e2e.hits')
     const hitsBeforeSecond = await witIn<number>('url:te2e', 'window.__e2e.hits')
@@ -1123,30 +1137,42 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
       detail: `first=${hitsFirst}/${hitsBeforeFirst} second=${hitsSecond}/${hitsBeforeSecond} verdict=${String(clicked.verdict)}`
     })
 
-    // Фокус: панель возвращается на первую вкладку; актёр — событие main→окно.
-    const focused = await act({ kind: 'tab_focus', tabId: 'url:browser' })
+    // ЧЕЛОВЕК кликнул таб первой вкладки в таб-баре — панель переключилась.
+    await humanClick('[data-browser-tab="url:browser"]')
+    await new Promise(resolve => setTimeout(resolve, 250))
+    const afterHumanClick = await wit<string>('window.__e2e.page')
+
+    outcomes.push({
+      label: 'tabs: человек переключил вкладку кликом по таб-бару',
+      success: true,
+      witnessOk: afterHumanClick === 'first',
+      detail: `active=${afterHumanClick}`
+    })
+
+    // Фокус агентом: панель возвращается на вторую (событие main→окно).
+    const focused = await act({ kind: 'tab_focus', tabId: 'url:te2e' })
     await new Promise(resolve => setTimeout(resolve, 300))
     const afterFocus = await wit<string>('window.__e2e.page')
 
     outcomes.push({
-      label: 'tabs: tab_focus вернул панель на первую вкладку',
+      label: 'tabs: tab_focus вернул панель на вторую вкладку',
       success: focused.success === true,
-      witnessOk: afterFocus === 'first',
+      witnessOk: afterFocus === 'second',
       detail: `active=${afterFocus} verdict=${String(focused.verdict)}`
     })
 
-    // Закрытие второй: список сокращается, первая жива.
-    const closed = await act({ kind: 'tab_close', tabId: 'url:te2e' })
+    // ЧЕЛОВЕК закрыл вторую крестиком в таб-баре: вкладка ушла, первая жива.
+    await humanClick('[data-browser-tab-close="url:te2e"]')
     await new Promise(resolve => setTimeout(resolve, 300))
-    const tabsAfter = await act({ kind: 'tabs' })
-    const idsAfter = ((tabsAfter.tabs ?? []) as Array<{ id?: string; tabId?: string }>).map(t => String(t.id ?? t.tabId))
-    const alivePage = await wit<string>('window.__e2e.page')
+    const tabsAfterClose = await act({ kind: 'tabs' })
+    const idsAfterClose = ((tabsAfterClose.tabs ?? []) as Array<{ id?: string; tabId?: string }>).map(t => String(t.id ?? t.tabId))
+    const aliveAfterClose = await wit<string>('window.__e2e.page')
 
     outcomes.push({
-      label: 'tabs: tab_close убрал вторую вкладку, первая жива и активна',
-      success: closed.success === true,
-      witnessOk: !idsAfter.includes('url:te2e') && idsAfter.includes('url:browser') && alivePage === 'first',
-      detail: `ids=${JSON.stringify(idsAfter)} active=${alivePage}`
+      label: 'tabs: человек закрыл вкладку крестиком — реестр и панель честны',
+      success: true,
+      witnessOk: !idsAfterClose.includes('url:te2e') && idsAfterClose.includes('url:browser') && aliveAfterClose === 'first',
+      detail: `ids=${JSON.stringify(idsAfterClose)} active=${aliveAfterClose}`
     })
 
     return outcomes
@@ -1474,6 +1500,8 @@ for (const cell of MATRIX) {
         witIn: (tabId, expr) => app.page.evaluate(
           ([t, e]) => window.__hermesE2E!.guestEval(e, t), [tabId, expr] as [string, string]),
         fixtureUrl: (path: string) => fixturesServer.url(path),
+        humanClick: (selector: string) =>
+          app.page.$eval(selector, el => (el as HTMLElement).click()),
         openNewTab: async (url, tabId) => {
           await app.page.evaluate(
             ([u, t]) => window.__hermesE2E!.openUrl(u, { newTab: true, tabId: t }), [url, tabId] as [string, string])

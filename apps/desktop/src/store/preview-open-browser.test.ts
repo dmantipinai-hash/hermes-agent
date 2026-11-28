@@ -1,14 +1,16 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 
-import { $previewTabs, closeRightRail, openBrowserTab, openPreview } from './preview'
+import { $browserActiveTabId, $browserTabs, $previewTabs, closeRightRail, openBrowserPane, openPreview } from './preview'
 
 beforeEach(() => {
   closeRightRail()
+  $browserTabs.set([])
+  $browserActiveTabId.set(null)
 })
 
-describe('openBrowserTab', () => {
+describe('openBrowserPane', () => {
   it('opens a blank browser when there is no browser tab yet', () => {
-    openBrowserTab()
+    openBrowserPane()
 
     const tabs = $previewTabs.get()
 
@@ -22,7 +24,7 @@ describe('openBrowserTab', () => {
   // while a page is loaded must not throw that page away.
   it('re-fronts the existing page instead of blanking it', () => {
     openPreview({ kind: 'url', label: 'Example', source: 'https://example.com', url: 'https://example.com' })
-    openBrowserTab()
+    openBrowserPane()
 
     const tabs = $previewTabs.get()
 
@@ -31,9 +33,9 @@ describe('openBrowserTab', () => {
   })
 
   it('reuses the one Browser tab rather than stacking duplicates', () => {
-    openBrowserTab()
-    openBrowserTab()
-    openBrowserTab()
+    openBrowserPane()
+    openBrowserPane()
+    openBrowserPane()
 
     expect($previewTabs.get()).toHaveLength(1)
   })
@@ -41,7 +43,7 @@ describe('openBrowserTab', () => {
   // A file tab is keyed by identity; only the web surface is a singleton.
   it('leaves other preview tabs alone', () => {
     openPreview({ kind: 'file', label: 'notes.md', source: '/work/notes.md', url: 'file:///work/notes.md' })
-    openBrowserTab()
+    openBrowserPane()
 
     const tabs = $previewTabs.get()
 
