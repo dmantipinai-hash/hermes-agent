@@ -1725,3 +1725,51 @@ test('5.2-3 deliverExecute: запрос исполнителю несёт tabId
   assertOk(executed.length > 0, 'запрос дошёл до исполнителя')
   assertEq(executed[0].tabId, 'url:tabc2')
 })
+
+// ── прогон 3 Локи (П1/П2): диагнозы вкладки + last_event ────────────────────
+
+test('П1: noteOpening — действие в монтирующейся вкладке честно ждёт', async () => {
+  const core = new BrowserHostCore(makeDeps())
+  core.noteOpening('url:tmount1')
+
+  const answer = await core.act({ tabId: 'url:tmount1', payload: { kind: 'elements' }, senderWebContentsId: 7 })
+
+  assertEq(answer.verdict, 'failed')
+  assertOk(String(answer.error).includes('url:tmount1 is mounting (opened'), 'диагноз mounting с возрастом')
+})
+
+test('П1: закрытая вкладка — «is gone» с причиной смерти и возрастом', async () => {
+  const guest = fakeGuest(11, 7)
+  const core = new BrowserHostCore(makeDeps({ webContentsFromId: id => (id === 11 ? guest : undefined) }))
+  core.register({ tabId: 'url:tdead1', webContentsId: 11 }, 7)
+  core.unregister('url:tdead1', 'user closed (tab strip ×)')
+
+  const answer = await core.act({ tabId: 'url:tdead1', payload: { kind: 'elements' }, senderWebContentsId: 7 })
+
+  assertEq(answer.verdict, 'failed')
+  assertOk(String(answer.error).includes('is gone'), 'диагноз gone')
+  assertOk(String(answer.error).includes('user closed (tab strip ×)'), 'причина смерти названа')
+  assertOk(String(answer.error).includes('browser_tabs'), 'ошибка ведёт к списку')
+})
+
+test('П1: re-регистрация панелью смертью не считается — без «is gone»', async () => {
+  const guest = fakeGuest(11, 7)
+  const core = new BrowserHostCore(makeDeps({ webContentsFromId: id => (id === 11 ? guest : undefined) }))
+  core.register({ tabId: 'url:tre1', webContentsId: 11 }, 7)
+  core.unregister('url:tre1', 'tab closed (re-registered)')
+
+  const answer = await core.act({ tabId: 'url:tre1', payload: { kind: 'elements' }, senderWebContentsId: 7 })
+
+  assertOk(!String(answer.error).includes('is gone'), 'нет диагноза смерти при re-регистрации')
+})
+
+test('П2: browser_tabs несёт last_event (kind + возраст)', async () => {
+  const { core, guest } = harness()
+  guest.__fire('did-navigate', 'https://shop.test/cart')
+
+  const answer = await core.act({ payload: { kind: 'tabs' }, senderWebContentsId: 7 })
+  const last = (answer.tabs as Array<{ last_event?: { age_s: number; kind: string } }>)[0]?.last_event
+
+  assertEq(last?.kind, 'nav')
+  assertOk(typeof last?.age_s === 'number', 'возраст события — число секунд')
+})
