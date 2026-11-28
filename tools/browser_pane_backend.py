@@ -65,7 +65,13 @@ _RETRYABLE_PANE_ERRORS = (
     # Блокер Б1 (прогон 6): гонка монтажа новой вкладки — честное «not mounted
     # yet» от main ДО создания гостя; опрос готовности обязан ЖДАТЬ, а не падать.
     "not mounted yet", "no live pane",
+    # Прогон 3 Локи (28.11, П1): вкладка ещё монтируется — ждать и повторять.
+    # «is gone» (закрыта человеком/агентом) сюда НЕ входит: терминально.
+    "is mounting",
 )
+
+# Прогон 3 Локи (П1): вкладки нет — ретраить бессмысленно, звать browser_tabs.
+_TERMINAL_PANE_ERRORS = ("is gone",)
 
 
 def _pane_answer_retryable(answer: Dict[str, Any]) -> bool:
@@ -73,6 +79,8 @@ def _pane_answer_retryable(answer: Dict[str, Any]) -> bool:
     if verdict in ("done", "handoff", "awaiting_confirmation"):
         return False
     error = str(answer.get("error") or "")
+    if any(marker in error for marker in _TERMINAL_PANE_ERRORS):
+        return False
     if verdict == "failed" and not any(marker in error for marker in _RETRYABLE_PANE_ERRORS):
         return False
     return True
@@ -391,12 +399,19 @@ def pane_tabs(bridge: Callable) -> str:
     for item in tabs:
         if not isinstance(item, dict):
             continue
+        last_event = item.get("last_event") if isinstance(item.get("last_event"), dict) else None
         normalized.append({
             "id": str(item.get("tabId") or item.get("id") or ""),
             "url": item.get("url") or "",
             "title": item.get("title") or "",
             "owner": item.get("owner") or "",
             "attached": bool(item.get("attached")),
+            # Прогон 3 Локи (П2): последняя активность вкладки — виден дрейф
+            # руля и живость одним вызовом browser_tabs.
+            "last_event": {
+                "kind": str(last_event.get("kind") or "") if last_event else "",
+                "age_s": int(last_event.get("age_s") or 0) if last_event else None,
+            } if last_event else None,
         })
 
     return json.dumps({"success": True, "backend": "desktop-pane", "tabs": normalized}, ensure_ascii=False)

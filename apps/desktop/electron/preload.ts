@@ -10,7 +10,9 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
   // событием onExecute (legacy-движок, до фазы 2).
   browserHost: {
     register: payload => ipcRenderer.invoke('hermes:browser-host:register', payload),
-    unregister: tabId => ipcRenderer.invoke('hermes:browser-host:unregister', tabId),
+    unregister: (tabId, reason) => ipcRenderer.invoke('hermes:browser-host:unregister', reason ? { reason, tabId } : tabId),
+    // Прогон 3 Локи (П1): панель открывает вкладку — сообщить main до монтажа гостя.
+    noteOpening: tabId => ipcRenderer.invoke('hermes:browser-host:opening', tabId),
     act: payload => ipcRenderer.invoke('hermes:browser-host:act', payload),
     actResult: payload => ipcRenderer.invoke('hermes:browser-host:act-result', payload),
     setOwner: payload => ipcRenderer.invoke('hermes:browser-host:set-owner', payload),

@@ -316,6 +316,13 @@ const TAKEOVER_INPUT_TYPES = new Set(['mouseDown', 'rawKeyDown', 'keyDown', 'cha
 export class BrowserHostCore {
   private readonly tabs = new Map<string, GuestTab>()
   private readonly results = new Map<string, BrowserHostActResult>()
+  /** Прогон 3 Локи (28.11, П1): недавно умершие вкладки — действие в явной
+   *  цели честно говорит «is gone — <кем закрыта> N s ago», а не безликое
+   *  «not mounted». Re-регистрация панелью смертью не считается. */
+  private readonly closedTabs = new Map<string, { at: number; reason: string }>()
+  /** Открывающиеся вкладки (renderer сообщил до монтажа гостя) — «is
+   *  mounting (opened N s ago)» вместо того же безликого «not mounted». */
+  private readonly openingTabs = new Map<string, number>()
   /** Фаза 5.2: сколько действие прождало тишины — уедет note'ом в ответ. */
   private readonly wheelWaits = new Map<string, number>()
 
@@ -326,6 +333,7 @@ export class BrowserHostCore {
     reg: GuestRegistration,
     senderWebContentsId: number
   ): { ok: boolean; error?: string } {
+    this.openingTabs.delete(reg.tabId)
     const wc = this.deps.webContentsFromId(reg.webContentsId)
 
     if (!wc) {
@@ -405,6 +413,20 @@ export class BrowserHostCore {
     if (!tab) {
       return
     }
+
+    if (reason !== 'tab closed (re-registered)') {
+      this.closedTabs.set(tabId, { at: this.deps.now(), reason })
+
+      if (this.closedTabs.size > 20) {
+        const oldest = [...this.closedTabs.entries()].sort((a, b) => a[1].at - b[1].at)[0]
+
+        if (oldest) {
+          this.closedTabs.delete(oldest[0])
+        }
+      }
+    }
+
+    this.openingTabs.delete(tabId)
 
     for (const off of tab.unwire) {
       off()
@@ -519,7 +541,14 @@ export class BrowserHostCore {
       // вида), а до первого CDP-attach событий ещё нет — фолбэк на живого
       // гостя. getURL бросает на неприкреплённом/мёртвом — глотаем.
       url: [...tab.events].reverse().find(e => e.url)?.url ?? this.guestUrl(tab),
-      title: this.guestTitle(tab)
+      title: this.guestTitle(tab),
+      // Прогон 3 Локи (П2): последняя активность — один вызов browser_tabs
+      // отвечает «жива, кто трогал последним, какого рода было движение».
+      last_event: (() => {
+        const last = tab.events.at(-1)
+
+        return last ? { kind: last.kind, age_s: Math.max(0, Math.round((this.deps.now() - last.at) / 1000)) } : undefined
+      })()
     }))
   }
 
@@ -707,6 +736,30 @@ export class BrowserHostCore {
     }
 
     if (!tab) {
+      // Прогон 3 Локи (П1): три честных диагноза вместо безликого «not mounted».
+      if (explicitTabId) {
+        const openedAt = this.openingTabs.get(explicitTabId)
+        const ageMs = openedAt !== undefined ? this.deps.now() - openedAt : -1
+
+        if (ageMs >= 0 && ageMs < 30_000) {
+          return this.wrapLegacy([], actionId, null, {
+            verdict: 'failed',
+            error: `tab ${explicitTabId} is mounting (opened ${(ageMs / 1000).toFixed(1)} s ago) — retry shortly`
+          })
+        }
+
+        const closed = this.closedTabs.get(explicitTabId)
+
+        if (closed) {
+          const ago = Math.max(0, Math.round((this.deps.now() - closed.at) / 1000))
+
+          return this.wrapLegacy([], actionId, null, {
+            verdict: 'failed',
+            error: `tab ${explicitTabId} is gone — ${closed.reason} ${ago} s ago; call browser_tabs for the live list`
+          })
+        }
+      }
+
       return this.wrapLegacy([], actionId, null, {
         verdict: 'failed',
         error: explicitTabId
@@ -992,6 +1045,17 @@ export class BrowserHostCore {
     this.tabs.set(tabId, tab)
 
     return tab
+  }
+
+  /** Прогон 3 Локи (П1): renderer сообщил об открывающейся вкладке — до
+   *  монтажа гостя действие в ней получает «is mounting (opened N s ago)».
+   *  Живёт 30 с: не зарегистрировалась — обычный «not mounted yet». */
+  noteOpening(tabId: string): void {
+    if (!tabId) {
+      return
+    }
+
+    this.openingTabs.set(tabId, this.deps.now())
   }
 
   private defaultTabId(): string | undefined {

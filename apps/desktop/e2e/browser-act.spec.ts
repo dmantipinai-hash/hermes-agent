@@ -1175,6 +1175,17 @@ const SCENARIOS: Record<FixtureName, Scenario> = {
       detail: `ids=${JSON.stringify(idsAfterClose)} active=${aliveAfterClose}`
     })
 
+    // Прогон 3 Локи (П1): действие в ЗАКРЫТОЙ вкладке — честный «is gone» с
+    // автором смерти, а не безликое «not mounted» (лишний ход на browser_tabs).
+    const gone = await actIn('url:te2e', { kind: 'elements' })
+
+    outcomes.push({
+      label: 'tabs: действие в закрытой вкладке — «is gone» с причиной',
+      success: true,
+      witnessOk: String(gone.error ?? '').includes('is gone') && String(gone.error ?? '').includes('user closed'),
+      detail: `error=${String(gone.error)}`
+    })
+
     return outcomes
   },
 

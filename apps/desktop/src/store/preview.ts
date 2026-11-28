@@ -265,6 +265,14 @@ export function openBrowserTab(
 
   $browserTabs.set(next)
 
+  // Прогон 3 Локи (П1): сообщить main до монтажа гостя — действие в свежей
+  // вкладке честно ждёт («is mounting»), а не путается с «закрыта».
+  try {
+    void window.hermesDesktop?.browserHost?.noteOpening?.(id)
+  } catch {
+    /* моста нет (юнит-тесты) — main ответит прежним «not mounted yet» */
+  }
+
   if (!opts.background) {
     $browserActiveTabId.set(id)
   }
@@ -311,6 +319,15 @@ export function closeBrowserTab(id: string): { closed: boolean } {
   }
 
   const next = tabs.filter(tab => tab.id !== id)
+
+  // Крестик человека: причина смерти едет в main до cleanup-размонтирования
+  // — «is gone» в ошибке действия назовёт автора (browser_tab_close агента
+  // unregister'нет сам со своей причиной).
+  try {
+    void window.hermesDesktop?.browserHost?.unregister?.(id, 'user closed (tab strip ×)')
+  } catch {
+    /* без моста cleanup PreviewPane всё равно unregister'нет */
+  }
 
   $browserTabs.set(next)
 

@@ -913,3 +913,30 @@ def test_pane_navigate_new_tab_under_limit_passes(monkeypatch):
     assert out["success"] is True
     assert out["tab_id"].startswith("url:t")
     assert emitted[0][1]["newTab"] is True
+
+
+# ── прогон 3 Локи (П1/П2): диагнозы вкладки ─────────────────────────────────
+
+
+def test_retryable_mounting_yes_gone_no():
+    """«is mounting» — ждать; «is gone» — терминально (звать browser_tabs)."""
+    def ans(err):
+        return json.loads(v2("failed", error=err))
+
+    assert pane._pane_answer_retryable(ans("tab url:t1 is mounting (opened 1.2 s ago) — retry shortly")) is True
+    assert pane._pane_answer_retryable(ans("tab url:t1 is gone — user closed (tab strip ×) 5 s ago; call browser_tabs for the live list")) is False
+    assert pane._pane_answer_retryable(ans("tab url:t1 is gone — tab closed (agent) 2 s ago; call browser_tabs for the live list")) is False
+
+
+def test_pane_tabs_carries_last_event():
+    """П2: листинг несёт последнюю активность вкладки (kind + возраст)."""
+    answer = v2("done", tabs=[{
+        "tabId": "url:browser", "url": "https://shop.test/", "title": "Shop",
+        "owner": "agent", "attached": True,
+        "last_event": {"kind": "nav", "age_s": 3},
+    }])
+    bridge = FakeBridge([answer])
+
+    out = json.loads(pane.pane_tabs(bridge))
+
+    assert out["tabs"][0]["last_event"] == {"kind": "nav", "age_s": 3}

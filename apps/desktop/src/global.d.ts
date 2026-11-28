@@ -24,7 +24,9 @@ declare global {
       // Record; строгая форма возвращается движком и описана в тестах.
       browserHost?: {
         register: (payload: { sessionId?: string; tabId: string; webContentsId: number }) => Promise<{ error?: string; ok: boolean }>
-        unregister: (tabId: string) => Promise<{ ok: boolean }>
+        unregister: (tabId: string, reason?: string) => Promise<{ ok: boolean }>
+        /** Прогон 3 Локи (П1): вкладка открывается — гость ещё монтируется. */
+        noteOpening?: (tabId: string) => Promise<{ ok: boolean }>
         act: (payload: { actionId?: string; payload: Record<string, unknown>; tabId?: string }) => Promise<Record<string, unknown>>
         actResult: (payload: { actionId: string; error?: string; result?: Record<string, unknown> | null }) => Promise<{ ok: boolean }>
         setOwner: (payload: { owner: 'agent' | 'paused' | 'user'; tabId: string }) => Promise<{ ok: boolean }>

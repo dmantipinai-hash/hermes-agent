@@ -115,9 +115,27 @@ export function registerBrowserHostIpc(): BrowserHostCore {
     )
   })
 
-  ipcMain.handle('hermes:browser-host:unregister', (_event, tabId: unknown) => {
+  ipcMain.handle('hermes:browser-host:unregister', (_event, raw: unknown) => {
+    // Прогон 3 Локи (П1): причина смерти вкладки едет с вызовом — крестик
+    // человека отличим от browser_tab_close агента в «is gone»-ошибке.
+    // Back-compat: строка tabId без причины.
+    if (typeof raw === 'string') {
+      core.unregister(raw)
+    } else if (raw && typeof raw === 'object') {
+      const { reason, tabId } = raw as { reason?: unknown; tabId?: unknown }
+
+      if (typeof tabId === 'string') {
+        core.unregister(tabId, typeof reason === 'string' && reason ? reason : undefined)
+      }
+    }
+
+    return { ok: true }
+  })
+
+  // Прогон 3 Локи (П1): вкладка открывается — гость ещё монтируется.
+  ipcMain.handle('hermes:browser-host:opening', (_event, tabId: unknown) => {
     if (typeof tabId === 'string') {
-      core.unregister(tabId)
+      core.noteOpening(tabId)
     }
 
     return { ok: true }
