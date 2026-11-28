@@ -98,7 +98,8 @@ import {
   shortId,
   useDefaultAssignee,
   useKanban,
-  useOrchestration
+  useOrchestration,
+  workingGroups
 } from './ui'
 
 // ── optimistic board edits (reconciled by the follow-up refresh) ─────────────
@@ -866,6 +867,72 @@ const UNASSIGNED_LANE = 'unassigned'
 
 // ── filter kebab ─────────────────────────────────────────────────────────────
 
+// ── "who is working" pill (Dmitry's 28.11 prototype) ─────────────────────────
+
+/**
+ * One-glance answer to "which profile is running what right now": grouped
+ * chips in the board header (a count per profile running several tasks), a
+ * dropdown listing profile → task → live run clock, and each row jumps
+ * straight to that card's drawer. Reads only the running column — the same
+ * truth the dispatcher writes; the events socket keeps it honest.
+ */
+function WhoWorking({ board, onOpen }: { board: KanbanBoard; onOpen: (id: string) => void }) {
+  const k = useKanban()
+  const groups = workingGroups(board)
+  const empty = groups.length === 0
+  const nameOf = (profile: string) => profile || k.unassigned
+
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button
+          aria-label={k.whoWorkingDropTitle}
+          size="sm"
+          variant="ghost"
+          className="gap-1.5 px-2 text-xs font-normal"
+        >
+          <Codicon name="pulse" size="0.8rem" />
+          <span className="text-(--ui-text-tertiary)">{k.whoWorking}:</span>
+          {empty ? (
+            <span className="text-(--ui-text-tertiary)">{k.whoWorkingNone}</span>
+          ) : (
+            groups.map((group, index) => (
+              <span key={group.profile} className="inline-flex items-center gap-1">
+                {index > 0 && <span aria-hidden>·</span>}
+                <Avatar name={nameOf(group.profile)} size="0.875rem" />
+                {k.whoWorkingTasks(nameOf(group.profile), group.tasks.length)}
+              </span>
+            ))
+          )}
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" className="w-105">
+        <div className="px-2 py-1 text-[0.62rem] font-semibold uppercase tracking-[0.14em] text-(--ui-text-quaternary)">
+          {k.whoWorkingDropTitle}
+        </div>
+        {empty ? (
+          <div className="px-2 py-2 text-xs text-(--ui-text-tertiary)">{k.whoWorkingDropEmpty}</div>
+        ) : (
+          groups.flatMap(group =>
+            group.tasks.map(task => (
+              <DropdownMenuItem key={task.id} onSelect={() => onOpen(task.id)}>
+                <Avatar name={nameOf(group.profile)} size="1rem" />
+                <span className="flex min-w-0 flex-1 flex-col">
+                  <span className="truncate text-xs">{task.title}</span>
+                  <span className="font-mono text-[0.625rem] text-(--ui-text-quaternary)">
+                    {shortId(task.id)} · {nameOf(group.profile)}
+                  </span>
+                </span>
+                <RunClock task={task} />
+              </DropdownMenuItem>
+            ))
+          )
+        )}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  )
+}
+
 function FilterMenu({
   archived,
   assignee,
@@ -1344,6 +1411,7 @@ export function KanbanBoardPage() {
           />
         )}
         <SearchField aria-label={k.filterCards} onChange={setSearch} placeholder={k.filterCards} value={search} />
+        {board && <WhoWorking board={board} onOpen={setOpenId} />}
         <div className="ml-auto flex items-center gap-1">
           <Tip label={k.orchestrationSettings}>
             <Button

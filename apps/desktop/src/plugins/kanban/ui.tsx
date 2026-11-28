@@ -19,7 +19,7 @@ import { type ReactNode, useEffect, useState } from 'react'
 
 import { fetchOrchestration, ORCHESTRATION_KEY } from './api'
 import { columnLabel, useKanban } from './i18n'
-import { columnMeta, type KanbanTask } from './types'
+import { columnMeta, type KanbanBoard, type KanbanTask } from './types'
 
 // Plugin-scoped i18n lives in ./i18n; re-exported so components import strings
 // and chrome from one place (./ui).
@@ -113,6 +113,46 @@ function useTicking(start?: null | number): null | string {
 }
 
 export type ArcState = 'queued' | 'running' | 'stale'
+
+export interface WorkingGroup {
+  profile: string
+  tasks: KanbanTask[]
+}
+
+/** Group the board's RUNNING tasks by assignee for the header "who is
+ * working" pill (Dmitry's 28.11 prototype): one chip per profile, count
+ * when a profile runs several tasks. Unassigned running cards shouldn't
+ * exist (the dispatcher only claims assigned cards) but are kept under
+ * '' rather than dropped — the pill must never lie by omission. Stable
+ * order: profile name, then first-seen task. */
+export function workingGroups(board: KanbanBoard | null | undefined): WorkingGroup[] {
+  if (!board) {
+    return []
+  }
+
+  const byProfile = new Map<string, KanbanTask[]>()
+
+  for (const column of board.columns) {
+    if (column.name !== 'running') {
+      continue
+    }
+
+    for (const task of column.tasks) {
+      const key = task.assignee ?? ''
+      const list = byProfile.get(key)
+
+      if (list) {
+        list.push(task)
+      } else {
+        byProfile.set(key, [task])
+      }
+    }
+  }
+
+  return [...byProfile.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([profile, tasks]) => ({ profile, tasks }))
+}
 
 /**
  * The card's machine-activity state. The board looked dead between "I made a

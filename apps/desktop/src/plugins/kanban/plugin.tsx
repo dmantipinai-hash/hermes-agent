@@ -5,8 +5,10 @@
  * through `ctx.rest` (namespace-scoped to `/api/plugins/kanban`). No new
  * backend, no core edits.
  *
- * Ships OFF by default (`defaultEnabled: false`): it inventories in
- * Settings ▸ Plugins and registers nothing until the user flips the switch.
+ * Ships ON by default in this fork (Dmitry's call, 28.11.2026): the kanban
+ * board is a first-class surface of the Jarvis app, not an opt-in extra —
+ * the sidebar row must be there on a fresh profile without a Settings trip.
+ * Upstream keeps it opt-in; a user can still disable it explicitly.
  */
 
 import './kanban.css'
@@ -81,7 +83,7 @@ const plugin: HermesPlugin = {
   id: 'kanban',
   name: 'Kanban',
   description: 'Multi-agent task board — board page, sidebar entry, and a live in-flight count in the status bar.',
-  defaultEnabled: false,
+  defaultEnabled: true,
   register(ctx) {
     ctx.i18n.register(KANBAN_LOCALES)
     ctx.onDispose(bindApi(ctx.rest, ctx.storage, ctx.socket, { os: ctx.os, t: ctx.i18n.t }))
