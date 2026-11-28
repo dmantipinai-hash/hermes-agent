@@ -23,7 +23,7 @@ import {
   EmptyState,
   forgetPreviewConsole,
   loadPreviewTilePane,
-  openBrowserTab,
+  openBrowserPane,
   type PreviewTab,
   selectRightRailTab,
   Tip,
@@ -125,7 +125,7 @@ export function BrowserPage() {
           <button
             aria-label={k.newTab}
             className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-xs text-(--ui-text-tertiary) transition-colors hover:bg-(--chrome-action-hover) hover:text-foreground"
-            onClick={() => openBrowserTab()}
+            onClick={() => openBrowserPane()}
             type="button"
           >
             <Codicon name="add" size="0.75rem" />
@@ -143,7 +143,7 @@ export function BrowserPage() {
               <EmptyState description={k.emptyBody} title={k.emptyTitle} />
               <button
                 className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border px-3 text-xs transition-colors hover:bg-(--chrome-action-hover)"
-                onClick={() => openBrowserTab()}
+                onClick={() => openBrowserPane()}
                 type="button"
               >
                 <Codicon name="add" size="0.75rem" />

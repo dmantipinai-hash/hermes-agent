@@ -12,7 +12,7 @@
  */
 
 import { selectRightRailTab, type RightRailTabId } from '@/store/layout'
-import { closeRightRailTab } from '@/store/preview'
+import { closeBrowserTab, closeRightRailTab, selectBrowserTab } from '@/store/preview'
 
 export function installBrowserTabEvents(): void {
   const bridge = window.hermesDesktop?.browserHost
@@ -31,9 +31,19 @@ export function installBrowserTabEvents(): void {
     if (payload.type === 'focus') {
       // Реестровые id гостей совпадают с панельными RightRailTabId по
       // формату (`url:…`/`file:…`); скастовано после строковой проверки.
-      selectRightRailTab(tabId.includes(':') ? (tabId as RightRailTabId) : null)
+      // Редизайн 28.11: url-вкладка — это вкладка ТАБ-БАРА браузерной панели
+      // (панель одна), файловая — по-прежнему панель зоны.
+      if (tabId.startsWith('url:')) {
+        selectBrowserTab(tabId as RightRailTabId)
+      } else {
+        selectRightRailTab(tabId.includes(':') ? (tabId as RightRailTabId) : null)
+      }
     } else if (payload.type === 'close') {
-      closeRightRailTab(tabId)
+      if (tabId.startsWith('url:')) {
+        closeBrowserTab(tabId)
+      } else {
+        closeRightRailTab(tabId)
+      }
     }
   })
 }

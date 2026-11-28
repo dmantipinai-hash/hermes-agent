@@ -2607,6 +2607,9 @@ export const ja = defineLocale({
       wheelTakenOver: 'ハンドルはあなたの手に — エージェントは待機しつつページを読み続けます',
       wheelTakenOverHint: '約45秒操作がないとハンドルは自動でエージェントに戻ります。クリックやキー入力ごとに延長されます',
       blankPageBody: '上のアドレス欄に入力するか、Hermes にページを開くよう頼んでください。',
+      browserNewTab: '新しいタブ',
+      browserCloseTab: 'タブを閉じる',
+      browserTabLimit: 'タブは7枚まで — 不要なタブを閉じてください',
       finishedRestarting: message =>
         `Hermes がプレビューサーバーの再起動を完了しました${message ? `: ${message}` : ''}`,
       failedRestarting: message => `サーバーの再起動に失敗しました: ${message}`,

@@ -3,7 +3,11 @@ import { useStore } from '@nanostores/react'
 import { $restartPreviewServer } from '@/app/contrib/panes'
 import { $previewReloadRequest, $previewTabs } from '@/store/preview'
 
+import { BrowserTabsPane } from './browser-tabs-pane'
 import { PreviewPane } from './preview-pane'
+
+/** Редизайн 28.11 (таб-бар): единый id браузерной поверхности. */
+const BROWSER_PANE_ID = 'url:browser'
 
 interface PreviewTilePaneProps {
   /** The `$previewTabs` id this pane renders. */
@@ -30,6 +34,18 @@ export function PreviewTilePane({ tabId }: PreviewTilePaneProps) {
   // tick later).
   if (!target) {
     return null
+  }
+
+  // Редизайн 28.11: браузерная панель — одна, с таб-баром; страницы живут
+  // вкладками внутри (BrowserTabsPane), а не плитами-сплитами зоны.
+  if (tabId === BROWSER_PANE_ID) {
+    return (
+      <BrowserTabsPane
+        embedded
+        onRestartServer={restartPreviewServer ?? undefined}
+        reloadRequest={previewReloadRequest}
+      />
+    )
   }
 
   return (

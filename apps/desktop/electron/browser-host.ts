@@ -69,6 +69,8 @@ export interface BrowserHostGuestWebContents {
   /** Фаза 5.2-3: заголовок страницы для browser_tabs. Optional — интерфейс
    *  структурный, фейки юнитов могут не иметь метода. */
   getTitle?(): string
+  /** К4: живой адрес до первого CDP-attach (events ещё пусты). */
+  getURL?(): string
 }
 
 export interface BrowserHostDebugger {
@@ -513,9 +515,21 @@ export class BrowserHostCore {
       tabId: tab.tabId,
       owner: tab.owner,
       attached: tab.attached,
-      url: tab.events.at(-1)?.url,
+      // К4 (прогон 6): url — последний event С url (at(-1) брал элемент любого
+      // вида), а до первого CDP-attach событий ещё нет — фолбэк на живого
+      // гостя. getURL бросает на неприкреплённом/мёртвом — глотаем.
+      url: [...tab.events].reverse().find(e => e.url)?.url ?? this.guestUrl(tab),
       title: this.guestTitle(tab)
     }))
+  }
+
+  /** Живой адрес гостя для browser_tabs до первого attach (К4). */
+  private guestUrl(tab: GuestTab): string {
+    try {
+      return tab.wc?.getURL?.() ?? ''
+    } catch {
+      return ''
+    }
   }
 
   /** Фаза 5.2-3: заголовок вкладки для browser_tabs — живой гость знает
@@ -668,7 +682,15 @@ export class BrowserHostCore {
       return this.metaTabPaneVerb(actionId, metaKind, input)
     }
 
-    let tabId = input.tabId || this.defaultTabId()
+    // Блокер Б1 (приёмка Локи, прогон 6): ЯВНЫЙ tabId никогда не уходит в
+    // sender-подмену. При гонке монтажа (new_tab: панель регистрируется по
+    // dom-ready, опрос готовности приходит раньше) подмена молча создавала
+    // мусорную sender-псевдовкладку и роняла действие «tab sender:N has no
+    // live pane» — при живой вкладке. Явная цель без гостя = честное
+    // «not mounted yet» (ретраится на стороне Python); подмена остаётся
+    // только для действий БЕЗ явной цели (прежняя семантика 1b).
+    const explicitTabId = typeof input.tabId === 'string' && input.tabId ? input.tabId : ''
+    let tabId = explicitTabId || this.defaultTabId()
 
     if (!tabId) {
       return this.wrapLegacy([], actionId, null, {
@@ -679,7 +701,7 @@ export class BrowserHostCore {
 
     let tab = this.tabs.get(tabId)
 
-    if (!tab && input.senderWebContentsId !== undefined) {
+    if (!tab && !explicitTabId && input.senderWebContentsId !== undefined) {
       tabId = `sender:${input.senderWebContentsId}`
       tab = this.tabs.get(tabId) ?? this.createSenderTab(tabId, input.senderWebContentsId)
     }
@@ -687,7 +709,9 @@ export class BrowserHostCore {
     if (!tab) {
       return this.wrapLegacy([], actionId, null, {
         verdict: 'failed',
-        error: 'preview tab is not open'
+        error: explicitTabId
+          ? `tab ${explicitTabId} is not mounted yet (still opening or already closed) — retry shortly or call browser_tabs for the live list`
+          : 'preview tab is not open'
       })
     }
 

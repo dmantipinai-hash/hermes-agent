@@ -2527,6 +2527,9 @@ export interface Translations {
       wheelTakenOver: string
       wheelTakenOverHint: string
       blankPageBody: string
+      browserNewTab: string
+      browserCloseTab: string
+      browserTabLimit: string
       finishedRestarting: (message?: string) => string
       failedRestarting: (message: string) => string
       unknownError: string

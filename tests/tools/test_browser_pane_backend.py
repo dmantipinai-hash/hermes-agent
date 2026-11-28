@@ -769,7 +769,9 @@ def test_pane_navigate_new_tab_emits_and_polls_with_tab_id(monkeypatch):
 
     assert out["success"] is True
     assert out["tab_id"] == tab_id
-    assert all(p.get("tabId") == tab_id for p in bridge.payloads), "опрос готовности — с явным tabId"
+    # первый мост-запрос — tabs (проверка предела 7 до создания вкладки)
+    assert bridge.payloads[0]["action"] == "tabs"
+    assert all(p.get("tabId") == tab_id for p in bridge.payloads[1:]), "опрос готовности — с явным tabId"
 
 
 def test_pane_navigate_in_place_has_no_new_tab_fields(monkeypatch):
@@ -863,3 +865,51 @@ def test_navigate_new_tab_flag_reaches_pane(monkeypatch):
     out = json.loads(browser_tool.browser_navigate("https://b.test/", task_id="rt_tab2", pane_bridge=bridge, new_tab=True))
 
     assert out["tab_id"] == emitted[0][1]["tabId"]
+
+
+# ── редизайн 28.11: предел вкладок + ретраи монтажа (блокер Б1) ────────────
+
+
+def test_retryable_covers_not_mounted_yet():
+    """Блокер Б1: честное «not mounted yet» от main ДО создания гостя —
+    опрос готовности обязан ЖДАТЬ вкладку, а не падать мгновенно."""
+    def ans(err):
+        return json.loads(v2("failed", error=err))
+
+    assert pane._pane_answer_retryable(ans("tab url:t1 is not mounted yet (still opening)")) is True
+    assert pane._pane_answer_retryable(ans("tab sender:1 has no live pane (closed or not mounted yet)")) is True
+    assert pane._pane_answer_retryable(ans("boom")) is False
+
+
+def test_pane_navigate_new_tab_limit_is_honest(monkeypatch):
+    """Предел 7 (решение Димы): 8-я вкладка не создаётся, emit не зовётся,
+    отказ мгновенный и с инструкцией закрыть лишнюю."""
+    _fake_desktop(monkeypatch)
+    emitted = []
+    monkeypatch.setattr(pane.desktop_ui, "emit", lambda e, p: emitted.append((e, p)) or True)
+    seven = {"v": 2, "actionId": "a", "verdict": "done", "success": True,
+             "tabs": [{"tabId": f"url:t{i}", "url": "https://x.test/", "owner": "agent", "attached": True} for i in range(7)]}
+    bridge = FakeBridge([seven])
+
+    out = json.loads(pane.pane_navigate("https://shop.test/item", bridge, new_tab=True))
+
+    assert out["success"] is False
+    assert "limit" in out["error"] and "browser_tab_close" in out["error"]
+    assert emitted == [], "preview.open не вызван — вкладка-сирота не создаётся"
+
+
+def test_pane_navigate_new_tab_under_limit_passes(monkeypatch):
+    """Шесть живых вкладок — седьмая открывается штатно."""
+    _fake_desktop(monkeypatch)
+    monkeypatch.setattr(pane, "NAV_POLL_INTERVAL_S", 0)
+    emitted = []
+    monkeypatch.setattr(pane.desktop_ui, "emit", lambda e, p: emitted.append((e, p)) or True)
+    six = {"v": 2, "actionId": "a", "verdict": "done", "success": True,
+           "tabs": [{"tabId": f"url:t{i}", "url": "https://x.test/", "owner": "agent", "attached": True} for i in range(6)]}
+    bridge = FakeBridge([six, v2("done", result={"snapshot": "s", "url": "https://shop.test/item", "title": "I"})])
+
+    out = json.loads(pane.pane_navigate("https://shop.test/item", bridge, new_tab=True))
+
+    assert out["success"] is True
+    assert out["tab_id"].startswith("url:t")
+    assert emitted[0][1]["newTab"] is True

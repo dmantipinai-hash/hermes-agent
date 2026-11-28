@@ -198,6 +198,131 @@ export function previewTabId(target: PreviewTarget): RightRailTabId {
   return target.kind === 'url' ? BROWSER_TAB_ID : `${target.kind}:${target.url}`
 }
 
+// ── Вкладки браузера (редизайн 28.11, прототип plans/2026-11-28) ────────────
+// Одна панель 'url:browser' + таб-бар; каждая вкладка — своя PreviewPane со
+// своим webview-гостем (реестр main, рефы, руль — per вкладки). Предел —
+// процессы Chromium; число зеркалит MAX_BROWSER_TABS в tools/browser_pane_backend.py.
+export const MAX_BROWSER_TABS = 7
+
+export interface BrowserPaneTab {
+  id: RightRailTabId
+  target: PreviewTarget
+}
+
+/** Живые вкладки браузерной панели. Не персистится: гости умирают с окном. */
+export const $browserTabs = atom<BrowserPaneTab[]>([])
+
+/** Какая вкладка панели видна человеку (панель одна — это НЕ rail-выбор). */
+export const $browserActiveTabId = atom<RightRailTabId | null>(null)
+
+/** Панельная запись 'url:browser' носит target АКТИВНОЙ вкладки — для
+ *  заголовка зоны и legacy-потребителей target. */
+function syncBrowserPaneTarget(): void {
+  const tabs = $browserTabs.get()
+  const activeId = $browserActiveTabId.get()
+  const active = tabs.find(tab => tab.id === activeId) ?? tabs[0]
+
+  if (!active) {
+    return
+  }
+
+  const current = $previewTabs.get()
+  const index = current.findIndex(tab => tab.id === BROWSER_TAB_ID)
+
+  if (index === -1) {
+    return
+  }
+
+  const paneTab: PreviewTab = { id: BROWSER_TAB_ID, target: active.target }
+
+  if (JSON.stringify(current[index].target) !== JSON.stringify(active.target)) {
+    $previewTabs.set(current.map((item, i) => (i === index ? paneTab : item)))
+  }
+}
+
+/** Открыть (или переоткрыть/навигировать) вкладку браузера. `id` по умолчанию —
+ *  дефолтная вкладка 'url:browser' (навигация на месте, прежняя семантика).
+ *  `background` — не переводить панель на вкладку (руль у человека).
+ *  Предел MAX_BROWSER_TABS — честный отказ без создания вкладки. */
+export function openBrowserTab(
+  target: PreviewTarget,
+  opts: { background?: boolean; id?: string } = {}
+): { error?: string; ok: boolean } {
+  const id = (typeof opts.id === 'string' && opts.id ? opts.id : BROWSER_TAB_ID) as RightRailTabId
+  const tabs = $browserTabs.get()
+  const existing = tabs.find(tab => tab.id === id)
+  let next: BrowserPaneTab[]
+
+  if (existing) {
+    next = tabs.map(tab => (tab.id === id ? { ...tab, target } : tab))
+  } else {
+    if (tabs.length >= MAX_BROWSER_TABS) {
+      return { ok: false, error: `browser tab limit (${MAX_BROWSER_TABS}) reached — close one first` }
+    }
+
+    next = [...tabs, { id, target }]
+  }
+
+  $browserTabs.set(next)
+
+  if (!opts.background) {
+    $browserActiveTabId.set(id)
+  }
+
+  // панель браузера существует, пока есть хоть одна вкладка
+  const current = $previewTabs.get()
+
+  if (!current.some(tab => tab.id === BROWSER_TAB_ID)) {
+    $previewTabs.set([...current, { id: BROWSER_TAB_ID, target: (next.find(tab => tab.id === (opts.background ? BROWSER_TAB_ID : id)) ?? next[0]).target }])
+  }
+
+  syncBrowserPaneTarget()
+
+  if (!opts.background) {
+    selectRightRailTab(BROWSER_TAB_ID)
+  }
+
+  return { ok: true }
+}
+
+/** Показать вкладку (клик по табу человеком, browser_tab_focus агентом). */
+export function selectBrowserTab(id: RightRailTabId): void {
+  if (!$browserTabs.get().some(tab => tab.id === id)) {
+    return
+  }
+
+  $browserActiveTabId.set(id)
+  syncBrowserPaneTarget()
+  selectRightRailTab(BROWSER_TAB_ID)
+}
+
+/** Закрыть вкладку (крестик человека, browser_tab_close агента). Последнюю не
+ *  закрываем — панель не должна пустеть незванно (прототип Димы). */
+export function closeBrowserTab(id: string): { closed: boolean } {
+  const tabs = $browserTabs.get()
+  const index = tabs.findIndex(tab => tab.id === id)
+
+  if (index === -1) {
+    return { closed: false }
+  }
+
+  if (tabs.length <= 1) {
+    return { closed: false }
+  }
+
+  const next = tabs.filter(tab => tab.id !== id)
+
+  $browserTabs.set(next)
+
+  if ($browserActiveTabId.get() === id) {
+    $browserActiveTabId.set(next[Math.min(index, next.length - 1)].id)
+  }
+
+  syncBrowserPaneTarget()
+
+  return { closed: true }
+}
+
 // Browsing files is "peek at the source"; a tool or an explicit link handing
 // you an HTML file means "run it".
 function isFilePreviewSource(source: PreviewRecordSource): boolean {
@@ -226,6 +351,16 @@ export function openPreview(
   opts: { background?: boolean; id?: string } = {}
 ) {
   const resolved = previewTargetForSource(target, source)
+
+  // Редизайн 28.11 (прототип Димы): url-таргеты живут ВКЛАДКАМИ единой
+  // браузерной панели (таб-бар над адресной строкой), а не плитками-сплитами.
+  // Панель одна ('url:browser'); дефолтная вкладка навигируется на месте.
+  if (resolved.kind === 'url') {
+    openBrowserTab(resolved, { background: opts.background, id: opts.id })
+
+    return
+  }
+
   const id = (typeof opts.id === 'string' && opts.id ? opts.id : previewTabId(resolved)) as RightRailTabId
   const current = $previewTabs.get()
   const index = current.findIndex(tab => tab.id === id)
@@ -237,13 +372,15 @@ export function openPreview(
   }
 }
 
-/** Open the Browser tab — the surface, not a page. Keeps whatever it was last
- *  showing so the hotkey re-fronts your page instead of wiping it; a fresh tab
- *  lands on `about:blank`, where the pane's empty state invites an address. */
-export function openBrowserTab() {
+/** Open the Browser pane — the surface, not a page. Keeps whatever it was last
+ *  showing so the hotkey re-fronts your page instead of wiping it; a fresh
+ *  session lands on `about:blank`, where the empty state invites an address.
+ *  (Редизайн 28.11: бывший openBrowserTab — имя отдано вкладочному API.) */
+export function openBrowserPane() {
   const existing = $previewTabs.get().find(tab => tab.id === BROWSER_TAB_ID)
+  const front = $browserTabs.get()[0]?.target
 
-  openPreview(existing?.target ?? { kind: 'url', label: 'Browser', source: 'about:blank', url: 'about:blank' })
+  openPreview(front ?? existing?.target ?? { kind: 'url', label: 'Browser', source: 'about:blank', url: 'about:blank' })
 }
 
 export function closeRightRailTab(tabId: string) {
@@ -255,6 +392,13 @@ export function closeRightRailTab(tabId: string) {
   }
 
   const next = current.filter(tab => tab.id !== tabId)
+
+  // Редизайн 28.11: человек закрыл панель Браузер целиком (зона/⌘W) — вкладки
+  // и гости умирают вместе с панелью; следующий open начнёт с чистого окна.
+  if (tabId === BROWSER_TAB_ID) {
+    $browserTabs.set([])
+    $browserActiveTabId.set(null)
+  }
 
   $previewTabs.set(next)
 

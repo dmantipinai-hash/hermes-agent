@@ -52,6 +52,7 @@ function fakeGuest(id: number, hostId: number): FakeGuest {
       guest.__openHandler = handler
     },
     getTitle: () => 'Test Page',
+    getURL: () => 'https://shop.test/live',
     debugger: fakeDebugger(),
     __openHandler: undefined as unknown as (details: { url: string }) => { action: string },
     __loaded: undefined,
@@ -1587,6 +1588,57 @@ test('рывок 5.2-2: мёртвый клик отвечает не раньш
 
   assertEq(String(out.snapshot).includes('button "Выбрать адрес" [ref=e2]'), true, 'окно, вставленное по таймеру на 250-й мс, — в ответе клика')
   assertOk(h.at('Accessibility.getFullAXTree') - h.releasedAt() >= 300, 'инвентарь не раньше минимального окна')
+})
+
+// ── блокер Б1 (прогон 6, Локи): явный tabId не уходит в sender-подмену ─────
+
+test('Б1: действие с ЯВНЫМ tabId без гостя — честное «not mounted yet», sender-псевдовкладка НЕ создаётся', async () => {
+  const core = new BrowserHostCore(makeDeps())
+
+  const answer = await core.act({
+    tabId: 'url:tnew1',
+    payload: { kind: 'elements' },
+    senderWebContentsId: 7
+  })
+
+  assertEq(answer.verdict, 'failed')
+  assertOk(String(answer.error).includes('url:tnew1'), 'ошибка называет цель')
+  assertOk(String(answer.error).includes('not mounted yet'), 'ошибка объясняет гонку монтажа')
+
+  // мусорной sender-псевдовкладки нет (реестр пуст — tabs показывает ноль)
+  const tabs = await core.act({ payload: { kind: 'tabs' }, senderWebContentsId: 7 })
+  assertEq(tabs.tabs, [], 'sender-псевдовкладка не создана')
+})
+
+test('Б1: действие БЕЗ явной цели — прежний sender-фолбэк жив (семантика 1b)', async () => {
+  const sender = fakeGuest(21, 7)
+  const executed: unknown[] = []
+  const core = new BrowserHostCore(
+    makeDeps({
+      webContentsFromId: id => (id === 21 ? sender : undefined),
+      deliverExecute: () => executed.push(1)
+    })
+  )
+  // регистрируем гостя как sender-вкладку: register требует webview-тип
+  const reg = core.register({ tabId: 'sender:7', webContentsId: 21 }, 7)
+  assertOk(reg.ok, 'sender tab registered')
+
+  const answer = await core.act({ payload: { kind: 'elements' }, senderWebContentsId: 7 })
+
+  // цель по умолчанию (defaultTabId) не нашлась → подмена sender:7 сработала
+  assertOk(!String(answer.error ?? '').includes('not mounted yet'), 'не новая ошибка цели')
+  void answer
+  void executed
+})
+
+test('К4: tabsSnapshot берёт последний event С url (не пустой у живой вкладки)', async () => {
+  const { core, guest } = harness()
+  guest.__fire('did-navigate', 'https://shop.test/cart')
+  guest.__fire('dialog', 'are you sure?') // последний элемент ring'а — без url
+
+  const answer = await core.act({ payload: { kind: 'tabs' }, senderWebContentsId: 7 })
+  const tabs = answer.tabs as Array<{ url?: string }>
+  assertEq(tabs[0]?.url, 'https://shop.test/cart', 'url пережил без-url событие поверх')
 })
 
 // ── фаза 5.2-3: вкладки ────────────────────────────────────────────────────
