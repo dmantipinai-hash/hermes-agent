@@ -227,13 +227,20 @@ function cachedScriptPath(hermesHome, commit) {
   return path.join(bootstrapCacheDir(hermesHome), `install-${commit}.${process.platform === 'win32' ? 'ps1' : 'sh'}`)
 }
 
+// FORK (Dmitry, 28.11.2026): the install source follows the fork, in lockstep
+// with scripts/install.sh's REPO_URL_* — a first-launch bootstrap on a fresh
+// user machine must clone THIS fork (Russian UI, agent browser, kanban REST
+// live in the Python side), not upstream. Upstream merges: keep this in sync
+// with REPO_URL_HTTPS in scripts/install.sh.
+const INSTALL_SOURCE_REPO = 'dmantipinai-hash/hermes-agent'
+
 function downloadInstallScript(ref, destPath) {
   // Fetch from GitHub raw at the install ref. Normal production builds pass a
   // pinned SHA (immutable). Non-git fallback builds pass an unpinned branch
   // ref so local builds can still bootstrap without pretending the all-zero
   // placeholder is a real GitHub commit.
   const scriptName = installScriptName()
-  const url = `https://raw.githubusercontent.com/NousResearch/hermes-agent/${ref}/scripts/${scriptName}`
+  const url = `https://raw.githubusercontent.com/${INSTALL_SOURCE_REPO}/${ref}/scripts/${scriptName}`
 
   return new Promise((resolve, reject) => {
     fs.mkdirSync(path.dirname(destPath), { recursive: true })
