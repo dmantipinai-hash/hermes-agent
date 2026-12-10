@@ -755,6 +755,21 @@ class TelegramAdapter(BasePlatformAdapter):
         # endpoint) so later sends skip the doomed rich attempt entirely.
         self._rich_send_disabled: bool = False
         self._rich_draft_disabled: bool = False
+        # Long-reply file handoff (fork of #153476): a reply that needs more
+        # than reply_as_file_threshold messages delivers the first
+        # reply_as_file_threshold chunks as chat text plus the COMPLETE answer
+        # as one .md attachment — nothing cut off, and an upload that fails
+        # falls back to delivering the remaining chunks as ordinary messages,
+        # so no text is ever lost. Opt-out (rollback) via
+        # platforms.telegram.extra reply_as_file: false; tune the chat head
+        # via reply_as_file_threshold (default 3 — everyday agent reviews run
+        # 10–15k characters ≈ 3 chunks of MAX_MESSAGE_LENGTH).
+        self._reply_as_file_enabled: bool = self._coerce_bool_extra("reply_as_file", True)
+        self._reply_as_file_threshold: int = self._coerce_int_extra(
+            "reply_as_file_threshold",
+            3,
+            min_value=1,
+        )
         # Transient Telegram sendChatAction failures (network blips, 429/5xx)
         # can happen on every keep-typing tick while the agent is waiting on a
         # long model call. Back off per chat so a short Telegram-side outage
@@ -1913,6 +1928,27 @@ class TelegramAdapter(BasePlatformAdapter):
             return default
         try:
             parsed = float(value)
+        except (TypeError, ValueError):
+            return default
+        if min_value is not None:
+            parsed = max(parsed, min_value)
+        if max_value is not None:
+            parsed = min(parsed, max_value)
+        return parsed
+
+    def _coerce_int_extra(
+        self,
+        key: str,
+        default: int,
+        *,
+        min_value: Optional[int] = None,
+        max_value: Optional[int] = None,
+    ) -> int:
+        value = self.config.extra.get(key) if getattr(self.config, "extra", None) else None
+        if value is None:
+            return default
+        try:
+            parsed = int(value)
         except (TypeError, ValueError):
             return default
         if min_value is not None:
@@ -5175,6 +5211,26 @@ class TelegramAdapter(BasePlatformAdapter):
                     for chunk in chunks
                 ]
             
+            # Long-reply file handoff (see __init__): after the first
+            # reply_file_after chunks land as chat text, the rest of the
+            # answer rides as ONE .md attachment (the complete raw answer,
+            # so the file reads standalone) instead of more chunks. A reply
+            # that fits the threshold keeps the ordinary all-chunks path.
+            # getattr() — tests build adapters via object.__new__() (no
+            # __init__); those adapters skip the handoff entirely.
+            _reply_file_head = getattr(self, "_reply_as_file_threshold", None)
+            reply_file_after = (
+                _reply_file_head
+                if (
+                    getattr(self, "_reply_as_file_enabled", False)
+                    and isinstance(_reply_file_head, int)
+                    and _reply_file_head >= 1
+                    and len(chunks) > _reply_file_head
+                )
+                else None
+            )
+            reply_file_sent = False
+
             message_ids = []
             thread_id = self._metadata_thread_id(metadata)
             requested_thread_id = self._message_thread_id_for_send(thread_id)
@@ -5196,6 +5252,19 @@ class TelegramAdapter(BasePlatformAdapter):
                 _TimedOut = None  # type: ignore[assignment,misc]
 
             for i, chunk in enumerate(chunks):
+                if reply_file_after is not None and i == reply_file_after:
+                    file_result = await self._send_long_reply_file(
+                        chat_id, content, reply_to=reply_to, metadata=metadata,
+                    )
+                    if file_result is not None and file_result.success:
+                        reply_file_sent = True
+                        if file_result.message_id:
+                            message_ids.append(str(file_result.message_id))
+                        break
+                    # Upload refused or failed — the remaining chunks below go
+                    # out as ordinary messages from where the chat left off,
+                    # so no text is lost (#153476 fallback contract).
+                    reply_file_after = None
                 retried_thread_not_found = False
                 metadata_reply_to = self._metadata_reply_to_message_id(metadata)
                 private_dm_topic_send = self._is_private_dm_topic_send(chat_id, thread_id, metadata)
@@ -5412,9 +5481,10 @@ class TelegramAdapter(BasePlatformAdapter):
                     "message_ids": message_ids,
                     "requested_thread_id": requested_thread_id,
                     "thread_fallback": used_thread_fallback,
+                    "sent_as_file": reply_file_sent,
                 },
             )
-            
+
         except Exception as e:
             safe_error = _redact_telegram_error_text(e)
             logger.error("[%s] Failed to send Telegram message: %s", self.name, safe_error)
@@ -7925,6 +7995,104 @@ class TelegramAdapter(BasePlatformAdapter):
                 )
                 return await super().send_image_file(chat_id, image_path, caption, reply_to, metadata=metadata)
 
+    async def _send_long_reply_file(
+        self,
+        chat_id: str,
+        content: str,
+        reply_to: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Optional[SendResult]:
+        """Upload the COMPLETE reply as one ``reply-<id>.md`` attachment.
+
+        The chat text keeps the head chunks already delivered; the file
+        carries the whole answer in the agent's raw markdown (not the
+        MarkdownV2-escaped form), so it reads standalone. ``None`` or a
+        failed result means the upload was not confirmed — the caller then
+        delivers the remaining chunks as ordinary messages, so no text is
+        lost (#153476-derived handoff).
+        """
+        import shutil
+        import tempfile
+        import secrets as _secrets
+
+        from agent.i18n import t
+
+        if not self._bot:
+            return None
+        stem = f"reply-{_secrets.token_hex(4)}"
+        folder = tempfile.mkdtemp(prefix="hermes-reply-")
+        path = os.path.join(folder, f"{stem}.md")
+        try:
+            _Path(path).write_text(content, encoding="utf-8")
+            return await self._send_native_document(
+                chat_id,
+                path,
+                caption=t("gateway.response_as_file"),
+                reply_to=reply_to,
+                metadata=metadata,
+                display_name=f"{stem}.md",
+            )
+        except Exception as e:
+            logger.warning(
+                "[%s] Long-reply file upload failed: %s",
+                self.name, _redact_telegram_error_text(e),
+            )
+            return None
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+
+    async def _send_native_document(
+        self,
+        chat_id: str,
+        file_path: str,
+        caption: Optional[str] = None,
+        reply_to: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        display_name: Optional[str] = None,
+    ) -> SendResult:
+        """Native Telegram document upload — no chat notice on failure.
+
+        Shared by :meth:`send_document` (whose failures fall back to the
+        base adapter's user-visible notice) and the long-reply file handoff
+        (whose failures must post nothing: the caller delivers the remaining
+        text as ordinary messages instead). Returns a failed SendResult on
+        a missing file or disconnected bot; raises on transport errors.
+        """
+        if not self._bot:
+            return SendResult(success=False, error="Not connected")
+        if not os.path.exists(file_path):
+            return SendResult(success=False, error=self._missing_media_path_error("File", file_path))
+        display_name = display_name or os.path.basename(file_path)
+        _thread = self._metadata_thread_id(metadata)
+        reply_to_id = self._reply_to_message_id_for_send(reply_to, metadata, reply_to_mode=self._reply_to_mode)
+        thread_kwargs = self._thread_kwargs_for_send(
+            chat_id,
+            _thread,
+            metadata,
+            reply_to_message_id=reply_to_id,
+            reply_to_mode=self._reply_to_mode
+        )
+
+        with open(file_path, "rb") as f:
+            msg = await self._send_with_dm_topic_reply_anchor_retry(
+                self._bot.send_document,
+                {
+                    "chat_id": normalize_telegram_chat_id(chat_id),
+                    "document": f,
+                    "filename": display_name,
+                    "caption": caption[:1024] if caption else None,
+                    "reply_to_message_id": reply_to_id,
+                    "read_timeout": _MEDIA_SEND_READ_TIMEOUT,
+                    **thread_kwargs,
+                    **self._notification_kwargs(metadata),
+                },
+                metadata,
+                reply_to_id,
+                "document",
+                reset_media=lambda: f.seek(0),
+            )
+        return SendResult(success=True, message_id=str(msg.message_id))
+
     async def send_document(
         self,
         chat_id: str,
@@ -7936,43 +8104,15 @@ class TelegramAdapter(BasePlatformAdapter):
         **kwargs,
     ) -> SendResult:
         """Send a document/file natively as a Telegram file attachment."""
-        if not self._bot:
-            return SendResult(success=False, error="Not connected")
-
         try:
-            if not os.path.exists(file_path):
-                return SendResult(success=False, error=self._missing_media_path_error("File", file_path))
-
-            display_name = file_name or os.path.basename(file_path)
-            _thread = self._metadata_thread_id(metadata)
-            reply_to_id = self._reply_to_message_id_for_send(reply_to, metadata, reply_to_mode=self._reply_to_mode)
-            thread_kwargs = self._thread_kwargs_for_send(
+            return await self._send_native_document(
                 chat_id,
-                _thread,
+                file_path,
+                caption,
+                reply_to,
                 metadata,
-                reply_to_message_id=reply_to_id,
-                reply_to_mode=self._reply_to_mode
+                display_name=file_name,
             )
-
-            with open(file_path, "rb") as f:
-                msg = await self._send_with_dm_topic_reply_anchor_retry(
-                    self._bot.send_document,
-                    {
-                        "chat_id": normalize_telegram_chat_id(chat_id),
-                        "document": f,
-                        "filename": display_name,
-                        "caption": caption[:1024] if caption else None,
-                        "reply_to_message_id": reply_to_id,
-                        "read_timeout": _MEDIA_SEND_READ_TIMEOUT,
-                        **thread_kwargs,
-                        **self._notification_kwargs(metadata),
-                    },
-                    metadata,
-                    reply_to_id,
-                    "document",
-                    reset_media=lambda: f.seek(0),
-                )
-            return SendResult(success=True, message_id=str(msg.message_id))
         except Exception as e:
             logger.warning(
                 "[%s] Failed to send document: %s",

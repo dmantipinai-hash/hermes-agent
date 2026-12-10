@@ -37,6 +37,10 @@ gateway:
   no_active_goal:   "No active goal."
   config_read_failed: "⚠️ Could not read config.yaml: {error}"
   config_save_failed: "⚠️ Could not save config: {error}"
+  # Caption on the long-reply .md attachment (a reply past the split
+  # threshold delivers its head chunks as chat text + the complete answer
+  # as one file — platforms/telegram reply_as_file).
+  response_as_file:  "📎 Long reply: the full text is attached."
 
   # /model command output -- shown after a model switch or when listing models.
   # Provider names, model IDs, capability strings, and cost figures are NOT

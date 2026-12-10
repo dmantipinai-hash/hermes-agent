@@ -26,6 +26,10 @@ gateway:
   no_active_goal:   "Нет активной цели."
   config_read_failed: "⚠️ Не удалось прочитать config.yaml: {error}"
   config_save_failed: "⚠️ Не удалось сохранить конфигурацию: {error}"
+  # Caption на .md-вложении длинного ответа (ответ сверх порога нарезки
+  # шлётся головными кусками текстом + полный текст одним файлом —
+  # platforms/telegram reply_as_file).
+  response_as_file:  "📎 Длинный ответ: полный текст во вложении."
 
   model:
     error_prefix:           "Ошибка: {error}"
