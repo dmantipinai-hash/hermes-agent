@@ -669,6 +669,17 @@ _WAL_INCOMPAT_MARKERS = (
 # transaction forever. See _apply_wal_size_limit().
 _WAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024  # 64 MiB
 
+# Storage cap for archived tool-result text. Tool outputs are the dominant
+# text volume in state.db (~64% of message bytes on a multi-month install;
+# measured 2026-12-14: 150 MB of 236 MB readable text), so unbounded dumps
+# (terminal transcripts, web scrapes) set the database's growth rate. The
+# model still sees the FULL output in-conversation — this cap only bounds
+# the archived transcript copy, applied at the row-serialization seam so
+# every writer (append_message, batch flush, import, compaction rewrites)
+# gets the same bound. 0 disables.
+_TOOL_OUTPUT_STORAGE_CAP_BYTES = 64 * 1024
+_TOOL_OUTPUT_TRUNCATION_MARKER = "\n[hermes: tool output truncated for storage — kept {kept} of {total} bytes]"
+
 # Last SessionDB() init error, per-process.  Surfaced in /resume and
 # related slash-command error strings so users know WHY the DB is
 # unavailable instead of getting a bare "Session database not available."
@@ -1871,6 +1882,52 @@ def _db_fingerprint(db_path: Path) -> "Optional[str]":
         return f"{st.st_size}:{st.st_mtime_ns}"
     except OSError:
         return None
+
+
+def _wal_sidecar_identity(db_path: Path) -> "Optional[tuple]":
+    """Cheap identity of the ``-wal`` sidecar: ``(st_dev, st_ino)`` or None.
+
+    SQLite replaces (unlink + recreate) the WAL and SHM files when it resets
+    a WAL it considers abandoned. A long-lived process holding the OLD file
+    descriptors then reads and writes a file nothing else can see — every
+    subsequent transaction on that connection fails with the malformed/
+    corrupt error class while the on-disk database itself is healthy (the
+    2026-12-14 gateway incident: gateway kept unlinked-wal inode 112231632
+    while serve created 113349741). Comparing the sidecar's identity against
+    the one recorded at connect distinguishes this poisoned-connection state
+    from real on-disk corruption, which needs the offline repair path.
+    """
+    try:
+        st = db_path.with_name(db_path.name + "-wal").stat()
+        return (st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+
+def _cap_stored_tool_output(role: Any, stored: Any) -> Any:
+    """Bound archived tool-result text to ``_TOOL_OUTPUT_STORAGE_CAP_BYTES``.
+
+    Applies only to ``role='tool'`` rows bound as plain TEXT (multimodal
+    JSON-encoded content and non-str values pass through untouched). The
+    truncation marker records how much was kept so a reader can tell a
+    storage-capped row from a tool that itself returned little. Reversal is
+    deliberate: the full output still reached the model in-conversation;
+    only the archived copy is bounded.
+    """
+    cap = _TOOL_OUTPUT_STORAGE_CAP_BYTES
+    if cap <= 0 or role != "tool" or not isinstance(stored, str):
+        return stored
+    # Fast path: UTF-8 byte length can't exceed char count * 4.
+    if len(stored) * 4 <= cap:
+        return stored
+    encoded = stored.encode("utf-8", errors="surrogatepass")
+    if len(encoded) <= cap:
+        return stored
+    kept = encoded[:cap].decode("utf-8", errors="ignore")
+    marker = _TOOL_OUTPUT_TRUNCATION_MARKER.format(
+        kept=len(kept.encode("utf-8")), total=len(encoded)
+    )
+    return kept + marker
 
 
 def _read_repair_ledger(db_path: Path) -> "Dict[str, Any]":
@@ -3294,6 +3351,12 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         # SessionDB instance so a genuinely unrecoverable database can't put
         # writers into a reconnect loop.
         self._notadb_reconnect_attempted = False
+        # One-shot guards + recorded identity for the WAL-swap self-heal
+        # (see _wal_sidecar_identity): a sibling process resetting the WAL
+        # leaves this connection on unlinked sidecars; the identity check
+        # distinguishes that from real on-disk corruption.
+        self._walswap_reconnect_attempted = False
+        self._wal_identity_at_connect: Optional[tuple] = None
         # One-shot guard for the usermerge-floor config write on the
         # incremental FTS merge cadence (see _merge_fts_incrementally).
         self._fts_usermerge_floor_applied = False
@@ -3430,6 +3493,9 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 self._conn.execute("PRAGMA foreign_keys=ON")
                 self._fts_cjk_loaded = load_fts5_cjk_extension(self._conn)
                 self._init_schema()
+                # Record AFTER WAL is applied so the identity is that of the
+                # sidecars this connection actually uses (None on DELETE).
+                self._wal_identity_at_connect = _wal_sidecar_identity(self.db_path)
 
             def _connect_and_init_with_lock_patience():
                 # Lock contention during open: _init_schema's DDL/reconcile
@@ -4086,6 +4152,18 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     if not self._reconnect_after_notadb():
                         raise
                     continue
+                # Poisoned-connection malformed: another process reset the WAL
+                # and this connection is left on unlinked sidecars (the
+                # 2026-12-14 gateway incident). The file on disk is healthy,
+                # so the FTS repair paths below cannot help — BEGIN IMMEDIATE
+                # itself fails before any FTS trigger runs. Reattach to the
+                # CURRENT sidecars and retry once. Real on-disk corruption
+                # (sidecar identity intact) falls through to the FTS/offline
+                # repair paths.
+                if is_malformed_db_error(exc) and self._wal_identity_changed():
+                    if self._reconnect_after_wal_swap():
+                        continue
+                    raise
                 # Corrupt FTS shadow tables make every write raise the
                 # malformed/corrupt error class through the FTS sync triggers
                 # while the canonical messages table is intact. Recover here,
@@ -4136,8 +4214,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         time.sleep(min(jitter, max(deadline - now, 0.001)))
         return True
 
-    def _reconnect_after_notadb(self) -> bool:
-        """Close the corrupted write connection and reopen state.db.
+    def _reopen_write_connection(self, reason: str) -> bool:
+        """Replace the write connection, opening the new one BEFORE the close.
 
         Returns True when the connection was successfully replaced and the
         failed write should be retried.  Mirrors the constructor's
@@ -4145,24 +4223,20 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         connection.  Never raises — logs and returns False on failure so the
         original error propagates.
 
-        One-shot per instance: a genuinely unrecoverable database must not
-        put writers into a reconnect loop that pins CPU on every write.
+        The open-then-close ORDER is load-bearing for the WAL-swap poison
+        class (2026-12-14 incident): closing such a connection FIRST lets
+        SQLite's last-connection shutdown checkpoint run against the CURRENT
+        sidecar files by path — measured to revert committed pages in the
+        main database (the same corruption family as the WAL-reset bug, and
+        the likely origin of the incident's tail damage). With the
+        replacement connection already holding a read-mark in the current
+        ``-shm``, the old connection's close finds a live sibling and skips
+        the destructive reset.
         """
-        if self._notadb_reconnect_attempted:
-            return False
-        self._notadb_reconnect_attempted = True
-        logger.warning(
-            "state.db connection reported 'file is not a database' — closing "
-            "and reopening the connection to self-heal (one-shot)."
-        )
+        old_conn = self._conn
+        new_conn = None
         try:
             with self._lock:
-                if self._conn is not None:
-                    try:
-                        self._conn.close()
-                    except Exception:
-                        pass
-                    self._conn = None
                 new_conn = _connect_tracked_db(
                     str(self.db_path),
                     tracking_path=self.db_path,
@@ -4182,17 +4256,83 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 new_conn.execute("PRAGMA foreign_keys=ON")
                 self._fts_cjk_loaded = load_fts5_cjk_extension(new_conn)
                 self._init_schema()
+                self._wal_identity_at_connect = _wal_sidecar_identity(self.db_path)
         except Exception as exc:
             logger.error(
-                "state.db reconnect after 'file is not a database' failed (%s); "
+                "state.db reconnect after %s failed (%s); "
                 "the database may need the full offline repair path.",
+                reason,
                 exc,
             )
+            # Leave the store no worse than we found it: keep the old
+            # (possibly poisoned) connection assigned and drop the
+            # half-initialized replacement — its close is safe (it is not
+            # the stale-sidecar holder).
+            self._conn = old_conn
+            if new_conn is not None:
+                try:
+                    new_conn.close()
+                except Exception:
+                    pass
             return False
+        if old_conn is not None:
+            try:
+                old_conn.close()
+            except Exception:
+                pass
         logger.warning(
-            "state.db connection reopened successfully; retrying the failed write."
+            "state.db connection reopened successfully (%s); retrying the failed write.",
+            reason,
         )
         return True
+
+    def _reconnect_after_notadb(self) -> bool:
+        """One-shot self-heal for the 'file is not a database' poison class.
+
+        One-shot per instance: a genuinely unrecoverable database must not
+        put writers into a reconnect loop that pins CPU on every write.
+        """
+        if self._notadb_reconnect_attempted:
+            return False
+        self._notadb_reconnect_attempted = True
+        logger.warning(
+            "state.db connection reported 'file is not a database' — closing "
+            "and reopening the connection to self-heal (one-shot)."
+        )
+        return self._reopen_write_connection("'file is not a database'")
+
+    def _wal_identity_changed(self) -> bool:
+        """True when the ``-wal`` sidecar on disk is no longer the one we opened.
+
+        A sibling process's WAL reset unlinks and recreates ``-wal``/``-shm``;
+        this connection then holds descriptors for a file nothing else can
+        see, and every transaction fails with the malformed error class while
+        the database on disk is healthy. Never triggers for installs running
+        without a WAL (identity stays ``None``) or while our sidecar is intact.
+        """
+        recorded = self._wal_identity_at_connect
+        if recorded is None:
+            return False
+        return _wal_sidecar_identity(self.db_path) != recorded
+
+    def _reconnect_after_wal_swap(self) -> bool:
+        """One-shot self-heal for a WAL sidecar replaced by another process.
+
+        Without this, the gateway wedges permanently on the stale sidecars:
+        every transcript/routing write raises the malformed error class and
+        the only recovery is a process restart (2026-12-14 incident — the
+        gateway ran poisoned for ~4 hours while the DB stayed healthy).
+        One-shot, mirroring :meth:`_reconnect_after_notadb`.
+        """
+        if self._walswap_reconnect_attempted:
+            return False
+        self._walswap_reconnect_attempted = True
+        logger.warning(
+            "state.db WAL sidecar was replaced by another process — closing "
+            "and reopening the connection to reattach to the current -wal "
+            "(one-shot)."
+        )
+        return self._reopen_write_connection("WAL sidecar replacement")
 
     @staticmethod
     def _is_fts_write_corruption_error(exc: sqlite3.DatabaseError) -> bool:
@@ -9584,7 +9724,9 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         tool_calls_json = json.dumps(tool_calls) if tool_calls else None
         # Multimodal content (list of parts) must be JSON-encoded: sqlite3
         # cannot bind list/dict parameters directly.
-        stored_content = self._encode_content(content)
+        stored_content = _cap_stored_tool_output(
+            role, self._encode_content(content)
+        )
 
         message_timestamp = time.time()
         if timestamp is not None:
@@ -10049,7 +10191,9 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 (
                     session_id,
                     role,
-                    self._encode_content(msg.get("content")),
+                    _cap_stored_tool_output(
+                        role, self._encode_content(msg.get("content"))
+                    ),
                     msg.get("tool_call_id"),
                     tool_calls_json,
                     _scrub_surrogates(msg.get("tool_name")),
